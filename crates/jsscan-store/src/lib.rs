@@ -10,6 +10,7 @@
 
 pub mod agent;
 pub mod exclude;
+pub mod hosts;
 pub mod migrate;
 pub mod netvapt;
 pub mod read_authdiff;

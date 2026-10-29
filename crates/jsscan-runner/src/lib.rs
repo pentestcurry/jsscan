@@ -91,7 +91,15 @@ pub fn run_scan_with_auth<F>(
 where
     F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched>,
 {
-    run_pipeline(store, scan_id, options, seeds, None, fetch)
+    run_pipeline(
+        store,
+        scan_id,
+        options,
+        seeds,
+        None,
+        &live::system_resolve,
+        fetch,
+    )
 }
 
 /// The same pipeline, reporting progress to a hub so an SSE or JSONL subscriber sees the
@@ -107,7 +115,32 @@ pub fn run_scan_with_hub<F>(
 where
     F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched>,
 {
-    run_pipeline(store, scan_id, options, seeds, Some(hub), fetch)
+    run_pipeline(
+        store,
+        scan_id,
+        options,
+        seeds,
+        Some(hub),
+        &live::system_resolve,
+        fetch,
+    )
+}
+
+/// The same pipeline with an injected liveness resolver. The production path uses the
+/// system resolver; a test needs a fake one, because a real lookup of a `.test` name is a
+/// lookup of nothing and would make the crawl's seed list depend on the test machine's DNS.
+pub fn run_scan_with_resolver<F>(
+    store: &Store,
+    scan_id: &str,
+    options: &ScanOptions,
+    seeds: &[String],
+    resolve: &(dyn Fn(&str) -> Vec<String> + Send + Sync),
+    fetch: F,
+) -> anyhow_like::Result<ScanReport>
+where
+    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched>,
+{
+    run_pipeline(store, scan_id, options, seeds, None, resolve, fetch)
 }
 
 fn run_pipeline<F>(
@@ -116,6 +149,7 @@ fn run_pipeline<F>(
     options: &ScanOptions,
     seeds: &[String],
     hub: Option<&hub::Hub>,
+    resolve: &(dyn Fn(&str) -> Vec<String> + Send + Sync),
     mut fetch: F,
 ) -> anyhow_like::Result<ScanReport>
 where
@@ -271,8 +305,29 @@ where
         }
     }
 
+    // The liveness stage runs before the crawl and writes the host rows: the crawl should
+    // visit names that answer, and a catch-all vhost must be excluded here rather than
+    // crawled and reported as hundreds of live pages.
+    let mut live_probes: u64 = 0;
+    let live = {
+        let mut probe = |url: &str| {
+            live_probes += 1;
+            fetch(url, &[])
+        };
+        crate::live::stage(store, scan_id, &options.domain, &seeds, resolve, &mut probe)
+            .map_err(|error| error.to_string())?
+    };
+    let crawl_seeds: Vec<String> = if live.alive.is_empty() {
+        seeds.to_vec()
+    } else {
+        live.alive
+            .iter()
+            .map(|host| format!("https://{host}/"))
+            .collect()
+    };
+
     let mut frontier = Frontier::new();
-    for seed in &seeds {
+    for seed in &crawl_seeds {
         frontier.push(seed_item(seed)?);
     }
 
@@ -292,7 +347,12 @@ where
         &BodyBudget::new(),
         // What is left after the robots fetches: the cap counts every request the
         // scanner makes, not just pages.
-        &Cap::new(options.max_requests.saturating_sub(robots_requests).max(1)),
+        &Cap::new(
+            options
+                .max_requests
+                .saturating_sub(robots_requests + live_probes)
+                .max(1),
+        ),
         &AtomicBool::new(false),
         &mut {
             // The crawl engine knows nothing about identity headers; it always asks
@@ -905,6 +965,7 @@ pub fn scan_and_store(store: &Store, scan_id: &str, url: &str, body: &[u8]) -> u
 /// A tiny result alias so this crate does not pull in a dependency for one type.
 pub mod enumerate;
 pub mod hub;
+pub mod live;
 pub mod nuclei;
 pub mod supervisor;
 pub mod verify;
@@ -1369,12 +1430,16 @@ mod tests {
         };
         let requested = std::cell::RefCell::new(Vec::new());
 
-        let report = run_scan(
+        // A resolver that resolves nothing keeps this test about enumeration: with a real
+        // lookup the seed list would depend on the machine's DNS, and every `.test` name
+        // would come back dead.
+        let report = run_scan_with_resolver(
             &store,
             "scanEnum",
             &options,
             &["https://example.com/".to_string()],
-            |url| {
+            &|_host: &str| Vec::new(),
+            |url, _headers| {
                 requested.borrow_mut().push(url.to_string());
                 let body = if url.contains("hackertarget") {
                     b"api.example.com,93.184.216.34\n".to_vec()

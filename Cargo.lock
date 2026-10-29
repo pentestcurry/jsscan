@@ -924,6 +924,7 @@ dependencies = [
 name = "jsscan-runner"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "jsscan-core",
  "jsscan-crawl",
  "jsscan-enum",
@@ -953,6 +954,7 @@ dependencies = [
 name = "jsscan-server"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "jsscan-core",
  "jsscan-crawl",
  "jsscan-harnesspolicy",
