@@ -153,6 +153,8 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/api/health", &["GET"]),
     ("/api/build", &["GET"]),
     ("/api/modules", &["GET"]),
+    ("/api/policy/proposal", &["GET"]),
+    ("/api/policy/approve", &["POST"]),
     ("/api/scans", &["GET", "POST"]),
     ("/api/scans/delete", &["POST"]),
     ("/api/scans/{}", &["GET", "DELETE"]),

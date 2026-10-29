@@ -955,10 +955,12 @@ version = "0.1.0"
 dependencies = [
  "jsscan-core",
  "jsscan-crawl",
+ "jsscan-harnesspolicy",
  "jsscan-module",
  "jsscan-net",
  "jsscan-runner",
  "jsscan-store",
+ "jsscan-vdp",
  "serde_json",
  "sha2",
 ]

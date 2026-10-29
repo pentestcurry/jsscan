@@ -21,6 +21,9 @@ pub struct App {
     queue: Option<std::sync::Arc<Queue>>,
     modules: jsscan_module::Registry,
     hub: jsscan_runner::Hub,
+    /// The harness policy file the approve route writes. Go's default path, settable so
+    /// a test or a deployment with a different tree does not write into the repo.
+    policy_path: String,
 }
 
 impl App {
@@ -30,6 +33,7 @@ impl App {
             queue: None,
             modules: crate::modules::registry(),
             hub: jsscan_runner::Hub::new(),
+            policy_path: default_policy_path(),
         }
     }
 
@@ -40,6 +44,7 @@ impl App {
             queue: Some(queue),
             modules: crate::modules::registry(),
             hub: jsscan_runner::Hub::new(),
+            policy_path: default_policy_path(),
         }
     }
 
@@ -52,6 +57,12 @@ impl App {
 
     pub fn hub(&self) -> &jsscan_runner::Hub {
         &self.hub
+    }
+
+    /// Point the policy pen at another file (tests, and deployments with another tree).
+    pub fn with_policy_path(mut self, path: &str) -> Self {
+        self.policy_path = path.to_string();
+        self
     }
 
     pub(crate) fn store_ref(&self) -> Option<&Store> {
@@ -90,6 +101,8 @@ impl App {
             "/api/health" => Response::json(200, json!({ "status": "ok" })),
             "/api/build" => Response::json(200, json!({ "build": ui::build_stamp() })),
             "/api/modules" => self.module_list(),
+            "/api/policy/proposal" => self.policy_proposal(request),
+            "/api/policy/approve" => self.policy_approve(request),
             "/api/scans" => {
                 if method == "POST" {
                     self.create_scan(request)
@@ -139,6 +152,114 @@ impl App {
             "/api/agent/events" => self.agent_events(request),
             _ => Response::text(404, "404 page not found\n"),
         }
+    }
+
+    /// `GET /api/policy/proposal` — a reviewable draft from the stored record.
+    ///
+    /// Read-only: the draft lives in the response until the operator approves it. The
+    /// handler carries no pen; approving is the separate POST.
+    fn policy_proposal(&self, request: &Request) -> Response {
+        let domain =
+            jsscan_vdp::normalize_domain(&query_text(request, "domain").unwrap_or_default());
+        if domain.is_empty() {
+            return Response::json(400, json!({ "error": "empty domain" }));
+        }
+        let record = self.stored_vdp_record(&domain);
+        let scans = self.estate_scan_count(&domain);
+        let proposal = jsscan_harnesspolicy::build(&domain, record.as_ref(), scans);
+        let has_current = std::path::Path::new(&self.policy_path).exists();
+
+        Response::json(
+            200,
+            json!({
+                "domain": domain,
+                "policy_path": self.policy_path,
+                "has_record": record.is_some(),
+                "has_current": has_current,
+                "proposal": proposal.text,
+                "entries": proposal.entries,
+                "notes": proposal.notes,
+            }),
+        )
+    }
+
+    /// `POST /api/policy/approve` — validate the edited draft and write it.
+    ///
+    /// The previous file, if any, is kept as `.prev`. Approval does not load the policy
+    /// anywhere: the explicit gate-open moment stays in the agent extension.
+    fn policy_approve(&self, request: &Request) -> Response {
+        let body: Value = match serde_json::from_slice(&request.body) {
+            Ok(value) => value,
+            Err(error) => {
+                return Response::json(
+                    400,
+                    json!({ "error": format!("invalid request body: {error}") }),
+                )
+            }
+        };
+        let text = body["text"].as_str().unwrap_or("");
+        if let Err(error) = jsscan_harnesspolicy::validate(text) {
+            return Response::json(400, json!({ "error": error.to_string() }));
+        }
+        let domain = body["domain"].as_str().unwrap_or("");
+        if !domain.is_empty() {
+            let want = jsscan_vdp::normalize_domain(domain);
+            let got = jsscan_harnesspolicy::domain(text);
+            if !want.is_empty() && !got.is_empty() && !got.eq_ignore_ascii_case(&want) {
+                return Response::json(
+                    400,
+                    json!({
+                        "error": format!(
+                            "the policy's domain {got} does not match the request domain {want}"
+                        )
+                    }),
+                );
+            }
+        }
+
+        let backup = match jsscan_harnesspolicy::write(&self.policy_path, text) {
+            Ok(backup) => backup,
+            Err(error) => return internal(error),
+        };
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(text.as_bytes());
+        let hash: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        Response::json(
+            200,
+            json!({
+                "ok": true,
+                "path": self.policy_path,
+                "bytes": text.len(),
+                "sha256": hash,
+                "backup": backup
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default(),
+            }),
+        )
+    }
+
+    /// The stored authorisation record, or `None` when nothing was discovered yet — a
+    /// fact the draft reports rather than an error.
+    fn stored_vdp_record(&self, domain: &str) -> Option<jsscan_vdp::Record> {
+        let store = self.store.as_ref()?;
+        let stored = store.get_vdp_record(domain).ok()??;
+        serde_json::from_slice(&stored.record_json).ok()
+    }
+
+    /// Stored scans for the domain, the draft's context line.
+    fn estate_scan_count(&self, domain: &str) -> i64 {
+        let Some(store) = &self.store else {
+            return 0;
+        };
+        store
+            .list_scans()
+            .map(|scans| {
+                scans
+                    .iter()
+                    .filter(|scan| scan.domain.eq_ignore_ascii_case(domain))
+                    .count() as i64
+            })
+            .unwrap_or(0)
     }
 
     /// `GET /api/modules` — the tool switcher's list.
@@ -1142,6 +1263,13 @@ fn optional_string(body: &Value, key: &str) -> Result<Option<String>, ()> {
     }
 }
 
+fn default_policy_path() -> String {
+    std::env::var("JSSCAN_POLICY")
+        .ok()
+        .filter(|path| !path.trim().is_empty())
+        .unwrap_or_else(|| "harness/policy/jsscan.policy.md".to_string())
+}
+
 fn exists(store: &Store, id: &str) -> bool {
     store.scan_exists(id).unwrap_or(false)
 }
@@ -1632,5 +1760,89 @@ mod tests {
             &Request::new("POST", "/api/scans/delete").with_body(br#"{"ids":[]}"#.to_vec()),
         );
         assert_eq!(empty.status, 400);
+    }
+
+    #[test]
+    fn the_policy_proposal_drafts_from_estate_defaults_without_a_record() {
+        let app = App::new(None);
+        let missing = app.handle(&Request::new("GET", "/api/policy/proposal"));
+        assert_eq!(missing.status, 400);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&missing.body).expect("json")["error"],
+            "empty domain"
+        );
+
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let options: jsscan_core::model::Options =
+            serde_json::from_value(json!({"domain": "example.com"})).expect("options");
+        store.create_scan("s1", &options).expect("create");
+        let app =
+            App::new(Some(store)).with_policy_path(&format!("{}/policy.md", dir.path().display()));
+
+        let response = app.handle(&Request::new(
+            "GET",
+            "/api/policy/proposal?domain=Example.COM",
+        ));
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).expect("json");
+        assert_eq!(body["domain"], "example.com");
+        assert_eq!(body["has_record"], false);
+        assert_eq!(body["has_current"], false);
+        assert_eq!(body["entries"][0]["value"], "*.example.com");
+        assert!(body["proposal"]
+            .as_str()
+            .expect("text")
+            .contains("```policy-json v1"));
+        assert!(!body["notes"].as_array().expect("notes").is_empty());
+    }
+
+    #[test]
+    fn approving_writes_the_file_and_keeps_one_generation() {
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let path = format!("{}/nested/policy.md", dir.path().display());
+        let app = App::new(None).with_policy_path(&path);
+
+        let draft = app.handle(&Request::new(
+            "GET",
+            "/api/policy/proposal?domain=example.com",
+        ));
+        let draft: Value = serde_json::from_slice(&draft.body).expect("json");
+        let text = draft["proposal"].as_str().expect("text").to_string();
+
+        let approve = |text: &str| {
+            app.handle(
+                &Request::new("POST", "/api/policy/approve").with_body(
+                    json!({"domain": "example.com", "text": text})
+                        .to_string()
+                        .into_bytes(),
+                ),
+            )
+        };
+
+        let first = approve(&text);
+        assert_eq!(first.status, 200);
+        let body: Value = serde_json::from_slice(&first.body).expect("json");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["bytes"], text.len());
+        assert_eq!(body["backup"], "");
+        assert!(std::path::Path::new(&path).exists());
+
+        let second = approve(&text);
+        let body: Value = serde_json::from_slice(&second.body).expect("json");
+        assert_eq!(body["backup"], format!("{path}.prev"));
+
+        let invalid = approve("# no block\n");
+        assert_eq!(invalid.status, 400);
+
+        let mismatch = app.handle(
+            &Request::new("POST", "/api/policy/approve").with_body(
+                json!({"domain": "other.com", "text": text})
+                    .to_string()
+                    .into_bytes(),
+            ),
+        );
+        assert_eq!(mismatch.status, 400);
+        assert!(std::fs::read_to_string(&path).expect("read") == text);
     }
 }

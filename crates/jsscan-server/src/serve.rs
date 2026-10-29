@@ -402,14 +402,15 @@ mod tests {
         // this reads until the replay has been seen and then closes the socket.
         let mut stream = TcpStream::connect(address).expect("connect");
         stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
+            .set_read_timeout(Some(Duration::from_millis(300)))
             .expect("timeout");
         stream
             .write_all(b"GET /api/scans/s1/stream HTTP/1.1\r\nhost: localhost\r\n\r\n")
             .expect("write");
         let mut response = String::new();
         let mut buffer = [0u8; 4096];
-        for _ in 0..8 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
             match stream.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(read) => {
@@ -418,7 +419,8 @@ mod tests {
                         break;
                     }
                 }
-                Err(_) => break,
+                // A segment boundary or a quiet moment is not the end of the response.
+                Err(_) => {}
             }
         }
 
