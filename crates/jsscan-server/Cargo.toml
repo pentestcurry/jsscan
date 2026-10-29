@@ -21,4 +21,5 @@ jsscan-pimodel = { path = "../jsscan-pimodel" }
 jsscan-core = { path = "../jsscan-core" }
 jsscan-runner = { path = "../jsscan-runner" }
 jsscan-net = { path = "../jsscan-net" }
+jsscan-render = { path = "../jsscan-render" }
 jsscan-crawl = { path = "../jsscan-crawl" }

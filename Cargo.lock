@@ -961,6 +961,7 @@ dependencies = [
  "jsscan-module",
  "jsscan-net",
  "jsscan-pimodel",
+ "jsscan-render",
  "jsscan-runner",
  "jsscan-store",
  "jsscan-vdp",

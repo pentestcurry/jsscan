@@ -132,6 +132,10 @@ impl App {
             "/api/scans/{}/tls" => self.tls(&params[0]),
             "/api/scans/{}/fingerprint" => self.fingerprint(&params[0]),
             "/api/scans/{}/report" => self.report(&params[0]),
+            "/api/scans/{}/render" => match &self.store {
+                Some(store) => crate::render::handler(store, request, &params[0]),
+                None => scan_not_found(),
+            },
             "/api/scans/{}/diff" => match &self.store {
                 Some(store) => crate::diff::handler(store, request, &params[0]),
                 None => scan_not_found(),
@@ -2543,6 +2547,53 @@ mod tests {
             app.handle(&Request::new("DELETE", "/api/scans/missing/crawl"))
                 .status,
             404
+        );
+    }
+
+    #[test]
+    fn render_without_a_browser_says_so_and_records_the_warning() {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let _guard = LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let options: jsscan_core::model::Options =
+            serde_json::from_value(json!({"domain": "a.test"})).expect("options");
+        store.create_scan("r1", &options).expect("create");
+        store
+            .db()
+            .execute(
+                "INSERT INTO scan_hosts (scan_id, host, status) VALUES ('r1','a.test','alive')",
+                [],
+            )
+            .expect("host");
+        let app = App::new(Some(store.clone()));
+
+        std::env::set_var("JSSCAN_BROWSER", "/nonexistent/chrome");
+        let response =
+            app.handle(&Request::new("POST", "/api/scans/r1/render").with_body(b"{}".to_vec()));
+        std::env::remove_var("JSSCAN_BROWSER");
+
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).expect("json");
+        assert_eq!(body["browser"], "missing");
+        assert!(body["error"]
+            .as_str()
+            .expect("error")
+            .contains("not a readable file"));
+
+        let shell: Value =
+            serde_json::from_slice(&app.handle(&Request::new("GET", "/api/scans/r1")).body)
+                .expect("json");
+        let warnings = shell["warnings"].as_array().expect("warnings");
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.as_str().unwrap_or("").starts_with("render:")),
+            "a missing browser is a persisted warning: {warnings:?}"
         );
     }
 }

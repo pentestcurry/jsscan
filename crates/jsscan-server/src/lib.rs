@@ -170,6 +170,7 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/api/scans/{}/exclude", &["POST", "DELETE"]),
     ("/api/scans/{}/export", &["GET"]),
     ("/api/scans/{}/report", &["GET"]),
+    ("/api/scans/{}/render", &["POST"]),
     ("/api/scans/{}/diff", &["GET"]),
     ("/api/scans/{}/scope", &["POST"]),
     ("/api/scans/{}/exclude-urls", &["POST", "DELETE"]),
@@ -345,6 +346,7 @@ pub mod app;
 pub mod diff;
 pub mod export;
 pub mod modules;
+pub mod render;
 pub mod report;
 pub mod scope_import;
 pub mod serve;
