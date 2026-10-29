@@ -16,6 +16,7 @@ regex = "1"
 rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 
 # The Go code has no `unsafe` anywhere. The port keeps that: even the raw-socket
 # helper is a separate crate with its own audited surface.

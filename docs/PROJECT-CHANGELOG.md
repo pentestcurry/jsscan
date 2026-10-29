@@ -4394,4 +4394,26 @@ differ: the live file is one migration behind (no `net_runs.duration_ms`), so bo
 binaries add it on open. The check that means something compares the two migrations. The
 suite is 541 tests; fmt, clippy and tests green.
 
+### 3.117 Rust cutover, wave 3: the shell and the read surface (2026-10-29)
+
+The Rust server serves the real dashboard now — the same `index.html`, `app.js` and
+`styles.css`, embedded from `cmd/serve/ui`, with the same build stamp folded into
+`{{BUILD}}`, `no-store` on the shell and assets, and `/scan/{id}` and `/history` answering
+the shell. The route table mirrors Go's registered surface, and an unknown path answers
+Go's plain-text 404 rather than a JSON envelope it invented.
+
+Every store-backed read route is ported: scan list with `?domain=`, the scan shell, URLs
+with host grouping and paging, params with the rendered request skeleton, secrets, hosts,
+names, nuclei, authdiff, TLS, fingerprint, module exports, source names, the VDP list and
+stored record, and the agent log. The gate reports 21/21 identical on a fixture and on a
+copy of the live estate; fourteen routes stay deferred with a wave number each.
+
+Two measurement faults were fixed before they could be mistaken for progress: the route
+gate was giving Go an empty store while Rust read the fixture, and `cargo run` was
+recompiling inside the gate's readiness window. A value-level comparison — keys are not
+the whole contract — then found three real drifts: Go normalises null TLS arrays to `[]`
+and folds the legacy `ja3`/`ja3s` keys, a nil nuclei slice marshals as `null`, and
+`/params` sends a lean nine-field row rather than the stored one. All three are fixed;
+the value comparison across the shell and the tab reads is clean.
+
 

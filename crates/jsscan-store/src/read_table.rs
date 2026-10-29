@@ -1,14 +1,12 @@
-//! Honest, generic reads for tables whose rows have no model type yet.
+//! Reads for tables whose rows have no Rust model type.
 //!
-//! `scan_module_exports` and `scan_source_names` exist in the schema and are written by
-//! the Go stages, but nothing in Rust has needed their shape. Rather than invent a
-//! struct per table (and get it subtly wrong), this reads the columns the table has and
-//! names them in the JSON — the response matches the database by construction.
+//! `scan_module_exports` and `scan_source_names` are written by the Go stages and read
+//! here as objects keyed by column name. The columns and the ORDER BY are copied from the
+//! Go queries rather than inferred: `SELECT *` shipped `scan_id` and rowid order, which
+//! differs from the Go server on every row while the envelope keys still match.
 //!
-//! **Debt:** no ordering beyond `rowid`, and no typing beyond SQLite's. Both are fine
-//! for a dashboard table that sorts client-side and wrong for anything that diffs
-//! across scans; `read_authdiff`/`read_findings` exist precisely because those two
-//! needed a stated order.
+//! `load_table` remains for a table nobody has queried yet; it is honest about being
+//! untyped and unordered, and it is not on a route.
 
 use anyhow::Result;
 use rusqlite::types::ValueRef;
@@ -48,14 +46,62 @@ pub fn load_table(store: &Store, table: &str, scan_id: &str) -> Result<Vec<Value
     Ok(out)
 }
 
-/// Module exports for a scan.
+/// Module exports for a scan, in Go's order and with Go's columns.
+///
+/// The column list is the contract here: `SELECT *` would ship `scan_id` and this route's
+/// rows would differ from the Go server's on every row while the top-level keys still
+/// matched.
 pub fn load_module_exports(store: &Store, scan_id: &str) -> Result<Vec<Value>> {
-    load_table(store, "scan_module_exports", scan_id)
+    named_rows(
+        store,
+        "SELECT host, source_url, module_id, exported_symbol, ref_url
+         FROM scan_module_exports WHERE scan_id=?1
+         ORDER BY source_url, exported_symbol, ref_url",
+        &[
+            "host",
+            "source_url",
+            "module_id",
+            "exported_symbol",
+            "ref_url",
+        ],
+        scan_id,
+    )
 }
 
-/// Source names for a scan.
+/// Source-map identifiers for a scan, ordered by map then name as Go reads them.
 pub fn load_source_names(store: &Store, scan_id: &str) -> Result<Vec<Value>> {
-    load_table(store, "scan_source_names", scan_id)
+    named_rows(
+        store,
+        "SELECT host, source_url, name
+         FROM scan_source_names WHERE scan_id=?1 ORDER BY source_url, name",
+        &["host", "source_url", "name"],
+        scan_id,
+    )
+}
+
+fn named_rows(store: &Store, sql: &str, columns: &[&str], scan_id: &str) -> Result<Vec<Value>> {
+    let conn = store.read_db();
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([scan_id], |row| {
+        let mut object = Map::new();
+        for (index, name) in columns.iter().enumerate() {
+            let value = match row.get_ref(index)? {
+                ValueRef::Null => Value::Null,
+                ValueRef::Integer(number) => Value::from(number),
+                ValueRef::Real(number) => Value::from(number),
+                ValueRef::Text(text) => Value::from(String::from_utf8_lossy(text).into_owned()),
+                ValueRef::Blob(bytes) => Value::from(String::from_utf8_lossy(bytes).into_owned()),
+            };
+            object.insert((*name).to_string(), value);
+        }
+        Ok(Value::Object(object))
+    })?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

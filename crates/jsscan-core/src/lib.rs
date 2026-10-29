@@ -7,6 +7,7 @@
 pub mod model;
 pub mod testtemp;
 pub mod timeutil;
+pub mod tlsinfo;
 
 pub use model::{
     Event, FindingRow, Options, ParamRow, Scan, ScanListItem, SecretRow, Status, UrlRow,

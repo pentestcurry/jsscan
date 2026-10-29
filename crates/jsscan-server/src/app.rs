@@ -1,17 +1,18 @@
 //! Router with state: the store.
 //!
-//! The stateless `handle` stays as the route table's owner; this wraps it and adds the
-//! routes that need data. Keeping them separate means a route that forgets the store
-//! cannot answer with a 500 — an endpoint with no store returns an empty list, because
-//! "nothing configured" and "the database broke" are different facts and the dashboard
-//! should not have to guess which it is seeing.
+//! The Go server's handlers are the contract, one for one: envelope keys, paging
+//! defaults, and which empty list is `[]` and which is `null` all come from that code.
+//! The stateless pieces (route table, `match_route`) live in the crate root, so a route
+//! the table does not know is the router's answer, not a handler's.
 
-use serde_json::json;
+use std::collections::HashMap;
+
+use serde_json::{json, Value};
 
 use jsscan_runner::{Job, Queue, ScanOptions};
-use jsscan_store::Store;
+use jsscan_store::{Store, UrlPageArgs};
 
-use crate::{handle as route, Request, Response};
+use crate::{match_route, ui, Request, Response, ROUTES};
 
 /// The server's state.
 pub struct App {
@@ -33,123 +34,602 @@ impl App {
     }
 
     pub fn handle(&self, request: &Request) -> Response {
-        if let Some(rest) = request.path.strip_prefix("/api/scans/") {
-            if let Some((id, kind)) = rest.split_once('/') {
-                return self.scan_child(request, id, kind);
-            }
-            return self.scan_detail(request, rest);
+        let method = request.method.to_uppercase();
+
+        // Go serves the UI by prefix under /assets/ and redirects the bare prefix to the
+        // slash form, so a mistyped link still lands on the listing.
+        if request.path == "/assets" {
+            return Response::text(301, "").with_header("location", "/assets/");
         }
-        match request.path.as_str() {
-            "/api/scans" if request.method.eq_ignore_ascii_case("POST") => {
-                self.create_scan(request)
+        if let Some(asset_path) = request.path.strip_prefix("/assets/") {
+            if method != "GET" {
+                return method_not_allowed(&["GET"]);
             }
-            "/api/scans" => self.scans(request),
-            _ => route(request),
+            return ui::asset(asset_path);
+        }
+
+        let Some((route, params, methods)) = match_route(ROUTES, &request.path) else {
+            return Response::text(404, "404 page not found\n");
+        };
+        if !methods.iter().any(|allowed| *allowed == method) {
+            return method_not_allowed(methods);
+        }
+
+        match route {
+            "/" | "/scan/{}" | "/history" => ui::index(),
+            "/api/health" => Response::json(200, json!({ "status": "ok" })),
+            "/api/build" => Response::json(200, json!({ "build": ui::build_stamp() })),
+            "/api/scans" => {
+                if method == "POST" {
+                    self.create_scan(request)
+                } else {
+                    self.scans(request)
+                }
+            }
+            "/api/scans/{}" => self.scan_shell(&params[0]),
+            "/api/scans/{}/urls" => self.urls(request, &params[0]),
+            "/api/scans/{}/params" => self.params(request, &params[0]),
+            "/api/scans/{}/secrets" => self.secrets(&params[0]),
+            "/api/scans/{}/hosts" => self.hosts(&params[0]),
+            "/api/scans/{}/names" => self.names(request, &params[0]),
+            "/api/scans/{}/nuclei" => self.nuclei(&params[0]),
+            "/api/scans/{}/authdiff" => self.authdiff(&params[0]),
+            "/api/scans/{}/tls" => self.tls(&params[0]),
+            "/api/scans/{}/fingerprint" => self.fingerprint(&params[0]),
+            "/api/scans/{}/module-exports" => self.module_exports(request, &params[0]),
+            "/api/scans/{}/source-names" => self.source_names(&params[0]),
+            "/api/scans/{}/verify-secrets" => self.verify_secrets(request, &params[0]),
+            "/api/vdp" => self.vdp_list(),
+            "/api/vdp/{}" => self.vdp_get(request, &params[0]),
+            "/api/agent/events" => self.agent_events(request),
+            _ => Response::text(404, "404 page not found\n"),
         }
     }
 
-    /// `/api/scans/{id}/urls` and `/api/scans/{id}/secrets`.
-    ///
-    /// No paging yet: the whole list is returned. That is a correctness-safe default
-    /// for a scan of this size and a bad one for a scan of a real target, so it is
-    /// debt with a name rather than a guess at an argument shape.
-    fn scan_child(&self, request: &Request, id: &str, kind: &str) -> Response {
-        // The one mutation under /api/scans/{id}/ so far. It answers with the shell and
-        // the verdict counts in one frame, which is what the dashboard's Secrets tab
-        // paints — and what the Go handler returns.
-        if kind == "verify-secrets" {
-            return self.verify_secrets(request, id);
+    /// `GET /api/scans` — the history list, a bare array as Go writes the slice.
+    fn scans(&self, request: &Request) -> Response {
+        let domain = query_text(request, "domain")
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+
+        let items = match &self.store {
+            None => Vec::new(),
+            Some(store) => {
+                let listed = if domain.is_empty() {
+                    store.list_scans()
+                } else {
+                    store.list_scans_by_domain(&domain)
+                };
+                match listed {
+                    Ok(items) => items,
+                    // A broken database is a 500 and says so; it is not "no scans".
+                    Err(error) => return internal(error),
+                }
+            }
+        };
+
+        match serde_json::to_value(&items) {
+            Ok(value) => Response::json(200, value),
+            Err(error) => internal(error),
         }
-        if request.method.to_uppercase() != "GET" {
-            return Response::json(405, json!({ "error": "method not allowed" }));
+    }
+
+    /// `GET /api/scans/{id}` — the shell, with the operator's own credentials dropped.
+    fn scan_shell(&self, id: &str) -> Response {
+        let Some(store) = &self.store else {
+            return scan_not_found();
+        };
+        match jsscan_store::read_scan::get_scan_shell_json(store, id) {
+            Ok(Some(shell)) => Response::json(200, shell),
+            Ok(None) => scan_not_found(),
+            Err(error) => internal(error),
+        }
+    }
+
+    /// `GET /api/scans/{id}/urls` — host-grouped by default, row-grouped on `group=url`.
+    fn urls(&self, request: &Request, id: &str) -> Response {
+        let Some(store) = &self.store else {
+            return scan_not_found();
+        };
+
+        let filter = query_text(request, "filter").unwrap_or_default();
+        const FILTERS: [&str; 12] = [
+            "",
+            "all",
+            "in_scope",
+            "out_of_scope",
+            "page",
+            "js",
+            "other",
+            "route",
+            "verified",
+            "unverified",
+            "config-probe",
+            "ws-discovery",
+        ];
+        if !FILTERS.contains(&filter.as_str()) {
+            return Response::json(400, json!({ "error": "invalid URI filter" }));
+        }
+        let filter = if filter.is_empty() {
+            "in_scope".to_string()
+        } else {
+            filter
+        };
+
+        let sort = query_text(request, "sort").unwrap_or_default();
+        if !matches!(sort.as_str(), "" | "count_asc" | "count_desc") {
+            return Response::json(400, json!({ "error": "invalid URI sort" }));
+        }
+
+        let offset = query_i64(request, "offset", 0);
+        let limit = query_i64(request, "limit", 100);
+        let search = query_text(request, "q").unwrap_or_default();
+
+        let url_excluded = match jsscan_store::load_url_exclusions(store, id) {
+            Ok(rows) => rows,
+            Err(error) => return internal(error),
+        };
+        let host_excluded = match jsscan_store::load_exclusions(store, id) {
+            Ok(rows) => rows,
+            Err(error) => return internal(error),
+        };
+        let hosts = match jsscan_store::load_hosts(store, id) {
+            Ok(rows) => rows,
+            Err(error) => return internal(error),
+        };
+
+        let args = UrlPageArgs {
+            scan_id: id,
+            url_excluded: &url_excluded,
+            host_excluded: &host_excluded,
+            hosts: &hosts,
+            offset,
+            limit,
+            filter: &filter,
+            search: &search,
+            sort: &sort,
+        };
+        let page = if query_text(request, "group").as_deref() == Some("url") {
+            jsscan_store::get_url_page(store, &args)
+        } else {
+            jsscan_store::get_url_page_by_host(store, &args)
+        };
+
+        match page {
+            Ok(page) => match serde_json::to_value(page) {
+                Ok(value) => Response::json(200, value),
+                Err(error) => internal(error),
+            },
+            Err(error) => {
+                let message = error.to_string();
+                if message.contains("scan not found") {
+                    Response::json(404, json!({ "error": message }))
+                } else {
+                    internal(error)
+                }
+            }
+        }
+    }
+
+    /// `GET /api/scans/{id}/params` — Go's paging envelope over a lean row shape.
+    ///
+    /// The wire row is nine fields, not the stored row: `bound`, `occurrences` and
+    /// `value_kind` are scan-time facts the tab does not render, and the skeleton is
+    /// the one thing the reader needs that the row does not store.
+    fn params(&self, request: &Request, id: &str) -> Response {
+        let Some(store) = &self.store else {
+            return scan_not_found();
+        };
+        if !exists(store, id) {
+            return scan_not_found();
+        }
+
+        let mut limit = query_i64(request, "limit", 100);
+        if limit < 1 {
+            limit = 100;
+        }
+        if limit > 500 {
+            limit = 500;
+        }
+        let offset = query_i64(request, "offset", 0).max(0);
+        let host_filter = query_text(request, "host").unwrap_or_default();
+        let type_filter = query_text(request, "type").unwrap_or_default();
+
+        let mut rows = match jsscan_store::load_params(store, id) {
+            Ok(rows) => rows,
+            Err(error) => return internal(error),
+        };
+        if !host_filter.is_empty() {
+            rows.retain(|row| row.host == host_filter);
+        }
+        if !type_filter.is_empty() {
+            rows.retain(|row| row.param_type == type_filter);
+        }
+
+        let total = rows.len() as i64;
+        let (offset, limit) = if query_text(request, "all").as_deref() == Some("1") {
+            // The Parameters tab's read: the whole set, once, on tab open.
+            (0, total)
+        } else {
+            (offset, limit)
+        };
+        let page: Vec<Value> = rows
+            .into_iter()
+            .skip(offset as usize)
+            .take(limit as usize)
+            .map(|row| {
+                json!({
+                    "scan_id": row.scan_id,
+                    "host": row.host,
+                    "param_name": row.param_name,
+                    "source_url": row.source_url,
+                    "param_type": row.param_type,
+                    "http_method": row.http_method,
+                    "endpoint": row.endpoint,
+                    "body_shape": row.body_shape,
+                    "skeleton": row.skeleton,
+                })
+            })
+            .collect();
+
+        Response::json(
+            200,
+            json!({
+                "params": page,
+                "total": total,
+                "offset": offset,
+                "limit": limit,
+            }),
+        )
+    }
+
+    /// `GET /api/scans/{id}/secrets` — rows verbatim, `total` the whole row count.
+    fn secrets(&self, id: &str) -> Response {
+        let Some(store) = &self.store else {
+            return scan_not_found();
+        };
+        if !exists(store, id) {
+            return scan_not_found();
+        }
+        match jsscan_store::load_secrets(store, id) {
+            Ok(rows) => {
+                let total = rows.len();
+                Response::json(200, json!({ "secrets": rows, "total": total }))
+            }
+            Err(error) => internal(error),
+        }
+    }
+
+    /// `GET /api/scans/{id}/hosts` — the rows the shell no longer carries.
+    fn hosts(&self, id: &str) -> Response {
+        let Some(store) = &self.store else {
+            return scan_not_found();
+        };
+        if !exists(store, id) {
+            return scan_not_found();
+        }
+        match jsscan_store::load_hosts(store, id) {
+            Ok(rows) => {
+                let total = rows.len();
+                let rows: Vec<Value> = rows
+                    .into_iter()
+                    .map(|host| {
+                        let mut value = serde_json::to_value(&host).unwrap_or(Value::Null);
+                        if let Some(tls) = value.get_mut("tls_info") {
+                            *tls = jsscan_core::tlsinfo::normalise(tls.take());
+                        }
+                        value
+                    })
+                    .collect();
+                Response::json(200, json!({ "hosts": rows, "total": total }))
+            }
+            Err(error) => internal(error),
+        }
+    }
+
+    /// `GET /api/scans/{id}/names` — filter and page in memory; `total` is the whole set.
+    fn names(&self, request: &Request, id: &str) -> Response {
+        let Some(store) = &self.store else {
+            return scan_not_found();
+        };
+        if !exists(store, id) {
+            return scan_not_found();
+        }
+
+        let query = query_text(request, "q")
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+        let mut limit = query_i64(request, "limit", 1000);
+        if limit < 1 {
+            limit = 1000;
+        }
+        if limit > 5000 {
+            limit = 5000;
+        }
+        let offset = query_i64(request, "offset", 0).max(0);
+
+        let mut rows = match jsscan_store::load_names(store, id) {
+            Ok(rows) => rows,
+            Err(error) => return internal(error),
+        };
+        let total = rows.len();
+        if !query.is_empty() {
+            rows.retain(|row| row.name.to_lowercase().contains(&query));
+        }
+        let offset = (offset as usize).min(rows.len());
+        rows = rows.into_iter().skip(offset).collect();
+        rows.truncate(limit as usize);
+        let matched = rows.len();
+
+        Response::json(
+            200,
+            json!({ "names": rows, "total": total, "matched": matched }),
+        )
+    }
+
+    /// `GET /api/scans/{id}/nuclei` — the stored summary plus the result rows.
+    fn nuclei(&self, id: &str) -> Response {
+        let Some(store) = &self.store else {
+            return scan_not_found();
+        };
+        let shell = match jsscan_store::read_scan::get_scan_shell_json(store, id) {
+            Ok(Some(shell)) => shell,
+            Ok(None) => return scan_not_found(),
+            Err(error) => return internal(error),
+        };
+        let rows = match jsscan_store::load_nuclei(store, id) {
+            Ok(rows) => rows,
+            Err(error) => return internal(error),
+        };
+        let summary = shell.get("nuclei").cloned().unwrap_or(Value::Null);
+        // Go loads the rows into a nil slice when the table is empty, and a nil slice
+        // marshals as null — the tab distinguishes that from "the stage never ran".
+        let results = if rows.is_empty() {
+            Value::Null
+        } else {
+            serde_json::to_value(&rows).unwrap_or(Value::Null)
+        };
+        Response::json(
+            200,
+            json!({
+                "scan_id": id,
+                "domain": shell.get("domain").cloned().unwrap_or(Value::Null),
+                "nuclei": summary,
+                "nuclei_results": results,
+                "count": rows.len(),
+            }),
+        )
+    }
+
+    /// `GET /api/scans/{id}/authdiff` — a bare array, as Go writes the slice.
+    fn authdiff(&self, id: &str) -> Response {
+        let Some(store) = &self.store else {
+            return scan_not_found();
+        };
+        if !exists(store, id) {
+            return scan_not_found();
+        }
+        match jsscan_store::load_authdiff(store, id) {
+            Ok(rows) => match serde_json::to_value(rows) {
+                Ok(value) => Response::json(200, value),
+                Err(error) => internal(error),
+            },
+            Err(error) => internal(error),
+        }
+    }
+
+    /// `GET /api/scans/{id}/tls` — hosts that have a parsed TLS record.
+    fn tls(&self, id: &str) -> Response {
+        let Some(store) = &self.store else {
+            return scan_not_found();
+        };
+        let shell = match jsscan_store::read_scan::get_scan_shell_json(store, id) {
+            Ok(Some(shell)) => shell,
+            Ok(None) => return scan_not_found(),
+            Err(error) => return internal(error),
+        };
+        let hosts = match jsscan_store::load_hosts(store, id) {
+            Ok(rows) => rows,
+            Err(error) => return internal(error),
+        };
+        let rows: Vec<Value> = hosts
+            .into_iter()
+            .filter_map(|host| {
+                host.tls_info.map(|info| {
+                    json!({
+                        "host": host.host,
+                        "tls_info": jsscan_core::tlsinfo::normalise(info),
+                    })
+                })
+            })
+            .collect();
+
+        // Go's nil slice marshals to null, and the tab distinguishes "no TLS records"
+        // from "the read failed" by the status, not by an empty array.
+        let tls_hosts = if rows.is_empty() {
+            Value::Null
+        } else {
+            Value::Array(rows)
+        };
+        let count = tls_hosts.as_array().map_or(0, Vec::len);
+        Response::json(
+            200,
+            json!({
+                "scan_id": id,
+                "domain": shell.get("domain").cloned().unwrap_or(Value::Null),
+                "tls_hosts": tls_hosts,
+                "count": count,
+            }),
+        )
+    }
+
+    /// `GET /api/scans/{id}/fingerprint` — the counts a caching reader validates against.
+    fn fingerprint(&self, id: &str) -> Response {
+        let Some(store) = &self.store else {
+            return scan_not_found();
+        };
+        match jsscan_store::read_scan::scan_fingerprint(store, id) {
+            Ok(Some(fingerprint)) => Response::json(200, fingerprint),
+            Ok(None) => scan_not_found(),
+            Err(error) => internal(error),
+        }
+    }
+
+    /// `GET /api/scans/{id}/module-exports` — structure facts, bounded at the read.
+    fn module_exports(&self, request: &Request, id: &str) -> Response {
+        let Some(store) = &self.store else {
+            return scan_not_found();
+        };
+        if !exists(store, id) {
+            return scan_not_found();
+        }
+        let mut limit = query_i64(request, "limit", 1000);
+        if limit < 1 {
+            limit = 1000;
+        }
+        if limit > 5000 {
+            limit = 5000;
+        }
+        match jsscan_store::load_module_exports(store, id) {
+            Ok(mut rows) => {
+                let total = rows.len();
+                rows.truncate(limit as usize);
+                Response::json(200, json!({ "rows": rows, "total": total }))
+            }
+            Err(error) => internal(error),
+        }
+    }
+
+    /// `GET /api/scans/{id}/source-names` — identifiers grouped by the map they came from.
+    fn source_names(&self, id: &str) -> Response {
+        let Some(store) = &self.store else {
+            return scan_not_found();
+        };
+        if !exists(store, id) {
+            return scan_not_found();
+        }
+        let rows = match jsscan_store::load_source_names(store, id) {
+            Ok(rows) => rows,
+            Err(error) => return internal(error),
+        };
+
+        let total = rows.len();
+        let mut order: Vec<String> = Vec::new();
+        let mut groups: HashMap<String, (String, Vec<String>)> = HashMap::new();
+        for row in &rows {
+            let source_url = row["source_url"].as_str().unwrap_or_default().to_string();
+            let host = row["host"].as_str().unwrap_or_default().to_string();
+            let name = row["name"].as_str().unwrap_or_default().to_string();
+            let entry = groups.entry(source_url.clone()).or_insert_with(|| {
+                order.push(source_url.clone());
+                (host, Vec::new())
+            });
+            entry.1.push(name);
+        }
+
+        let maps: Vec<Value> = order
+            .into_iter()
+            .filter_map(|source_url| {
+                groups.remove(&source_url).map(|(host, names)| {
+                    json!({
+                        "host": host,
+                        "source_url": source_url,
+                        "count": names.len(),
+                        "names": names,
+                    })
+                })
+            })
+            .collect();
+
+        Response::json(200, json!({ "maps": maps, "total": total }))
+    }
+
+    /// `GET /api/vdp` — domains with a stored authorisation record.
+    fn vdp_list(&self) -> Response {
+        let Some(store) = &self.store else {
+            return Response::json(200, json!({ "records": [] }));
+        };
+        match store.list_vdp_records() {
+            Ok(records) => Response::json(200, json!({ "records": records })),
+            Err(error) => internal(error),
+        }
+    }
+
+    /// `GET /api/vdp/{domain}` — the stored record.
+    ///
+    /// Go runs a lookup when nothing is stored or `refresh=1` is given. That is a bounded
+    /// set of GETs against public policy pages and belongs to the vdp crate; until it
+    /// lands this answers 501 rather than pretending the domain publishes no policy.
+    fn vdp_get(&self, request: &Request, domain: &str) -> Response {
+        let domain = normalize_domain(domain);
+        if domain.is_empty() {
+            return Response::json(400, json!({ "error": "empty domain" }));
+        }
+        if query_text(request, "refresh").as_deref() == Some("1") {
+            return Response::json(
+                501,
+                json!({ "error": "live VDP lookup is not ported yet (wave 9)" }),
+            );
         }
         let Some(store) = &self.store else {
-            return Response::json(404, json!({ "error": "scan not found" }));
+            return Response::json(
+                501,
+                json!({ "error": "live VDP lookup is not ported yet (wave 9)" }),
+            );
         };
-
-        let result = match kind {
-            "urls" => {
-                jsscan_store::load_urls(store, id).map(|rows| ("urls", serde_json::to_value(rows)))
-            }
-            "secrets" => jsscan_store::load_secrets(store, id)
-                .map(|rows| ("secrets", serde_json::to_value(rows))),
-            "params" => {
-                // Go pages this route: the response is an envelope with limit, offset
-                // and total, and the rows are a page of it. Returning everything made
-                // the row count disagree with the dashboard on a real scan (163 vs 100).
-                let limit: usize = query_number(request, "limit").unwrap_or(100).min(1000);
-                let offset: usize = query_number(request, "offset").unwrap_or(0);
-                match jsscan_store::load_params(store, id) {
-                    Ok(rows) => {
-                        let total = rows.len();
-                        let page: Vec<_> = rows.into_iter().skip(offset).take(limit).collect();
-                        Ok((
-                            "params",
-                            Ok(json!({
-                                "limit": limit,
-                                "offset": offset,
-                                "total": total,
-                                "params": page,
-                            })),
-                        ))
-                    }
-                    Err(error) => Err(error),
-                }
-            }
-            "hosts" => jsscan_store::load_hosts(store, id)
-                .map(|rows| ("hosts", serde_json::to_value(rows))),
-            "names" => jsscan_store::load_names(store, id)
-                .map(|rows| ("names", serde_json::to_value(rows))),
-            "findings" => jsscan_store::load_findings(store, id)
-                .map(|rows| ("findings", serde_json::to_value(rows))),
-            "nuclei" => jsscan_store::load_nuclei(store, id)
-                .map(|rows| ("nuclei", serde_json::to_value(rows))),
-            "authdiff" => jsscan_store::load_authdiff(store, id)
-                .map(|rows| ("authdiff", serde_json::to_value(rows))),
-            "module-exports" => jsscan_store::load_module_exports(store, id)
-                .map(|rows| ("module-exports", serde_json::to_value(rows))),
-            "source-names" => jsscan_store::load_source_names(store, id)
-                .map(|rows| ("source-names", serde_json::to_value(rows))),
-            "exclusions" => {
-                let hosts = jsscan_store::load_exclusions(store, id);
-                let urls = jsscan_store::load_url_exclusions(store, id);
-                match (hosts, urls) {
-                    (Ok(hosts), Ok(urls)) => {
-                        Ok(("exclusions", Ok(json!({ "hosts": hosts, "urls": urls }))))
-                    }
-                    (Err(error), _) | (_, Err(error)) => Err(error),
-                }
-            }
-            "evidence" => {
-                // Rows and count together: the count is what the dashboard badge shows,
-                // and computing it twice from different reads would let them disagree.
-                let rows = jsscan_store::load_evidence(store, id);
-                let count = jsscan_store::evidence_count(store, id);
-                match (rows, count) {
-                    (Ok(rows), Ok(count)) => {
-                        Ok(("evidence", Ok(json!({ "count": count, "evidence": rows }))))
-                    }
-                    (Err(error), _) | (_, Err(error)) => Err(error),
-                }
-            }
-            "summary" => jsscan_store::load_hosts(store, id).map(|rows| {
-                (
-                    "summary",
-                    serde_json::to_value(jsscan_store::host_summary(&rows)),
+        match store.get_vdp_record(&domain) {
+            Ok(Some(record)) => {
+                let body: Value =
+                    serde_json::from_slice(&record.record_json).unwrap_or(Value::Null);
+                Response::json(
+                    200,
+                    json!({
+                        "domain": domain,
+                        "verdict": record.verdict,
+                        "fetched_at": record.fetched_at,
+                        "source": "stored",
+                        "record": body,
+                    }),
                 )
-            }),
-            _ => return Response::json(404, json!({ "error": "not found" })),
-        };
+            }
+            Ok(None) => Response::json(
+                501,
+                json!({ "error": "live VDP lookup is not ported yet (wave 9)" }),
+            ),
+            Err(error) => internal(error),
+        }
+    }
 
-        match result {
-            // Evidence answers an object of its own (rows plus count); wrapping that in
-            // another key would nest it as {"evidence": {"evidence": [...]}}. Params
-            // answers Go's paging envelope for the same reason.
-            Ok(("evidence", Ok(value))) => Response::json(200, value),
-            Ok(("params", Ok(value))) => Response::json(200, value),
-            Ok((key, Ok(value))) => Response::json(200, json!({ key: value })),
-            Ok((_, Err(error))) => Response::json(500, json!({ "error": error.to_string() })),
-            Err(error) => Response::json(500, json!({ "error": error.to_string() })),
+    /// `GET /api/agent/events` — the bounded log, oldest first.
+    fn agent_events(&self, request: &Request) -> Response {
+        let Some(store) = &self.store else {
+            return Response::json(200, json!([]));
+        };
+        let limit = query_i64(request, "limit", 250).clamp(1, 1000) as usize;
+        match store.list_agent_events(limit) {
+            Ok(events) => {
+                let rows: Vec<Value> = events
+                    .into_iter()
+                    .map(|event| {
+                        let mut row = serde_json::Map::new();
+                        row.insert("id".into(), json!(event.id));
+                        row.insert("ts".into(), json!(event.ts));
+                        if !event.session_id.is_empty() {
+                            row.insert("session_id".into(), json!(event.session_id));
+                        }
+                        row.insert("kind".into(), json!(event.kind));
+                        row.insert("msg".into(), json!(event.msg));
+                        if let Some(data) = event.data {
+                            row.insert("data".into(), data);
+                        }
+                        Value::Object(row)
+                    })
+                    .collect();
+                Response::json(200, Value::Array(rows))
+            }
+            Err(error) => internal(error),
         }
     }
 
@@ -164,11 +644,11 @@ impl App {
             return Response::json(405, json!({ "error": "method not allowed" }));
         }
         let Some(store) = &self.store else {
-            return Response::json(404, json!({ "error": "scan not found" }));
+            return scan_not_found();
         };
         match jsscan_store::read_scan::load_scan_row(store, id) {
-            Ok(None) => return Response::json(404, json!({ "error": "scan not found" })),
-            Err(error) => return Response::json(500, json!({ "error": error.to_string() })),
+            Ok(None) => return scan_not_found(),
+            Err(error) => return internal(error),
             Ok(Some(_)) => {}
         }
 
@@ -178,7 +658,7 @@ impl App {
         let (checked, verified, not_confirmed) =
             match jsscan_store::secret_verdict_counts(store, id) {
                 Ok(counts) => counts,
-                Err(error) => return Response::json(500, json!({ "error": error.to_string() })),
+                Err(error) => return internal(error),
             };
         let scan = match jsscan_store::read_scan::load_scan_row(store, id) {
             Ok(Some(scan)) => scan,
@@ -187,7 +667,7 @@ impl App {
             Ok(None) => {
                 return Response::json(500, json!({ "error": "scan vanished during verification" }))
             }
-            Err(error) => return Response::json(500, json!({ "error": error.to_string() })),
+            Err(error) => return internal(error),
         };
 
         match serde_json::to_value(&scan) {
@@ -202,24 +682,7 @@ impl App {
                     "rejected": not_confirmed,
                 }),
             ),
-            Err(error) => Response::json(500, json!({ "error": error.to_string() })),
-        }
-    }
-
-    fn scan_detail(&self, request: &Request, id: &str) -> Response {
-        if request.method.to_uppercase() != "GET" {
-            return Response::json(405, json!({ "error": "method not allowed" }));
-        }
-        let Some(store) = &self.store else {
-            return Response::json(404, json!({ "error": "scan not found" }));
-        };
-        match jsscan_store::read_scan::load_scan_row(store, id) {
-            Ok(Some(scan)) => match serde_json::to_value(&scan) {
-                Ok(value) => Response::json(200, value),
-                Err(error) => Response::json(500, json!({ "error": error.to_string() })),
-            },
-            Ok(None) => Response::json(404, json!({ "error": "scan not found" })),
-            Err(error) => Response::json(500, json!({ "error": error.to_string() })),
+            Err(error) => internal(error),
         }
     }
 
@@ -231,7 +694,7 @@ impl App {
             return Response::json(503, json!({ "error": "no store configured" }));
         };
 
-        let body: serde_json::Value = match serde_json::from_slice(&request.body) {
+        let body: Value = match serde_json::from_slice(&request.body) {
             Ok(value) => value,
             Err(error) => {
                 return Response::json(400, json!({ "error": format!("bad json: {error}") }))
@@ -288,34 +751,42 @@ impl App {
                     ),
                 }
             }
-            Err(error) => Response::json(500, json!({ "error": error.to_string() })),
+            Err(error) => internal(error),
         }
     }
+}
 
-    fn scans(&self, request: &Request) -> Response {
-        if request.method.to_uppercase() != "GET" {
-            return Response::json(
-                405,
-                json!({ "error": "method not allowed", "path": "/api/scans" }),
-            );
-        }
+fn exists(store: &Store, id: &str) -> bool {
+    store.scan_exists(id).unwrap_or(false)
+}
 
-        let items = match &self.store {
-            None => Vec::new(),
-            Some(store) => match store.list_scans() {
-                Ok(items) => items,
-                Err(error) => {
-                    // A broken database is a 500 and says so; it is not "no scans".
-                    return Response::json(500, json!({ "error": error.to_string() }));
-                }
-            },
-        };
+fn scan_not_found() -> Response {
+    Response::json(404, json!({ "error": "scan not found" }))
+}
 
-        match serde_json::to_value(&items) {
-            Ok(value) => Response::json(200, json!({ "scans": value })),
-            Err(error) => Response::json(500, json!({ "error": error.to_string() })),
+fn internal(error: impl std::fmt::Display) -> Response {
+    Response::json(500, json!({ "error": error.to_string() }))
+}
+
+fn method_not_allowed(methods: &[&str]) -> Response {
+    Response::text(405, "405 Method Not Allowed\n").with_header("allow", &methods.join(", "))
+}
+
+/// `NormalizeDomain`: lowercase, strip scheme, path, port and a trailing dot.
+fn normalize_domain(text: &str) -> String {
+    let mut domain = text.trim().to_lowercase();
+    if let Some(index) = domain.find("://") {
+        domain = domain[index + 3..].to_string();
+    }
+    if let Some(index) = domain.find(['/', '?', '#']) {
+        domain.truncate(index);
+    }
+    if let Some((host, port)) = domain.rsplit_once(':') {
+        if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+            domain = host.to_string();
         }
     }
+    domain.trim_end_matches('.').to_string()
 }
 
 /// Monotonic-enough ids: the clock in nanoseconds. Two creates in the same nanosecond
@@ -331,15 +802,22 @@ fn next_id() -> u128 {
     now + bump
 }
 
-/// A numeric query parameter, if present and parseable.
-fn query_number(request: &Request, name: &str) -> Option<usize> {
+fn query_i64(request: &Request, name: &str, fallback: i64) -> i64 {
     request
         .query
         .iter()
         .find(|(key, _)| key == name)
         .and_then(|(_, value)| value.parse().ok())
+        .unwrap_or(fallback)
 }
 
+fn query_text(request: &Request, name: &str) -> Option<String> {
+    request
+        .query
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.clone())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,7 +829,11 @@ mod tests {
         let response = app.handle(&Request::new("GET", "/api/scans"));
         assert_eq!(response.status, 200);
         let body: serde_json::Value = serde_json::from_slice(&response.body).expect("json");
-        assert_eq!(body["scans"], json!([]));
+        assert_eq!(
+            body,
+            json!([]),
+            "Go writes the slice directly, not an envelope"
+        );
     }
 
     #[test]
@@ -364,7 +846,7 @@ mod tests {
         let response = app.handle(&Request::new("GET", "/api/scans"));
         assert_eq!(response.status, 200);
         let body: serde_json::Value = serde_json::from_slice(&response.body).expect("json");
-        assert_eq!(body["scans"], json!([]));
+        assert_eq!(body, json!([]));
 
         let _ = std::fs::remove_file(&path);
     }
@@ -438,40 +920,23 @@ mod tests {
     }
 
     #[test]
-    fn the_child_routes_list_nothing_for_an_unknown_scan() {
+    fn an_unknown_scan_is_404_on_every_child_route() {
         let path = std::env::temp_dir().join(format!("jsscan-child-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let store = Store::open(&path).expect("open");
         let app = App::new(Some(store));
 
         for kind in [
-            "urls", "secrets", "params", "hosts", "names", "findings", "nuclei",
+            "urls", "secrets", "params", "hosts", "names", "nuclei", "authdiff",
         ] {
             let response = app.handle(&Request::new("GET", &format!("/api/scans/s1/{kind}")));
-            assert_eq!(response.status, 200, "{kind}");
-            let body: serde_json::Value = serde_json::from_slice(&response.body).expect("json");
-            assert_eq!(body[kind], json!([]), "{kind}");
+            assert_eq!(
+                response.status,
+                404,
+                "{kind}: {}",
+                String::from_utf8_lossy(&response.body)
+            );
         }
-
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn the_evidence_route_answers_rows_and_a_count() {
-        let path = std::env::temp_dir().join(format!("jsscan-ev-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let store = Store::open(&path).expect("open");
-        let app = App::new(Some(store));
-
-        let response = app.handle(&Request::new("GET", "/api/scans/s1/evidence"));
-        assert_eq!(response.status, 200);
-        let body: serde_json::Value = serde_json::from_slice(&response.body).expect("json");
-        assert_eq!(body["count"], 0);
-        assert_eq!(
-            body["evidence"],
-            json!([]),
-            "the count and the rows must agree"
-        );
 
         let _ = std::fs::remove_file(&path);
     }

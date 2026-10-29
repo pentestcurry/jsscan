@@ -19,7 +19,8 @@
 
 use anyhow::Result;
 use jsscan_core::model::{HostRow, NameRow, NucleiResultRow, ParamRow, ScanShell};
-use rusqlite::Row;
+use rusqlite::{OptionalExtension, Row};
+use serde_json::{json, Map, Value};
 
 use crate::read_secrets::secret_rollup;
 use crate::read_urls::{load_url_exclusions, summarize_urls};
@@ -135,7 +136,7 @@ pub fn load_params(store: &Store, scan_id: &str) -> Result<Vec<ParamRow>> {
          FROM scan_params WHERE scan_id=? ORDER BY host, param_name, endpoint",
     )?;
     let rows = stmt.query_map([scan_id], |row| {
-        Ok(ParamRow {
+        let mut param = ParamRow {
             scan_id: scan_id.to_string(),
             host: read_text(row, 0)?,
             param_name: read_text(row, 1)?,
@@ -149,7 +150,9 @@ pub fn load_params(store: &Store, scan_id: &str) -> Result<Vec<ParamRow>> {
             value_kind: read_text(row, 9)?,
             occurrences: row.get::<_, i64>(10)?.max(0) as u32,
             ..ParamRow::default()
-        })
+        };
+        param.skeleton = skeleton_for(&param);
+        Ok(param)
     })?;
 
     let mut out = Vec::new();
@@ -157,6 +160,102 @@ pub fn load_params(store: &Store, scan_id: &str) -> Result<Vec<ParamRow>> {
         out.push(row?);
     }
     Ok(out)
+}
+
+/// Go's `SkeletonFor`: the request a reader would send to exercise this parameter.
+///
+/// It is a display string, not a request builder — every unknown becomes a visible
+/// placeholder rather than a guess, so a reader can tell "no verb recorded" from "GET".
+pub fn skeleton_for(row: &ParamRow) -> String {
+    let mut method = row.http_method.trim().to_uppercase();
+    if method.is_empty() {
+        method = "?".to_string();
+    }
+    let endpoint = || {
+        let trimmed = row.endpoint.trim();
+        if trimmed.is_empty() {
+            "<endpoint?>".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+
+    match row.param_type.as_str() {
+        "body_json" => {
+            let mut body = row.body_shape.clone();
+            if body.is_empty() {
+                body = "<body?>".to_string();
+            }
+            let content_type = row.content_type.trim();
+            if content_type.is_empty() {
+                format!("{method} {} {body}", endpoint())
+            } else {
+                format!("{method} {} [{content_type}] {body}", endpoint())
+            }
+        }
+        "path" => format!("{method} {}", endpoint()),
+        "query" => {
+            let trimmed = row.endpoint.trim();
+            if !trimmed.is_empty() {
+                format!("{method} {trimmed}?{}=", row.param_name)
+            } else {
+                format!(
+                    "{method} (from {}) ?{}=",
+                    display_source(&row.source_url),
+                    row.param_name
+                )
+            }
+        }
+        "graphql" => {
+            let mut endpoint = row.endpoint.trim().to_string();
+            if endpoint.is_empty() && looks_like_url(&row.source_url) {
+                endpoint = row.source_url.clone();
+            }
+            if endpoint.is_empty() {
+                return String::new();
+            }
+            // POST is the transport GraphQL servers accept, so an unrecorded verb does
+            // not degrade the skeleton here.
+            let method = if method == "?" {
+                "POST".to_string()
+            } else {
+                method
+            };
+            let mut shape = row.body_shape.trim().to_string();
+            if shape.is_empty() {
+                shape = format!(r#"{{"query":"{}(...)"}}"#, row.param_name);
+            }
+            format!("{method} {endpoint} {shape}")
+        }
+        _ => String::new(),
+    }
+}
+
+/// The JS/page hostname where the parameter was seen, not the full file URL.
+fn display_source(source: &str) -> String {
+    let rest = source
+        .strip_prefix("https://")
+        .or_else(|| source.strip_prefix("http://"));
+    let Some(rest) = rest else {
+        return "<source?>".to_string();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority)
+        .split(':')
+        .next()
+        .unwrap_or_default();
+    if host.is_empty() {
+        "<source?>".to_string()
+    } else {
+        host.to_string()
+    }
+}
+
+fn looks_like_url(text: &str) -> bool {
+    text.starts_with("http://") || text.starts_with("https://")
 }
 
 /// The nuclei findings for a scan, strongest severity first.
@@ -341,6 +440,294 @@ pub fn get_scan_shell(store: &Store, scan_id: &str) -> Result<ScanShell> {
         url_scope,
         host_summary: summary,
     })
+}
+
+/// `ScopeStats`: alive hosts after out-of-scope removal, plus the two exclusion counts
+/// that mean different things — patterns written and hosts actually matched.
+fn scope_stats(hosts: &[HostRow], excluded_patterns: usize) -> Value {
+    let mut excluded_hosts = 0i64;
+    let mut alive_total = 0i64;
+    let mut alive_in_scope = 0i64;
+    let mut alive_out_of_scope = 0i64;
+
+    for host in hosts {
+        if host.out_of_scope {
+            excluded_hosts += 1;
+        }
+        if host.status != "alive" {
+            continue;
+        }
+        alive_total += 1;
+        if host.out_of_scope {
+            alive_out_of_scope += 1;
+        } else {
+            alive_in_scope += 1;
+        }
+    }
+
+    json!({
+        "excluded_count": excluded_patterns,
+        "excluded_hosts": excluded_hosts,
+        "alive_total": alive_total,
+        "alive_in_scope": alive_in_scope,
+        "alive_out_of_scope": alive_out_of_scope,
+    })
+}
+
+/// The scan-open shell, serialised exactly as Go's `Scan` struct serialises it.
+///
+/// Returning JSON rather than the `ScanShell` struct is deliberate: the Go contract is
+/// a struct with `omitempty` on half its fields plus four stored summary blobs
+/// (`enum_json`, `live_json`, `crawl_json`, `nuclei_json`) that are decoded and written
+/// back verbatim. Passing those through as JSON keeps every key the Go server would send
+/// without re-modelling summaries this layer does not interpret.
+pub fn get_scan_shell_json(store: &Store, scan_id: &str) -> Result<Option<Value>> {
+    let head = {
+        let conn = store.read_db();
+        conn.query_row(
+            "SELECT domain, status, created_at, finished_at, options_json, warnings_json,
+                    error, enum_json, live_json, crawl_json, COALESCE(nuclei_json,''),
+                    COALESCE(progress_json,''), COALESCE(stopped_stage,''),
+                    COALESCE(progress_at,'')
+             FROM scans WHERE id=?1",
+            [scan_id],
+            |row| {
+                Ok((
+                    read_text(row, 0)?,
+                    read_text(row, 1)?,
+                    read_text(row, 2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    read_text(row, 4)?,
+                    read_text(row, 5)?,
+                    read_text(row, 6)?,
+                    read_text(row, 7)?,
+                    read_text(row, 8)?,
+                    read_text(row, 9)?,
+                    read_text(row, 10)?,
+                    read_text(row, 11)?,
+                    read_text(row, 12)?,
+                    read_text(row, 13)?,
+                ))
+            },
+        )
+        .optional()?
+    };
+    let Some((
+        domain,
+        status,
+        created_at,
+        finished_at,
+        options_json,
+        warnings_json,
+        error,
+        enum_json,
+        live_json,
+        crawl_json,
+        nuclei_json,
+        progress_json,
+        stopped_stage,
+        progress_at,
+    )) = head
+    else {
+        return Ok(None);
+    };
+
+    let mut out = Map::new();
+    out.insert("id".into(), json!(scan_id));
+    out.insert("domain".into(), json!(domain));
+    out.insert("status".into(), json!(status));
+    out.insert("created_at".into(), json!(created_at));
+    if let Some(finished) = finished_at.filter(|value| !value.is_empty()) {
+        out.insert("finished_at".into(), json!(finished));
+    }
+
+    // The operator's own session credentials are dropped from every read path; a found
+    // secret is not (that rule is about findings, not about the scanner's identity).
+    let mut options: Value = if options_json.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(&options_json).unwrap_or_else(|_| json!({}))
+    };
+    if let Some(map) = options.as_object_mut() {
+        map.remove("auth_config");
+        map.remove("secondary_auth");
+    }
+    out.insert("options".into(), options);
+
+    let warnings: Value = if warnings_json.is_empty() {
+        json!([])
+    } else {
+        serde_json::from_str(&warnings_json).unwrap_or_else(|_| json!([]))
+    };
+    if warnings.as_array().is_some_and(|list| !list.is_empty()) {
+        out.insert("warnings".into(), warnings);
+    }
+    if !error.is_empty() {
+        out.insert("error".into(), json!(error));
+    }
+    if !stopped_stage.is_empty() {
+        out.insert("stopped_stage".into(), json!(stopped_stage));
+    }
+
+    for (key, raw) in [
+        ("enum", &enum_json),
+        ("live", &live_json),
+        ("crawl", &crawl_json),
+        ("nuclei", &nuclei_json),
+    ] {
+        if raw.is_empty() {
+            continue;
+        }
+        if let Ok(value) = serde_json::from_str::<Value>(raw) {
+            if !value.is_null() {
+                out.insert(key.into(), value);
+            }
+        }
+    }
+
+    // A stored crawl summary may predate the endpoint count, and the rows are the
+    // truth: recompute it so the summary never quotes a number the data contradicts.
+    if let Some(counts) = out
+        .get_mut("crawl")
+        .and_then(|crawl| crawl.get_mut("counts"))
+        .and_then(Value::as_object_mut)
+    {
+        if let Ok((endpoints, rows)) = crate::read_urls::count_route_endpoints(store, scan_id) {
+            if endpoints > 0 {
+                counts.insert("route".into(), json!(endpoints));
+                counts.insert("route_rows".into(), json!(rows));
+            }
+        }
+    }
+
+    out.insert(
+        "secret_rollup".into(),
+        serde_json::to_value(secret_rollup(store, scan_id)?)?,
+    );
+
+    let evidence = evidence_count(store, scan_id)?;
+    if evidence > 0 {
+        out.insert("evidence_count".into(), json!(evidence));
+    }
+
+    let excluded = load_exclusions(store, scan_id)?;
+    let marked =
+        crate::scope::apply_host_exclusions(load_host_statuses(store, scan_id)?, &excluded);
+    out.insert("scope".into(), scope_stats(&marked, excluded.len()));
+    out.insert(
+        "host_summary".into(),
+        serde_json::to_value(crate::scope::host_summary(&marked))?,
+    );
+
+    let name_count: i64 = store.read_db().query_row(
+        "SELECT COUNT(*) FROM scan_names WHERE scan_id=?1",
+        [scan_id],
+        |row| row.get(0),
+    )?;
+    if name_count > 0 {
+        out.insert("name_count".into(), json!(name_count));
+    }
+
+    let nuclei = load_nuclei(store, scan_id)?;
+    if !nuclei.is_empty() {
+        out.insert("nuclei_results".into(), serde_json::to_value(&nuclei)?);
+    }
+
+    let url_excluded = load_url_exclusions(store, scan_id)?;
+    let url_scope = summarize_urls(store, scan_id, &url_excluded)?;
+    if !excluded.is_empty() {
+        out.insert("excluded".into(), serde_json::to_value(&excluded)?);
+    }
+    if !url_excluded.is_empty() {
+        out.insert("url_excluded".into(), serde_json::to_value(&url_excluded)?);
+    }
+    out.insert("url_scope".into(), serde_json::to_value(url_scope)?);
+
+    if !progress_json.is_empty() {
+        if let Ok(progress) = serde_json::from_str::<Value>(&progress_json) {
+            if !progress.is_null() {
+                out.insert("progress".into(), progress);
+            }
+        }
+    }
+    if !progress_at.is_empty() {
+        out.insert("progress_at".into(), json!(progress_at));
+    }
+
+    Ok(Some(Value::Object(out)))
+}
+
+/// The row counts a caching reader validates against.
+///
+/// A crawl or a verify-secrets pass on a *finished* scan leaves the status alone, so the
+/// status cannot see it; the counts and the verdict checksum can.
+pub fn scan_fingerprint(store: &Store, scan_id: &str) -> Result<Option<Value>> {
+    let row = store
+        .read_db()
+        .query_row(
+            "SELECT sc.domain, sc.status, COALESCE(sc.finished_at, ''),
+               (SELECT COUNT(*) FROM scan_urls WHERE scan_id = sc.id),
+               (SELECT COUNT(*) FROM scan_secrets WHERE scan_id = sc.id),
+               (SELECT COUNT(*) FROM scan_params WHERE scan_id = sc.id),
+               (SELECT COUNT(*) FROM scan_findings WHERE scan_id = sc.id),
+               (SELECT COUNT(*) FROM scan_hosts WHERE scan_id = sc.id),
+               (SELECT COUNT(*) FROM scan_names WHERE scan_id = sc.id),
+               (SELECT COUNT(*) FROM scan_exclusions WHERE scan_id = sc.id),
+               (SELECT COALESCE(SUM(CASE WHEN verified IS NULL THEN 0 WHEN verified != 0 THEN 2 ELSE 1 END), 0)
+                  FROM scan_secrets WHERE scan_id = sc.id)
+             FROM scans sc WHERE sc.id = ?1",
+            [scan_id],
+            |row| {
+                Ok((
+                    read_text(row, 0)?,
+                    read_text(row, 1)?,
+                    read_text(row, 2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, i64>(9)?,
+                    row.get::<_, i64>(10)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some((
+        domain,
+        status,
+        finished,
+        urls,
+        secrets,
+        params,
+        findings,
+        hosts,
+        names,
+        exclusions,
+        verdict_weight,
+    )) = row
+    else {
+        return Ok(None);
+    };
+
+    let mut out = Map::new();
+    out.insert("scan_id".into(), json!(scan_id));
+    out.insert("domain".into(), json!(domain));
+    out.insert("status".into(), json!(status));
+    out.insert("urls".into(), json!(urls));
+    out.insert("secrets".into(), json!(secrets));
+    out.insert("params".into(), json!(params));
+    out.insert("findings".into(), json!(findings));
+    out.insert("hosts".into(), json!(hosts));
+    out.insert("names".into(), json!(names));
+    out.insert("exclusions".into(), json!(exclusions));
+    out.insert("verdict_weight".into(), json!(verdict_weight));
+    if !finished.is_empty() {
+        out.insert("finished_at".into(), json!(finished));
+    }
+    Ok(Some(Value::Object(out)))
 }
 
 #[cfg(test)]

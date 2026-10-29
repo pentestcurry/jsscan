@@ -1,13 +1,12 @@
 //! The dashboard server: routing and responses.
 //!
 //! The router is a pure function so the routing table can be tested without binding a
-//! socket — the Go server's 65 routes are the contract, and a route that answers the
-//! wrong method is a defect a unit test can catch.
+//! socket — the Go server's routes are the contract, and a route that answers the wrong
+//! method is a defect a unit test can catch.
 //!
-//! Responses are JSON for every API path, including 404 and 405. An HTML error page
-//! from an API is how a dashboard ends up rendering `[object Object]`.
-
-use serde_json::json;
+//! Responses are JSON for every API path a handler owns, including 404 and 405 from a
+//! handler. A route the ROUTER does not know is Go's `ServeMux` answer — plain text —
+//! because that is what the oracle sends.
 
 /// A routed request. Only the parts routing depends on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,16 +48,18 @@ impl Request {
 pub struct Response {
     pub status: u16,
     pub content_type: &'static str,
+    pub headers: Vec<(&'static str, String)>,
     pub body: Vec<u8>,
 }
 
 impl Response {
-    /// A page, not an API answer. Only `/` serves HTML; everything under `/api` is
+    /// A page, not an API answer. Only the shell is HTML; everything under `/api` is
     /// JSON, including errors, so a client never has to sniff.
     pub fn html(status: u16, body: &str) -> Self {
         Self {
             status,
             content_type: "text/html; charset=utf-8",
+            headers: Vec::new(),
             body: body.as_bytes().to_vec(),
         }
     }
@@ -67,8 +68,31 @@ impl Response {
         Self {
             status,
             content_type: "application/json",
+            headers: Vec::new(),
             body: body.to_string().into_bytes(),
         }
+    }
+
+    /// Go's `http.Error` shape: plain text, because the router — not a handler — is
+    /// answering. An API that invents a JSON envelope here answers a different contract.
+    pub fn text(status: u16, body: &str) -> Self {
+        Self {
+            status,
+            content_type: "text/plain; charset=utf-8",
+            headers: Vec::new(),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    /// Stop the browser reusing a cached asset after a rebuild.
+    pub fn no_store(mut self) -> Self {
+        self.headers.push(("cache-control", "no-store".to_string()));
+        self
+    }
+
+    pub fn with_header(mut self, name: &'static str, value: &str) -> Self {
+        self.headers.push((name, value.to_string()));
+        self
     }
 }
 
@@ -119,59 +143,54 @@ pub fn match_route<'a>(
 
 /// The route table. One entry per path; the method is checked separately so a wrong
 /// method gets 405 rather than 404 — the difference tells a client the path exists.
+///
+/// This is the Go server's registered surface, route for route. A route that only exists
+/// in Rust would be a contract nobody agreed to.
 pub const ROUTES: &[(&str, &[&str])] = &[
     ("/", &["GET"]),
+    ("/scan/{}", &["GET"]),
+    ("/history", &["GET"]),
     ("/api/health", &["GET"]),
-    ("/api/version", &["GET"]),
+    ("/api/build", &["GET"]),
+    ("/api/scans", &["GET", "POST"]),
+    ("/api/scans/{}", &["GET"]),
+    ("/api/scans/{}/urls", &["GET"]),
+    ("/api/scans/{}/params", &["GET"]),
+    ("/api/scans/{}/secrets", &["GET"]),
+    ("/api/scans/{}/hosts", &["GET"]),
+    ("/api/scans/{}/names", &["GET"]),
+    ("/api/scans/{}/nuclei", &["GET"]),
+    ("/api/scans/{}/authdiff", &["GET"]),
+    ("/api/scans/{}/tls", &["GET"]),
+    ("/api/scans/{}/fingerprint", &["GET"]),
+    ("/api/scans/{}/module-exports", &["GET"]),
+    ("/api/scans/{}/source-names", &["GET"]),
+    ("/api/scans/{}/verify-secrets", &["POST"]),
+    ("/api/vdp", &["GET"]),
+    ("/api/vdp/{}", &["GET"]),
+    ("/api/agent/events", &["GET"]),
 ];
 
-/// Route a request.
+/// Route a request without a store. The stateful entry point is `App::handle`; this is
+/// the shape the routing tests use.
 pub fn handle(request: &Request) -> Response {
-    let method = request.method.to_uppercase();
-    let path = request.path.as_str();
-
-    match ROUTES.iter().find(|(route, _)| *route == path) {
-        Some((route, methods)) => {
-            if !methods.iter().any(|allowed| *allowed == method) {
-                return Response::json(
-                    405,
-                    json!({ "error": "method not allowed", "path": route }),
-                );
-            }
-            dispatch(path)
-        }
-        None => Response::json(404, json!({ "error": "not found", "path": path })),
-    }
+    App::new(None).handle(request)
 }
 
-fn dispatch(path: &str) -> Response {
-    match path {
-        "/" => Response::html(
-            200,
-            r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>jsscan</title></head>
-<body><h1>jsscan</h1><p>Rust server. The dashboard is not ported yet.</p>
-<p>API: <a href="/api/health">/api/health</a>, <a href="/api/scans">/api/scans</a></p>
-</body></html>"#,
-        ),
-        "/api/version" => Response::json(200, json!({ "version": env!("CARGO_PKG_VERSION") })),
-        "/api/health" => Response::json(
-            200,
-            json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") }),
-        ),
-        _ => Response::json(404, json!({ "error": "not found", "path": path })),
-    }
-}
-
-/// Serialise a response: status line, minimal headers, body.
+/// Serialise a response: status line, headers, body.
 pub fn to_bytes(response: &Response) -> Vec<u8> {
-    let head = format!(
-        "HTTP/1.1 {} {}\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n",
         response.status,
         reason(response.status),
         response.content_type,
         response.body.len()
     );
+    for (name, value) in &response.headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+
     let mut out = head.into_bytes();
     out.extend_from_slice(&response.body);
     out
@@ -239,7 +258,7 @@ mod tests {
         let page = handle(&Request::new("GET", "/"));
         assert_eq!(page.status, 200);
         assert_eq!(page.content_type, "text/html; charset=utf-8");
-        assert!(String::from_utf8_lossy(&page.body).contains("<h1>jsscan</h1>"));
+        assert!(String::from_utf8_lossy(&page.body).contains("jsscan"));
 
         let api = handle(&Request::new("GET", "/api/health"));
         assert_eq!(
@@ -249,14 +268,17 @@ mod tests {
     }
 
     #[test]
-    fn health_says_ok_with_a_version() {
+    fn health_is_exactly_the_go_answer() {
         let response = handle(&Request::new("GET", "/api/health"));
         assert_eq!(response.status, 200);
         assert_eq!(response.content_type, "application/json");
 
         let body: serde_json::Value = serde_json::from_slice(&response.body).expect("json");
-        assert_eq!(body["status"], "ok");
-        assert!(body["version"].is_string());
+        assert_eq!(
+            body,
+            serde_json::json!({ "status": "ok" }),
+            "Go sends no version key, so neither does this"
+        );
     }
 
     #[test]
@@ -266,18 +288,25 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_path_is_json_404() {
+    fn an_unknown_path_is_the_routers_text_404() {
         let response = handle(&Request::new("GET", "/api/nope"));
         assert_eq!(response.status, 404);
-        assert_eq!(response.content_type, "application/json");
-        let body: serde_json::Value = serde_json::from_slice(&response.body).expect("json");
-        assert_eq!(body["error"], "not found");
+        assert_eq!(
+            response.content_type, "text/plain; charset=utf-8",
+            "Go's mux answers text here; a JSON envelope would be a different contract"
+        );
+        assert_eq!(response.body, b"404 page not found\n");
     }
 
     #[test]
     fn a_known_path_with_the_wrong_method_is_405_not_404() {
         let response = handle(&Request::new("POST", "/api/health"));
         assert_eq!(response.status, 405, "the path exists; the method does not");
+        assert_eq!(
+            response.headers,
+            vec![("allow", "GET".to_string())],
+            "a 405 says what is allowed"
+        );
     }
 
     #[test]
@@ -292,6 +321,7 @@ mod tests {
 
 pub mod app;
 pub mod serve;
+pub mod ui;
 pub use app::App;
 pub use serve::Server;
 

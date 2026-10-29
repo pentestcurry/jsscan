@@ -1963,6 +1963,41 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 3 — the shell and the read surface (2026-10-29)
+
+The Rust server now serves the dashboard Go embeds, from the same three files
+(`include_bytes!` on `cmd/serve/ui/*`), with `{{BUILD}}` replaced by the same SHA-256 build
+stamp (path, NUL, data, NUL in walk order; first twelve hex characters) and
+`Cache-Control: no-store`. `/scan/{id}` and `/history` serve the shell as well,
+`/assets/*` serves the directory, and the bare prefix redirects. The route table is Go's
+registered surface, one entry per path; a path the router does not know answers Go's
+`ServeMux` text 404 instead of an invented JSON envelope.
+
+Read routes ported: scan list (bare array, `?domain=`), the shell, URLs (host grouping by
+default, `group=url`, filter and sort validation, paging), params, secrets, hosts, names
+(`q`/`limit`/`offset`, `total` versus `matched`), nuclei, authdiff, TLS, fingerprint,
+module-exports, source-names, VDP list and the stored VDP get, and the agent event log.
+
+The shell is built as JSON rather than through a struct: it carries four stored summaries
+(`enum`, `live`, `crawl`, `nuclei`) that the Go reader decodes and re-encodes, and the port
+passes them through, recomputing the crawl route count from the rows as Go does. On a real
+44k-URL scan the shell's values match Go path for path.
+
+**Measurement.** The route gate reports 21/21 identical with 14 deferred routes, on a
+fixture and on a copy of the live estate. Three lessons came from the instruments, not the
+port: the gate was pointing Go at `-data $work` while the copy was `$work/go.db` (every
+scan route looked wrong); `cargo run` rebuilt inside the readiness window (every Rust
+route looked missing); and comparing top-level keys hid row-level drift. A separate value
+comparison found three real differences the key gate could not see — Go normalises null TLS
+arrays to `[]` and folds `ja3`/`ja3s` (now `jsscan_core::tlsinfo`), a nil nuclei slice is
+`null`, and `/params` sends a lean nine-field row with a rendered skeleton rather than the
+stored row. All three are fixed and the value comparison is clean.
+
+Deferred, each with an owner: findings and evidence (rollups, wave 8), export and report
+(wave 9), diff (wave 10), tools (6), modules (4), netvapt (12), policy proposal (10), agent
+state/model (11), debug/goroutines (no Rust equivalent). The deferred list is a file the
+gate reads; a route is never silently tolerated.
+
 ## Wave 2 — store completion (2026-10-29)
 
 Four modules on the existing `Store` close the tables the platform already writes:

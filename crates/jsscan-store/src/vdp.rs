@@ -12,7 +12,7 @@ use crate::store::Store;
 use crate::text::read_text;
 
 /// The list-level view of one stored record.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VdpRecordSummary {
     pub domain: String,
     /// RFC3339, as stored.
@@ -63,11 +63,14 @@ impl Store {
                 "SELECT fetched_at, verdict, record_json FROM vdp_records WHERE domain = ?1",
                 [domain],
                 |row| {
-                    Ok((
-                        read_text(row, 0)?,
-                        read_text(row, 1)?,
-                        row.get::<_, Vec<u8>>(2)?,
-                    ))
+                    // `record_json` is a TEXT column, and the record is evidence: take
+                    // its bytes as stored rather than asking rusqlite for a BLOB.
+                    let record_json = match row.get_ref(2)? {
+                        rusqlite::types::ValueRef::Text(bytes)
+                        | rusqlite::types::ValueRef::Blob(bytes) => bytes.to_vec(),
+                        _ => Vec::new(),
+                    };
+                    Ok((read_text(row, 0)?, read_text(row, 1)?, record_json))
                 },
             )
             .optional()?;

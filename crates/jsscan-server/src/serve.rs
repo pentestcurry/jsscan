@@ -218,7 +218,10 @@ mod tests {
         let response = request(address, "GET /api/scans HTTP/1.1");
 
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        assert!(response.contains("\"scans\":[]"), "{response}");
+        assert!(
+            response.contains("\"scans\":[]") || response.contains("\r\n\r\n[]"),
+            "{response}"
+        );
 
         stop.store(true, Ordering::Relaxed);
         handle.join().expect("join");
@@ -239,11 +242,11 @@ mod tests {
         let (address, stop, handle) = start();
         let mut stream = TcpStream::connect(address).expect("connect");
         stream
-            .write_all(b"GET /api/version HTTP/1.1\r\nhost: localhost\r\n\r\n")
+            .write_all(b"GET /api/build HTTP/1.1\r\nhost: localhost\r\n\r\n")
             .expect("write");
         let mut response = String::new();
         stream.read_to_string(&mut response).expect("read");
-        assert!(response.contains("\"version\""), "{response}");
+        assert!(response.contains("\"build\""), "{response}");
 
         stop.store(true, Ordering::Relaxed);
         handle.join().expect("join");

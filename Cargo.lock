@@ -864,6 +864,7 @@ dependencies = [
  "jsscan-runner",
  "jsscan-store",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -872,6 +873,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "jsscan-core",
+ "jsscan-crawl",
  "rusqlite",
  "serde",
  "serde_json",
