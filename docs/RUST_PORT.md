@@ -1963,6 +1963,19 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 24 — the scan lifecycle (2026-10-29)
+
+`POST /cancel` and `/stop` flip a per-scan token the worker owns; the pipeline ends as
+`stopped` with its partial data rather than failing, and a row that claims to be running with
+no token behind it — a restart, or a queued row — is force-stopped, because a stop for work
+that is not happening must not be reported as one. `/resume`, `/rescan` and `/crawl` queue a
+fresh run from the stored scan, seeded from alive hosts with the apex as the fallback.
+
+The pipeline takes its cancellation token instead of building a throwaway one, and the queue
+keeps one token per running scan. The stop is checked at a stage boundary, so the partial
+data is persisted before the status changes. The mutation gate is twelve requests, identical,
+including the 409 text for a scan that is not running.
+
 ## Wave 23 — the liveness stage (2026-10-29)
 
 The runner probes the discovered names before it crawls and writes the host rows — the table

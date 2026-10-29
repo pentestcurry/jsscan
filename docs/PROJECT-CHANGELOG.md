@@ -4679,6 +4679,18 @@ machine's DNS. TTL, CNAME chains, the port sweep, TLS validity and tech hints ar
 rather than guessed: they need a DNS client that reports record data and a certificate
 verifier.
 
+### 3.136 Rust cutover, wave 24: stop, resume, rescan and crawl start (2026-10-29)
+
+The lifecycle answers. A stop flips the token the worker owns and the pipeline ends as
+stopped with its partial data; a row that claims to be running with no token behind it is
+force-stopped rather than reported as stopping. Resume, rescan and the crawl-only start queue
+a fresh run from the stored scan, seeded from its alive hosts.
+
+The pipeline now takes its cancellation token, and the queue keeps one per running scan; the
+stop is checked at a stage boundary so the partial data is persisted first. The mutation gate
+is twelve requests, identical, including the 409 text for a scan that is not running.
+
+
 
 
 
