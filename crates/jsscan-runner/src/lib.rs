@@ -17,6 +17,7 @@
 //! is the only reason any of this has been verified at all.
 
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::Duration;
 
 use jsscan_core::model::{Options, SecretRow, Status};
@@ -98,6 +99,7 @@ where
         seeds,
         None,
         &live::system_resolve,
+        Arc::new(AtomicBool::new(false)),
         fetch,
     )
 }
@@ -122,6 +124,7 @@ where
         seeds,
         Some(hub),
         &live::system_resolve,
+        Arc::new(AtomicBool::new(false)),
         fetch,
     )
 }
@@ -140,9 +143,47 @@ pub fn run_scan_with_resolver<F>(
 where
     F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched>,
 {
-    run_pipeline(store, scan_id, options, seeds, None, resolve, fetch)
+    run_pipeline(
+        store,
+        scan_id,
+        options,
+        seeds,
+        None,
+        resolve,
+        Arc::new(AtomicBool::new(false)),
+        fetch,
+    )
 }
 
+/// The same pipeline with a cancellation token. The queue owns the token; a stop request
+/// flips it, the crawl loop notices, and the caller keeps whatever was persisted.
+pub fn run_scan_cancellable<F>(
+    store: &Store,
+    scan_id: &str,
+    options: &ScanOptions,
+    seeds: &[String],
+    hub: Option<&hub::Hub>,
+    cancel: Arc<AtomicBool>,
+    fetch: F,
+) -> anyhow_like::Result<ScanReport>
+where
+    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched>,
+{
+    run_pipeline(
+        store,
+        scan_id,
+        options,
+        seeds,
+        hub,
+        &live::system_resolve,
+        cancel,
+        fetch,
+    )
+}
+
+// The pipeline's knobs are flat on purpose: a context struct would move the same list
+// one indirection away and make each wrapper build it.
+#[allow(clippy::too_many_arguments)]
 fn run_pipeline<F>(
     store: &Store,
     scan_id: &str,
@@ -150,6 +191,7 @@ fn run_pipeline<F>(
     seeds: &[String],
     hub: Option<&hub::Hub>,
     resolve: &(dyn Fn(&str) -> Vec<String> + Send + Sync),
+    cancel: Arc<AtomicBool>,
     mut fetch: F,
 ) -> anyhow_like::Result<ScanReport>
 where
@@ -353,7 +395,7 @@ where
                 .saturating_sub(robots_requests + live_probes)
                 .max(1),
         ),
-        &AtomicBool::new(false),
+        &cancel,
         &mut {
             // The crawl engine knows nothing about identity headers; it always asks
             // anonymously, and the credentialed requests happen after the crawl.
@@ -567,6 +609,20 @@ where
             &options.second_headers,
             &mut requester,
         );
+    }
+
+    // A stop request is honoured at a stage boundary: the crawl loop notices its token,
+    // the partial data is already persisted, and the scan ends as stopped rather than
+    // failed. "Stopped with partial data" and "no page could be fetched" are different
+    // outcomes and must not share a status.
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        let _ = store.set_stopped_stage(scan_id, "crawling");
+        let _ = store.set_status(scan_id, Status::Stopped, "stopped — partial crawl kept");
+        publisher.stopped("stopped — partial crawl kept");
+        return Ok(ScanReport {
+            scan_id: scan_id.to_string(),
+            ..Default::default()
+        });
     }
 
     // A scan that fetched nothing has not established that there is nothing to find.

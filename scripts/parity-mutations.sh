@@ -129,6 +129,7 @@ out of scope: https://example.test/private'
 compare "POST heartbeat" POST "/api/agent/heartbeat" '{"session_id":"s1","policy_loaded":true,"scope_in":["*.example.test"],"manual_only":true}'
 compare "POST agent event" POST "/api/agent/events" '{"session_id":"s1","kind":"tool_ok","msg":"done","data":{"ms":3}}'
 compare "DELETE agent events" DELETE "/api/agent/events"
+compare "POST cancel (not running)" POST "/api/scans/m1/cancel"
 compare "DELETE scan" DELETE "/api/scans/m2"
 compare "POST scans/delete" POST "/api/scans/delete" '{"ids":["m3","missing"]}' 
 

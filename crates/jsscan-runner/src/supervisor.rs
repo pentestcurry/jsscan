@@ -22,7 +22,9 @@ use jsscan_core::model::Status;
 use jsscan_crawl::fetch::Fetched;
 use jsscan_store::Store;
 
-use crate::{hub::Hub, run_scan, run_scan_with_hub, ScanOptions};
+use std::collections::HashMap;
+
+use crate::{hub::Hub, run_scan_cancellable, ScanOptions};
 
 /// One scan to run.
 #[derive(Debug, Clone)]
@@ -52,6 +54,9 @@ pub struct Queue {
     /// Scans the worker is running right now. Deleting a running scan is refused: the
     /// worker still owns rows that the delete would pull out from under it.
     running: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// One stop token per running scan. A stop request flips it; the pipeline checks at
+    /// stage boundaries and the crawl loop checks at its own.
+    cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
 impl Queue {
@@ -69,10 +74,13 @@ impl Queue {
             Arc::new(Mutex::new(VecDeque::new()));
         let running: Arc<Mutex<std::collections::HashSet<String>>> =
             Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
 
         let worker_stop = Arc::clone(&stop);
         let worker_events = Arc::clone(&events);
         let worker_running = Arc::clone(&running);
+        let worker_cancels = Arc::clone(&cancels);
         let handle = std::thread::spawn(move || {
             worker(
                 store,
@@ -81,6 +89,7 @@ impl Queue {
                 worker_stop,
                 worker_events,
                 worker_running,
+                worker_cancels,
                 hub,
             );
         });
@@ -91,12 +100,30 @@ impl Queue {
             handle: Some(handle),
             events,
             running,
+            cancels,
         }
     }
 
     /// Queue a scan. Returns false once the worker is gone.
     pub fn submit(&self, job: Job) -> bool {
         self.sender.send(job).is_ok()
+    }
+
+    /// Ask a running scan to stop. Returns false when nothing is running: a
+    /// queued-but-not-started scan has no token to flip yet.
+    pub fn cancel(&self, scan_id: &str) -> bool {
+        let token = self
+            .cancels
+            .lock()
+            .ok()
+            .and_then(|cancels| cancels.get(scan_id).cloned());
+        match token {
+            Some(token) => {
+                token.store(true, Ordering::Relaxed);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Whether the worker is running this scan right now.
@@ -136,6 +163,9 @@ impl Drop for Queue {
     }
 }
 
+// The worker's inputs are the queue's state: the same list split into a struct would
+// only change where it is written.
+#[allow(clippy::too_many_arguments)]
 fn worker(
     store: Store,
     fetch: Fetch,
@@ -143,6 +173,7 @@ fn worker(
     stop: Arc<AtomicBool>,
     events: Arc<Mutex<VecDeque<(String, Completion)>>>,
     running: Arc<Mutex<std::collections::HashSet<String>>>,
+    cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     hub: Option<Hub>,
 ) {
     while !stop.load(Ordering::Relaxed) {
@@ -156,19 +187,22 @@ fn worker(
         if let Ok(mut set) = running.lock() {
             set.insert(job.scan_id.clone());
         }
-        let outcome = match &hub {
-            Some(hub) => run_scan_with_hub(
-                &store,
-                &job.scan_id,
-                &job.options,
-                &job.seeds,
-                hub,
-                |url, _headers| fetch(url),
-            ),
-            None => run_scan(&store, &job.scan_id, &job.options, &job.seeds, |url| {
-                fetch(url)
-            }),
-        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut cancels) = cancels.lock() {
+            cancels.insert(job.scan_id.clone(), Arc::clone(&cancel));
+        }
+        let outcome = run_scan_cancellable(
+            &store,
+            &job.scan_id,
+            &job.options,
+            &job.seeds,
+            hub.as_ref(),
+            cancel,
+            |url, _headers| fetch(url),
+        );
+        if let Ok(mut cancels) = cancels.lock() {
+            cancels.remove(&job.scan_id);
+        }
 
         let completion = match outcome {
             Ok(_) => Completion::Done,

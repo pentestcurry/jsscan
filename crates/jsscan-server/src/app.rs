@@ -156,6 +156,12 @@ impl App {
                 }
             }
             "/api/scans/{}/schedule" => self.patch_schedule(request, &params[0]),
+            "/api/scans/{}/cancel" | "/api/scans/{}/stop" => self.cancel_scan(&params[0]),
+            "/api/scans/{}/resume" => self.submit_existing(&params[0], "resuming", None),
+            "/api/scans/{}/rescan" => self.submit_existing(&params[0], "rescanning", None),
+            "/api/scans/{}/crawl" => {
+                self.submit_existing(&params[0], "crawling", Some("unlimited"))
+            }
             "/api/scans/{}/findings" => self.findings(&params[0]),
             "/api/scans/{}/evidence" => self.evidence(request, &params[0]),
             "/api/scans/{}/module-exports" => self.module_exports(request, &params[0]),
@@ -798,6 +804,115 @@ impl App {
             response["skipped"] = Value::Object(skipped);
         }
         Response::json(200, response)
+    }
+
+    /// `POST /api/scans/{id}/cancel` and `/stop` — ask the worker to stop.
+    ///
+    /// A running scan's token is flipped and the pipeline ends as `stopped` with its
+    /// partial data. A scan that says it is running but has no token — a restart, or a
+    /// queued row — is force-stopped here, because a stop for an unknown id would be a
+    /// lie about work that is not happening.
+    fn cancel_scan(&self, id: &str) -> Response {
+        let Some(store) = &self.store else {
+            return scan_not_found();
+        };
+        let scan = match jsscan_store::read_scan::load_scan_row(store, id) {
+            Ok(Some(scan)) => scan,
+            Ok(None) => return scan_not_found(),
+            Err(error) => return internal(error),
+        };
+        if self.queue.as_ref().is_some_and(|queue| queue.cancel(id)) {
+            return Response::json(200, json!({ "status": "stopping" }));
+        }
+
+        let status = scan.status.to_lowercase();
+        if matches!(
+            status.as_str(),
+            "queued" | "enumerating" | "probing" | "crawling"
+        ) {
+            let stage = if scan.stopped_stage.is_empty() {
+                if status == "queued" {
+                    "enumerating".to_string()
+                } else {
+                    status.clone()
+                }
+            } else {
+                scan.stopped_stage.clone()
+            };
+            let _ = store.set_stopped_stage(id, &stage);
+            let _ = store.set_status(
+                id,
+                jsscan_core::model::Status::Stopped,
+                "stopped — partial data kept",
+            );
+            let _ = store.set_progress(
+                id,
+                &jsscan_core::model::Event {
+                    stage: "stopped".into(),
+                    pct: 100,
+                    message: "stopped — partial data kept".into(),
+                    done: true,
+                    error: String::new(),
+                },
+            );
+            return Response::json(200, json!({ "status": "stopping" }));
+        }
+
+        Response::json(
+            409,
+            json!({ "error": format!("scan is not running (status={})", scan.status) }),
+        )
+    }
+
+    /// Queue a fresh run of an existing scan: resume, rescan and the crawl-only start all
+    /// share it. The seeds are the scan's alive hosts, with the apex as the fallback so a
+    /// scan whose hosts were never probed still has somewhere to begin.
+    fn submit_existing(&self, id: &str, status: &str, mode: Option<&str>) -> Response {
+        let Some(store) = &self.store else {
+            return scan_not_found();
+        };
+        let scan = match jsscan_store::read_scan::load_scan_row(store, id) {
+            Ok(Some(scan)) => scan,
+            Ok(None) => return scan_not_found(),
+            Err(error) => return internal(error),
+        };
+        let Some(queue) = &self.queue else {
+            return Response::json(503, json!({ "error": "no worker configured" }));
+        };
+
+        let mut seeds: Vec<String> = jsscan_store::load_hosts(store, id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|host| host.status == "alive" && !host.out_of_scope)
+            .map(|host| format!("https://{}/", host.host))
+            .collect();
+        if seeds.is_empty() {
+            seeds.push(format!("https://{}/", scan.domain));
+        }
+
+        let job = Job {
+            scan_id: id.to_string(),
+            options: ScanOptions {
+                domain: scan.domain.clone(),
+                max_requests: std::env::var("JSSCAN_MAX_REQUESTS")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(500),
+                enumerate: std::env::var("JSSCAN_ENUM").is_ok(),
+                auth_headers: Vec::new(),
+                second_headers: Vec::new(),
+            },
+            seeds,
+        };
+        if !queue.submit(job) {
+            return Response::json(503, json!({ "error": "worker gone" }));
+        }
+
+        let mut body = json!({ "id": id, "status": status });
+        if let Some(mode) = mode {
+            body["mode"] = json!(mode);
+        }
+        Response::json(202, body)
     }
 
     /// `POST /api/scans/{id}/exclude` and `/exclude-urls`: replace the scan's scope list.
@@ -2234,5 +2349,112 @@ mod tests {
         assert_eq!(unknown.status, 400);
 
         std::env::remove_var("PI_AGENT_DIR");
+    }
+
+    #[test]
+    fn cancel_refuses_a_finished_scan_and_force_stops_a_running_one() {
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let options: jsscan_core::model::Options =
+            serde_json::from_value(json!({"domain": "a.test"})).expect("options");
+        store.create_scan("done1", &options).expect("create");
+        store
+            .set_status("done1", jsscan_core::model::Status::Done, "")
+            .expect("done");
+        store.create_scan("busy1", &options).expect("create");
+        store
+            .set_status("busy1", jsscan_core::model::Status::Crawling, "")
+            .expect("crawling");
+        let app = App::new(Some(store.clone()));
+
+        let finished = app.handle(&Request::new("POST", "/api/scans/done1/cancel"));
+        assert_eq!(finished.status, 409);
+        assert!(
+            String::from_utf8_lossy(&finished.body).contains("scan is not running (status=done)")
+        );
+
+        let busy = app.handle(&Request::new("POST", "/api/scans/busy1/stop"));
+        assert_eq!(busy.status, 200);
+        assert_eq!(
+            jsscan_store::read_scan::load_scan_row(&store, "busy1")
+                .expect("read")
+                .expect("found")
+                .status
+                .to_lowercase(),
+            "stopped",
+            "a row that says it is running with no worker behind it is force-stopped"
+        );
+
+        assert_eq!(
+            app.handle(&Request::new("POST", "/api/scans/missing/cancel"))
+                .status,
+            404
+        );
+    }
+
+    #[test]
+    fn resume_and_rescan_queue_a_job_from_the_stored_scan() {
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let options: jsscan_core::model::Options =
+            serde_json::from_value(json!({"domain": "a.test"})).expect("options");
+        store.create_scan("r1", &options).expect("create");
+        store
+            .db()
+            .execute(
+                "INSERT INTO scan_hosts (scan_id, host, status) VALUES ('r1','a.test','alive')",
+                [],
+            )
+            .expect("host");
+
+        let queue = std::sync::Arc::new(jsscan_runner::Queue::start(
+            store.clone(),
+            Box::new(|_url: &str| {
+                Ok(jsscan_crawl::fetch::Fetched {
+                    status: 200,
+                    headers: jsscan_crawl::http1::Head {
+                        status: 200,
+                        headers: vec![("content-type".to_string(), "text/html".to_string())],
+                    },
+                    body: b"<html>page</html>".to_vec(),
+                    body_hash: "h".to_string(),
+                })
+            }),
+        ));
+        let app = App::with_queue(store.clone(), std::sync::Arc::clone(&queue));
+
+        let resume = app.handle(&Request::new("POST", "/api/scans/r1/resume"));
+        assert_eq!(resume.status, 202);
+        let body: Value = serde_json::from_slice(&resume.body).expect("json");
+        assert_eq!(body["status"], "resuming");
+
+        // The worker drains asynchronously; wait for the completion rather than guessing.
+        for _ in 0..300 {
+            if !queue.completions().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(queue.completions().len(), 1, "the job ran");
+
+        let crawl = app.handle(&Request::new("POST", "/api/scans/r1/crawl"));
+        assert_eq!(crawl.status, 202);
+        let body: Value = serde_json::from_slice(&crawl.body).expect("json");
+        assert_eq!(body["mode"], "unlimited");
+    }
+
+    #[test]
+    fn a_lifecycle_start_without_a_worker_is_503() {
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let options: jsscan_core::model::Options =
+            serde_json::from_value(json!({"domain": "a.test"})).expect("options");
+        store.create_scan("n1", &options).expect("create");
+        let app = App::new(Some(store));
+        assert_eq!(
+            app.handle(&Request::new("POST", "/api/scans/n1/rescan"))
+                .status,
+            503
+        );
     }
 }

@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use jsscan_core::model::Event;
 use jsscan_store::Store;
 use serde::Serialize;
+use serde_json::json;
 
 /// The non-terminal progress write interval.
 pub const PROGRESS_PERSIST_INTERVAL: Duration = Duration::from_secs(1);
@@ -283,6 +284,28 @@ impl<'a> Publisher<'a> {
                     .with_data(serde_json::json!({"error": error, "stage": "done"}))
             };
             hub.publish_jsonl(&self.scan_id, &stream);
+        }
+    }
+
+    /// The stopped terminal frame — distinct from `done`: a stopped scan keeps what it
+    /// collected, and the dashboard says so instead of painting a finished run.
+    pub fn stopped(&self, message: &str) {
+        let event = Event {
+            stage: "stopped".to_string(),
+            pct: 100,
+            message: message.to_string(),
+            done: true,
+            error: String::new(),
+        };
+        let _ = self.store.set_progress(&self.scan_id, &event);
+        *lock(&self.last_persist) = None;
+        if let Some(hub) = self.hub {
+            hub.publish(&self.scan_id, &event);
+            hub.publish_jsonl(
+                &self.scan_id,
+                &StreamEvent::new("scan_complete", &self.scan_id)
+                    .with_data(json!({"duration_ms": 0})),
+            );
         }
     }
 
