@@ -1963,6 +1963,26 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 16 — the scope and schedule mutations (2026-10-29)
+
+The first mutating routes answer: `POST`/`DELETE` on `/exclude` and `/exclude-urls`, and
+`PATCH /schedule`, each returning the redacted shell. The paste parsers accept numbered
+lists, bullets, bare hosts and full URLs; a lone integer or a dotless word is dropped rather
+than guessed at, and URL patterns keep their path and lose their query. The writers replace
+the list in one transaction, because the endpoint is "set" and merging belongs to the
+scope-import route.
+
+Two shape corrections came out of the new gate rather than from reading: an empty
+`sources`/`tools` must serialise as `null` (Go has no `omitempty` on those fields), and the
+shell must decode stored options through the model before re-encoding — a row written as
+`{}` reads back as Go's full default shape. `host_summary.by_status` is now always present
+for the same reason.
+
+`scripts/parity-mutations.sh` is the new instrument: both servers on identical fresh stores,
+the same requests in order, bodies compared by value. All five mutations are identical and
+the GET gate stays 24/24. It is the first gate that can catch a mutation answering with the
+wrong shell rather than merely the wrong status.
+
 ## Wave 15 — the streaming routes (2026-10-29)
 
 The listener writes streams now: a chunked head, each frame chunk-encoded as it is

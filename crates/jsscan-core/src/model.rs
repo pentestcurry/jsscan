@@ -91,9 +91,17 @@ pub struct Options {
     /// agent's own policy.
     #[serde(default, skip_serializing_if = "is_false")]
     pub auto_policy: bool,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "null_as_empty_vec",
+        serialize_with = "empty_vec_as_null"
+    )]
     pub sources: Vec<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "null_as_empty_vec",
+        serialize_with = "empty_vec_as_null"
+    )]
     pub tools: Vec<String>,
     #[serde(default)]
     pub live: bool,
@@ -335,6 +343,26 @@ pub struct NucleiResultRow {
     pub description: String,
 }
 
+fn null_as_empty_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// An empty list serialises as null, matching a nil Go slice on a field without
+/// `omitempty`.
+fn empty_vec_as_null<S>(value: &Vec<String>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    if value.is_empty() {
+        serializer.serialize_none()
+    } else {
+        value.serialize(serializer)
+    }
+}
+
 fn is_zero_i64(value: &i64) -> bool {
     *value == 0
 }
@@ -420,7 +448,7 @@ pub struct HostSummary {
     pub alive_in_scope: i64,
     pub alive_out_of_scope: i64,
     pub out_of_scope: i64,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[serde(default)]
     pub by_status: std::collections::BTreeMap<String, i64>,
 }
 

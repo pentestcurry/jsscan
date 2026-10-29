@@ -4596,4 +4596,19 @@ stream for an unknown scan, and the JSONL replay. The route gate still excludes 
 streams because it compares complete bodies. Twenty-three mutating routes remain, then the
 cutover.
 
+### 3.130 Rust cutover, wave 16: scope and schedule mutations (2026-10-29)
+
+The first mutating routes answer as Go does: `POST`/`DELETE` on `/exclude` and
+`/exclude-urls`, plus `PATCH /schedule`. The paste parsers take numbered lists, bullets,
+bare hosts and full URLs; a lone integer or dotless word is dropped rather than guessed at,
+and URL patterns keep their path and lose their query. The writers replace the list in one
+transaction — the endpoint is "set", and merging belongs to scope import.
+
+A new instrument, `scripts/parity-mutations.sh`, sends the same requests to both servers on
+identical fresh stores and compares bodies by value. It immediately found two shape drifts
+no status-code check could see: empty `sources`/`tools` must serialise as `null`, and the
+shell must decode stored options through the model — a row written as `{}` reads back as
+Go's full default shape. Both are fixed; all five mutations are identical and the GET gate
+stays 24/24.
+
 

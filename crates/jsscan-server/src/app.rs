@@ -107,6 +107,21 @@ impl App {
             "/api/scans/{}/authdiff" => self.authdiff(&params[0]),
             "/api/scans/{}/tls" => self.tls(&params[0]),
             "/api/scans/{}/fingerprint" => self.fingerprint(&params[0]),
+            "/api/scans/{}/exclude" => {
+                if method == "POST" {
+                    self.exclude(request, &params[0], false)
+                } else {
+                    self.clear_scope_list(&params[0], false)
+                }
+            }
+            "/api/scans/{}/exclude-urls" => {
+                if method == "POST" {
+                    self.exclude(request, &params[0], true)
+                } else {
+                    self.clear_scope_list(&params[0], true)
+                }
+            }
+            "/api/scans/{}/schedule" => self.patch_schedule(request, &params[0]),
             "/api/scans/{}/findings" => self.findings(&params[0]),
             "/api/scans/{}/evidence" => self.evidence(request, &params[0]),
             "/api/scans/{}/module-exports" => self.module_exports(request, &params[0]),
@@ -521,6 +536,143 @@ impl App {
         }
     }
 
+    /// `POST /api/scans/{id}/exclude` and `/exclude-urls`: replace the scan's scope list.
+    ///
+    /// The body carries structured entries and/or pasted text; both go through the same
+    /// paste parser, so a host list pasted as a numbered document lands identically to one
+    /// sent as JSON. The list is replaced, not merged — the endpoint's name says "set",
+    /// and the scope-import route exists for merging.
+    fn exclude(&self, request: &Request, id: &str, urls: bool) -> Response {
+        let Some(store) = &self.store else {
+            return scan_not_found();
+        };
+        let body: Value = match serde_json::from_slice(&request.body) {
+            Ok(value) => value,
+            Err(_) => return Response::json(400, json!({ "error": "invalid JSON body" })),
+        };
+        let text = body["text"].as_str().unwrap_or("");
+        let list_key = if urls { "patterns" } else { "hosts" };
+        let mut values: Vec<String> = body[list_key]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|entry| entry.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let parsed = if urls {
+            if !text.is_empty() {
+                values.extend(jsscan_store::parse_url_exclude_text(text));
+            }
+            jsscan_store::parse_url_exclude_text(&values.join("\n"))
+        } else {
+            if !text.is_empty() {
+                values.extend(jsscan_store::parse_exclude_text(text));
+            }
+            jsscan_store::parse_exclude_text(&values.join("\n"))
+        };
+
+        if !exists(store, id) {
+            return scan_not_found();
+        }
+        let written = if urls {
+            store.set_url_exclusions(id, &parsed)
+        } else {
+            store.set_exclusions(id, &parsed)
+        };
+        if let Err(error) = written {
+            return internal(error);
+        }
+        self.shell_response(store, id)
+    }
+
+    /// `DELETE` on either exclusion list: clear it, then answer with the shell.
+    fn clear_scope_list(&self, id: &str, urls: bool) -> Response {
+        let Some(store) = &self.store else {
+            return scan_not_found();
+        };
+        let cleared = if urls {
+            store.set_url_exclusions(id, &[])
+        } else {
+            store.set_exclusions(id, &[])
+        };
+        if let Err(error) = cleared {
+            return internal(error);
+        }
+        self.shell_response(store, id)
+    }
+
+    /// `PATCH /api/scans/{id}/schedule` — edit monitoring settings in place.
+    ///
+    /// Clearing the interval clears the monitor outright; a paused flag on a scan that no
+    /// longer recurs would only confuse the history badge.
+    fn patch_schedule(&self, request: &Request, id: &str) -> Response {
+        let Some(store) = &self.store else {
+            return scan_not_found();
+        };
+        let body: Value = match serde_json::from_slice(&request.body) {
+            Ok(value) => value,
+            Err(_) => return Response::json(400, json!({ "error": "invalid JSON body" })),
+        };
+
+        let interval_override = match optional_i64(&body, "schedule_interval_min") {
+            Ok(value) => value,
+            Err(_) => return Response::json(400, json!({ "error": "invalid JSON body" })),
+        };
+        let paused_override = match optional_bool(&body, "schedule_paused") {
+            Ok(value) => value,
+            Err(_) => return Response::json(400, json!({ "error": "invalid JSON body" })),
+        };
+        let webhook_override = match optional_string(&body, "webhook_url") {
+            Ok(value) => value,
+            Err(_) => return Response::json(400, json!({ "error": "invalid JSON body" })),
+        };
+
+        let shell = match jsscan_store::read_scan::get_scan_shell_json(store, id) {
+            Ok(Some(shell)) => shell,
+            Ok(None) => return scan_not_found(),
+            Err(error) => return internal(error),
+        };
+        let options = shell.get("options").cloned().unwrap_or(Value::Null);
+        let mut interval = options["schedule_interval_min"].as_i64().unwrap_or(0);
+        let mut paused = options["schedule_paused"].as_bool().unwrap_or(false);
+        let mut webhook = options["webhook_url"].as_str().unwrap_or("").to_string();
+
+        if let Some(value) = interval_override {
+            if value < 0 {
+                return Response::json(
+                    400,
+                    json!({ "error": "schedule_interval_min cannot be negative" }),
+                );
+            }
+            interval = value;
+        }
+        if let Some(value) = paused_override {
+            paused = value;
+        }
+        if let Some(value) = webhook_override {
+            webhook = value;
+        }
+        if interval <= 0 {
+            paused = false;
+        }
+
+        if let Err(error) = store.set_scan_schedule(id, interval as u32, paused, &webhook) {
+            return internal(error);
+        }
+        self.shell_response(store, id)
+    }
+
+    /// Answer with the scan shell, the shape every mutation that touches scope returns.
+    fn shell_response(&self, store: &Store, id: &str) -> Response {
+        match jsscan_store::read_scan::get_scan_shell_json(store, id) {
+            Ok(Some(shell)) => Response::json(200, shell),
+            Ok(None) => scan_not_found(),
+            Err(error) => internal(error),
+        }
+    }
+
     /// `GET /api/scans/{id}/findings` — collapsed rows plus the estate rollup.
     fn findings(&self, id: &str) -> Response {
         let Some(store) = &self.store else {
@@ -882,6 +1034,32 @@ impl App {
     }
 }
 
+/// A nullable numeric field: absent and null mean "leave it alone"; a wrong type is a
+/// malformed body, which is what Go's `*int` decode reports.
+fn optional_i64(body: &Value, key: &str) -> Result<Option<i64>, ()> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number.as_i64().map(Some).ok_or(()),
+        Some(_) => Err(()),
+    }
+}
+
+fn optional_bool(body: &Value, key: &str) -> Result<Option<bool>, ()> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(()),
+    }
+}
+
+fn optional_string(body: &Value, key: &str) -> Result<Option<String>, ()> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(()),
+    }
+}
+
 fn exists(store: &Store, id: &str) -> bool {
     store.scan_exists(id).unwrap_or(false)
 }
@@ -1207,5 +1385,114 @@ mod tests {
         assert_eq!(app.handle(&Request::new("GET", "/api/health")).status, 200);
         assert_eq!(app.handle(&Request::new("GET", "/api/nope")).status, 404);
         assert_eq!(handle(&Request::new("GET", "/api/health")).status, 200);
+    }
+
+    #[test]
+    fn the_exclusion_routes_replace_and_clear_the_list() {
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let options: jsscan_core::model::Options =
+            serde_json::from_value(json!({"domain": "a.test"})).expect("options");
+        store.create_scan("s1", &options).expect("create");
+        let app = App::new(Some(store.clone()));
+
+        let body = json!({"hosts": ["A.Example"], "text": "1. b.example\n2. c.example"});
+        let response = app.handle(
+            &Request::new("POST", "/api/scans/s1/exclude").with_body(body.to_string().into_bytes()),
+        );
+        assert_eq!(response.status, 200);
+        let shell: Value = serde_json::from_slice(&response.body).expect("json");
+        assert_eq!(
+            shell["excluded"],
+            json!(["a.example", "b.example", "c.example"]),
+            "structured entries and pasted text go through the same parser"
+        );
+
+        let cleared = app.handle(&Request::new("DELETE", "/api/scans/s1/exclude"));
+        assert_eq!(cleared.status, 200);
+        let shell: Value = serde_json::from_slice(&cleared.body).expect("json");
+        assert!(shell.get("excluded").is_none(), "an empty list is omitted");
+    }
+
+    #[test]
+    fn url_exclusions_keep_their_paths() {
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let options: jsscan_core::model::Options =
+            serde_json::from_value(json!({"domain": "a.test"})).expect("options");
+        store.create_scan("s1", &options).expect("create");
+        let app = App::new(Some(store));
+
+        let body = json!({"patterns": ["https://a.test/private/"]});
+        let response = app.handle(
+            &Request::new("POST", "/api/scans/s1/exclude-urls")
+                .with_body(body.to_string().into_bytes()),
+        );
+        assert_eq!(response.status, 200);
+        let shell: Value = serde_json::from_slice(&response.body).expect("json");
+        assert_eq!(shell["url_excluded"], json!(["https://a.test/private"]));
+    }
+
+    #[test]
+    fn the_schedule_patch_merges_and_clears() {
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let options: jsscan_core::model::Options =
+            serde_json::from_value(json!({"domain": "a.test"})).expect("options");
+        store.create_scan("s1", &options).expect("create");
+        let app = App::new(Some(store));
+
+        let response = app.handle(&Request::new("PATCH", "/api/scans/s1/schedule").with_body(
+            br#"{"schedule_interval_min": 90, "webhook_url": "https://hooks.example/x"}"#.to_vec(),
+        ));
+        assert_eq!(response.status, 200);
+        let shell: Value = serde_json::from_slice(&response.body).expect("json");
+        assert_eq!(shell["options"]["schedule_interval_min"], 90);
+        assert_eq!(shell["options"]["webhook_url"], "https://hooks.example/x");
+
+        let negative = app.handle(
+            &Request::new("PATCH", "/api/scans/s1/schedule")
+                .with_body(br#"{"schedule_interval_min": -1}"#.to_vec()),
+        );
+        assert_eq!(negative.status, 400);
+
+        // Clearing the interval also clears the paused flag: a monitor that no longer
+        // recurs must not read as paused.
+        let paused_first = app.handle(
+            &Request::new("PATCH", "/api/scans/s1/schedule")
+                .with_body(br#"{"schedule_paused": true}"#.to_vec()),
+        );
+        assert_eq!(paused_first.status, 200);
+        let cleared = app.handle(
+            &Request::new("PATCH", "/api/scans/s1/schedule")
+                .with_body(br#"{"schedule_interval_min": 0}"#.to_vec()),
+        );
+        let shell: Value = serde_json::from_slice(&cleared.body).expect("json");
+        assert!(
+            !shell["options"]["schedule_paused"]
+                .as_bool()
+                .unwrap_or(false),
+            "clearing the interval clears the paused flag"
+        );
+    }
+
+    #[test]
+    fn scope_mutations_on_an_unknown_scan_are_404() {
+        let app = App::new(None);
+        assert_eq!(
+            app.handle(
+                &Request::new("POST", "/api/scans/missing/exclude")
+                    .with_body(br#"{"hosts":["a.example"]}"#.to_vec())
+            )
+            .status,
+            404
+        );
+        assert_eq!(
+            app.handle(
+                &Request::new("PATCH", "/api/scans/missing/schedule").with_body(b"{}".to_vec())
+            )
+            .status,
+            404
+        );
     }
 }

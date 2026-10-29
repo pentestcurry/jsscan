@@ -582,10 +582,17 @@ pub fn get_scan_shell_json(store: &Store, scan_id: &str) -> Result<Option<Value>
 
     // The operator's own session credentials are dropped from every read path; a found
     // secret is not (that rule is about findings, not about the scanner's identity).
+    // Go decodes the stored options into its Options struct and re-marshals it, so a row
+    // written as `{}` still reads back with every field that has no `omitempty` (domain,
+    // live, sources, tools). Passing the stored bytes through would answer `{}` where the
+    // Go shell answers the full default shape.
     let mut options: Value = if options_json.is_empty() {
         json!({})
     } else {
-        serde_json::from_str(&options_json).unwrap_or_else(|_| json!({}))
+        match serde_json::from_str::<jsscan_core::model::Options>(&options_json) {
+            Ok(parsed) => serde_json::to_value(parsed).unwrap_or_else(|_| json!({})),
+            Err(_) => json!({}),
+        }
     };
     if let Some(map) = options.as_object_mut() {
         map.remove("auth_config");

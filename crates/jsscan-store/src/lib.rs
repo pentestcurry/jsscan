@@ -9,6 +9,7 @@
 //! has to prove it produces the same bytes.
 
 pub mod agent;
+pub mod exclude;
 pub mod migrate;
 pub mod netvapt;
 pub mod read_authdiff;
@@ -29,6 +30,7 @@ pub mod vdp;
 pub mod write;
 
 pub use agent::{AgentEvent, AGENT_EVENT_LOG_CAP};
+pub use exclude::{parse_exclude_text, parse_url_exclude_text};
 pub use netvapt::{NetHost, NetPort, NetRun};
 pub use read_authdiff::load_authdiff;
 pub use read_evidence::{

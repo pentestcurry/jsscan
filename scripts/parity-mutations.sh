@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Mutation parity: the same mutating request to both servers, on identical stores.
+#
+#   ./scripts/parity-mutations.sh
+#
+# The GET gate (`parity-routes.sh`) cannot exercise mutations: they change the answers of
+# the reads that follow, and a shared fixture would make later routes depend on earlier
+# writes. This gate gives each server its own throwaway store, sends the same requests in
+# the same order, and compares the response bodies by value — a mutation that answers with
+# the wrong shell is exactly the kind of drift a status-code check cannot see.
+#
+# Exit codes: 0 identical, 1 differences, 2 could not run.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+
+work="$(mktemp -d)"
+go_port=8111
+rust_port=8112
+go_pid=""
+rust_pid=""
+cleanup() {
+  [ -n "$rust_pid" ] && kill "$rust_pid" 2>/dev/null || true
+  [ -n "$go_pid" ] && kill "$go_pid" 2>/dev/null || true
+  if [ "${JSSCAN_PARITY_KEEP:-0}" = "1" ]; then
+    echo "kept: $work"
+  else
+    rm -rf "$work"
+  fi
+}
+trap cleanup EXIT
+
+mkdir -p "$work/go" "$work/rust"
+cargo build -q -p jsscan-server || exit 2
+CGO_ENABLED=0 go build -o "$work/go-bin" ./cmd/serve || exit 2
+
+"$work/go-bin" -addr "127.0.0.1:$go_port" -data "$work/go" -policy "$work/policy.md" \
+  > "$work/go.log" 2>&1 &
+go_pid=$!
+JSSCAN_ADDR="127.0.0.1:$rust_port" ./target/debug/jsscan-server "$work/rust/scans.db" \
+  > "$work/rust.log" 2>&1 &
+rust_pid=$!
+
+for _ in $(seq 1 160); do
+  if curl -fsS "http://127.0.0.1:$go_port/api/health" >/dev/null 2>&1 \
+    && curl -fsS "http://127.0.0.1:$rust_port/api/health" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.25
+done
+
+# The same scan row on both sides; the fixture is the request sequence, not a store.
+for db in "$work/go/scans.db" "$work/rust/scans.db"; do
+  sqlite3 "$db" "INSERT INTO scans (id,domain,status,created_at,options_json)
+                 VALUES ('m1','example.test','done','2026-01-01T00:00:00Z','{}');"
+done
+
+failures=0
+compare() {
+  local label=$1
+  shift
+  local method=$1
+  local path=$2
+  local body=${3:-}
+
+  local go_args=(-s -X "$method" -H 'content-type: application/json')
+  local rust_args=(-s -X "$method" -H 'content-type: application/json')
+  [ -n "$body" ] && go_args+=(--data "$body") && rust_args+=(--data "$body")
+
+  curl "${go_args[@]}" "http://127.0.0.1:$go_port$path" > "$work/go.json"
+  curl "${rust_args[@]}" "http://127.0.0.1:$rust_port$path" > "$work/rust.json"
+
+  python3 - "$work/go.json" "$work/rust.json" "$label" <<'PY'
+import json, sys
+
+go_raw, rust_raw, label = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    go = json.load(open(go_raw))
+    rust = json.load(open(rust_raw))
+except Exception as error:
+    print(f"  DIFF    {label}: unreadable body ({error})")
+    sys.exit(1)
+
+problems = []
+
+def walk(a, b, where=""):
+    if len(problems) > 6:
+        return
+    if type(a) is not type(b) and not (isinstance(a, (int, float)) and isinstance(b, (int, float))):
+        problems.append(f"type {where}: {type(a).__name__} vs {type(b).__name__}")
+        return
+    if isinstance(a, dict):
+        for key in sorted(set(a) | set(b)):
+            if key not in a:
+                problems.append(f"extra {where}.{key}")
+            elif key not in b:
+                problems.append(f"absent {where}.{key}")
+            else:
+                walk(a[key], b[key], f"{where}.{key}")
+    elif isinstance(a, list):
+        if len(a) != len(b):
+            problems.append(f"length {where}: {len(a)} vs {len(b)}")
+        for index, (x, y) in enumerate(zip(a, b)):
+            walk(x, y, f"{where}[{index}]")
+    elif a != b:
+        problems.append(f"value {where}: {repr(a)[:60]} vs {repr(b)[:60]}")
+
+walk(go, rust)
+print(f"  {'DIFF' if problems else 'ok  '} {label}")
+for problem in problems[:6]:
+    print("       " + problem)
+sys.exit(1 if problems else 0)
+PY
+  [ $? -ne 0 ] && failures=$((failures + 1))
+}
+
+compare "POST exclude" POST "/api/scans/m1/exclude" \
+  '{"hosts":["A.Example"],"text":"1. b.example\n2. c.example"}'
+compare "POST exclude-urls" POST "/api/scans/m1/exclude-urls" \
+  '{"patterns":["https://example.test/private/"]}'
+compare "PATCH schedule" PATCH "/api/scans/m1/schedule" \
+  '{"schedule_interval_min":90,"webhook_url":"https://hooks.example/x"}'
+compare "DELETE exclude" DELETE "/api/scans/m1/exclude"
+compare "DELETE exclude-urls" DELETE "/api/scans/m1/exclude-urls"
+
+if [ "$failures" -ne 0 ]; then
+  echo "$failures mutation(s) differ"
+  exit 1
+fi
+echo "all mutations identical"

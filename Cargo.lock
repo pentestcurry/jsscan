@@ -980,6 +980,7 @@ dependencies = [
  "anyhow",
  "jsscan-core",
  "jsscan-crawl",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",
