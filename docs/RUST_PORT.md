@@ -1963,6 +1963,31 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 20 — report and scope import (2026-10-29)
+
+`GET /api/scans/{id}/report` renders the findings as markdown: estate-wide patterns first,
+then one numbered section per finding with its verbatim evidence and the exact GET that
+produced it, then delta rows as a closing changes list. Backticks in evidence are replaced so
+a fence cannot be broken by the text inside it.
+
+`POST /api/scans/{id}/scope` folds a published scope file onto the exclusions. `!` and
+`out of scope:` lines are exclusions, `#` and blank lines are dropped, everything else is
+counted as in-scope context. The import merges rather than replaces: the setters replace, and
+exclusions typed by hand are user data a one-line import must not erase. The route gate is
+27/27 with 8 deferred and the mutation gate has eight identical requests.
+
+## Wave 19 — export (2026-10-29)
+
+`GET /api/scans/{id}/export` answers every format Go does — full-scan JSON, eighteen text
+views, the evidence bundle, OpenAPI 3.0.3 and Postman v2.1 from verified routes and parameter
+rows — off a new full-scan composite: the shell header plus the row arrays and scope stats,
+with empty arrays omitted where Go's `omitempty` drops them.
+
+Value comparison on a real scan found two drifts the key gate could not: the export path must
+normalise hosts' TLS records exactly as the tab routes do, and the nuclei row's field is
+`template`, not `template_name`. Both fixed; JSON, names and OpenAPI exports of a real scan
+match Go exactly.
+
 ## Wave 18 — the policy pen (2026-10-29)
 
 `GET /api/policy/proposal` drafts from the stored authorisation record through

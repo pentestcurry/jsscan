@@ -23,6 +23,43 @@ the research gives no number, this file says so.
 
 ---
 
+## Baseline (2026-10-23, Wave 0)
+
+**Suites and smoke.** `CGO_ENABLED=0 go test ./...` (Windows) green; `CGO_ENABLED=1 go
+test ./...` (WSL) green after the extractor tests were corrected; `go vet ./...` clean;
+`node harness/tests/dashboard-smoke.mjs` passed (launch, history, agent, scan, TLS, Nuclei,
+Parameters, Secrets; severity chip filters; no unhandled rejections).
+
+**Store snapshot.** `data/backups/scans-baseline-20261023.db`, `PRAGMA integrity_check` =
+`ok`, sha256 `427cd5c7d6cb06f4f4d0fd53836ecc56d1da54b7fb42a09bd6eb7865b38f900d`.
+
+**Corpus metrics** (`python3 research/tools/corpus_metrics.py --top 10`), by typed values
+per 1,000 URLs:
+
+| scan | domain | urls | secret rows | distinct | typed | /1k | bound% | hdr rows | facts | repeat% |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| e0b7dc7ac5d7 | sketch.com | 476 | 276 | 276 | 261 | 548.32 | 13.6 | 784 | 231 | 70.5 |
+| fed59ca8fade | nokia.com | 9,516 | 2,142 | 2,142 | 835 | 87.75 | 0.0 | 1,399 | 341 | 75.6 |
+| 0739a587e263 | salesforce.com | 1,343 | 160 | 160 | 43 | 32.02 | 0.0 | 733 | 131 | 82.1 |
+| 3eed9d930e8a | airship.com | 4,403 | 617 | 617 | 66 | 14.99 | 0.0 | 2,420 | 255 | 89.5 |
+| 930b3246ddcd | freshworks.com | 8,781 | 957 | 957 | 115 | 13.10 | 0.9 | 3,219 | 725 | 77.5 |
+| 9ea9461951d8 | auspost.com.au | 2,424 | 4,294 | 4,294 | 31 | 12.79 | 0.5 | 2,667 | 804 | 69.9 |
+| ae6d903408c0 | sprinto.com | 5,277 | 2,099 | 2,099 | 65 | 12.32 | 5.8 | 5,184 | 96 | 98.1 |
+| add7be2b9d2b | upstox.com | 5,258 | 586 | 585 | 59 | 11.22 | 0.0 | 0 | 0 | 0.0 |
+| 8ff018912865 | einride.tech | 2,937 | 594 | 594 | 30 | 10.21 | 4.6 | 4,874 | 115 | 97.6 |
+| 289d53768e2d | razorpay.com | 3,303 | 562 | 560 | 29 | 8.78 | 2.8 | 1,754 | 459 | 73.8 |
+
+**How to read it.** `repeat%` is the share of header rows that say the same fact again:
+sprinto 98.1% and einride 97.6% are the counting problem the §3.73 sink fix addresses for
+new crawls; the existing rows are not merged yet. `bound%` is low on minified estates —
+the AST binding plus source-map originals are the lever. Typed values per 1,000 URLs is the
+yield metric the plan watches.
+
+**Not done at the baseline:** Wave 0.1 (the commit split — the tree still mixes earlier
+sessions), and Waves 4–7.
+
+---
+
 ## 1. What is implemented
 
 23 internal packages, 3 commands (`cmd/enum`, `cmd/serve`, `cmd/triage`), plus the Pi
@@ -46,8 +83,12 @@ pass.
 
 ### 1.2 Live probing — `internal/live`, `tls`, `netguard`
 
-HTTP/HTTPS probe with tech hints, takeover detection against a fingerprint DB, TLS
-inspection (JA3/JA3S, certificate), port sweep with a `deep` mode, and dangling-CNAME
+HTTP/HTTPS probe with tech hints, takeover detection against a revisioned fingerprint DB
+(a system-resolver NXDOMAIN is confirmed by a two-resolver DoH quorum; unknown is never
+dangling), TLS
+inspection (wire JA4S, honest client-config and ServerHello hashes, certificate, ECH
+presence from the HTTPS RR), port
+sweep with a `deep` mode, and dangling-CNAME
 verdicts. Every request goes through `netguard.DialContext`, which resolves and rejects
 non-public addresses before dialling the resolved IP.
 
@@ -60,8 +101,10 @@ non-public addresses before dialling the resolved IP.
 | Route extraction | jsluice AST (cgo) or a regex fallback (no-cgo, warns at crawl start) |
 | Route verification | soft-404 check in every mode, bounded by its own caps; `ws-discovery` rows excluded |
 | Parameters | query, body (key tree), GraphQL, path — with verb and endpoint where the AST shows them |
+| GraphQL | GET `{__typename}` → one-request APQ → full `__schema` only after the endpoint is fingerprinted; bounded typo suggestions |
 | Source maps | provenance: a finding carries the original file, and an off-host name is refused |
-| Config probe | 39 static paths per host, cap 40/host and 600/run, `config-probe` source |
+| Config probe | 47 base paths (39 config + `/graphql`/`/graphiql` + 6 agentic files) at seed time + fingerprint-selected git/spring/frontend/devserver/graphql sets after the root response; 64/host, 600/run, `config-probe` source |
+| Module binding | one-hop export→import rows in `scan_module_exports`; same-host, `.js/.ts/.tsx/.jsx/.mjs/.cjs` and `/index.*` candidates |
 | Secrets in the crawl | typed detectors on response headers (cookies excluded), full detectors on bodies, decode pass, AST labels |
 | Re-crawl | re-traverses: URL→body-hash pairs, so entry points are re-fetched and only changed bodies re-analysed |
 | Resume | refuses already-fetched URLs **and restores the pending frontier saved on stop** (`crawl_frontier_json`), so the discovered-but-unfetched URLs continue (§3.70); the progress bar is per-run because an unlimited crawl has no known total |
@@ -69,7 +112,7 @@ non-public addresses before dialling the resolved IP.
 
 ### 1.4 Secrets — `internal/secrets`
 
-**120 detector types · 165 bench rows (93 true / 72 noise) · precision 1.0000 / recall 1.0000 · 43 read-only verifiers.**
+**131 detector types · 191 bench rows (106 true / 85 noise) · precision 1.0000 / recall 1.0000 · 53 read-only verifiers.**
 
 Five tiers of detection: prefix-shaped provider keys, keyword-anchored families, generic
 shapes, the unnamed entropy family, and the context tier. Plus a decode pass (`+` chains,
@@ -80,11 +123,17 @@ without a validator, a bench row, a pinned test and a stated verifier status.
 ### 1.5 Signals and findings — `internal/signals`
 
 Missing security headers, cookie flags, WAF fingerprinting, leak-file classification,
-OpenAPI parsing, JWT structure, and JS heuristics (DOM sinks, postMessage, prototype
+OpenAPI parsing, JWT structure, and JS heuristics (DOM sinks — innerHTML/eval plus
+jQuery markup, attribute and navigation classes, all runtime-demoted — postMessage, prototype
 pollution) with a runtime-plumbing demote. The estate rollup is computed server-side and
 `delta` findings inherit the underlying secret's severity.
 
 ### 1.6 Active testing — `internal/crawl/authdiff.go`
+
+The `confirm_signals` pass also probes CVE-2025-29927 on Next.js-fingerprinted hosts
+(baseline vs `x-middleware-subrequest: middleware`, only a 401/403→2xx change is a
+finding, 10 routes/run) and classifies a matched 2xx pair whose bodies are both status
+pages as a status-page match rather than `potential_bac` (§3.97).
 
 Verified routes are replayed authenticated vs a second identity, `potential_bac` rows
 persist, and the identifier is mutated (path first, body second) to distinguish a confirmed
@@ -93,6 +142,13 @@ key tree, so a validating endpoint answers instead of returning 400. Coverage an
 second identity are both reported.
 
 ### 1.7 Evidence — `internal/evidence`
+
+The off-by-default `archived-bundles` source lists JS/JSON captures through CDX and
+fetches replay bodies with the dedicated `jsscan-archive/1.0` client under body/byte
+budgets (§3.100). With the scan option `archived_bundles`, the crawl feeds each body
+through `crawl.AnalyzeJSBody` — the extracted scanJS core — so routes, parameters,
+secrets and findings use the same extractors and sinks as a fetched script, and the URL
+rows are saved with source `wayback-archive` (§3.101).
 
 OpenAPI discovery (root → Swagger UI → initializer → document, redirects only within the
 host, every distinct spec per host), a Wayback **index** query, optional Cert Spotter /
@@ -111,6 +167,12 @@ become DNS-label rules.
 
 ### 1.9 Render — `internal/render`
 
+The operator render action is reachable from the scan page's **Render DOM** button
+(confirm first) or the API; its `canary` flag feeds an inert `#jsscan=<token>`
+fragment, requires two distinct tokens in the same structural DOM context, and stores
+a `dom_flow` row (info in inert contexts); it is not an execution claim and runs no
+payload (§3.103–§3.104).
+
 A headless Chrome/Chromium out of process (`--dump-dom`, no new dependency), with the host
 pinned through `netguard.Resolve` + `--host-resolver-rules`, a process-group kill, an 8 MiB
 output cap and a 20 s default deadline. `crawl.LinksFromHTML` is the crawler's own
@@ -119,11 +181,34 @@ crawl reads.
 
 ### 1.10 Pipeline, storage and dashboard — `internal/platform`, `cmd/serve`
 
+The selectable enum source `github-code` reads `JSSCAN_GITHUB_TOKEN`, makes no request
+without it, and emits only hostnames under the scan domain (one query per scan, §3.97).
+
 Runner state machine, SQLite store (WAL on DrvFS, sidecar recovery, expression indexes for
 the scope joins), `BatchWriter`, SSE + JSONL hubs, scheduling with pause/resume, exports
 (json/urls/js/routes/routes-verified/secrets-values/evidence), and the loopback dashboard
 (`127.0.0.1:8080`) whose SPA is embedded at build time. The heavy readers take a context
-(`GetScanContext`, `GetScanSummaryContext`, `GetURLPageByHostContext`).
+(`GetScanContext`, `GetScanSummaryContext`, `GetURLPageByHostContext`). The heavy reads
+use the WAL reader pool (§3.94); the Params tab filters client-side on bound/unbound and
+`value_kind` and shows Bound/Kind/Places (§3.96).
+
+The dashboard is a **platform host** since §3.110: `internal/module` keeps a registry of
+tools, the scanner is the default module (it owns the root `/api/...` paths), and any
+further tool mounts at `/api/m/<id>` and is listed by `GET /api/modules`. The shell is
+module-neutral — `#/` is the tool picker, `#/scan` is the scanner's launch form — and
+`--brand` names the platform. Contract and recipe: `docs/PLATFORM.md`. **The store did not
+become modular**: `scans` still carries the stage-summary blobs, listed as deferred in
+§3.110. The `DeleteScan` cascade was fixed separately in §3.111 — it now clears every table
+that carries a `scan_id`, and a schema-derived test fails if a new one is forgotten.
+
+**Network VAPT (§3.112).** The platform's second module is LAN device discovery. A Rust
+helper (`netprobe/`) owns the wire — passive capture (ARP, mDNS, SSDP, NBNS, LLMNR, DHCP),
+then one ARP request per silent address, then one SYN per port to hosts that answered ARP —
+and streams JSONL (protocol v1) to `internal/netvapt`, which validates the CIDR (private,
+`/22`..`/32`, and configured on the chosen interface) and persists `net_runs`/`net_hosts`/
+`net_ports`. It is the **one** place in the repo that dials private space: `netguard` refuses
+it by design, so this package carries its own allowlist. Quiet means passive-first, paced and
+jittered; it does not do evasion — no source spoofing, decoys, fragmentation or TTL games.
 
 ### 1.11 Agent harness — `.pi/extensions/jsscan`, `harness/`
 
@@ -148,10 +233,15 @@ are the edges, not the roadmap.
 - **Precision is measured only on the bench.** The corpus floors are 1.0000, but the bench
   is hand-built. The generic families (`generic_api_key`, `bearer_token`, `jwt`,
   `high_entropy_string`) have no measured field precision — research 15:129 asks for one.
-- **43 of 120 types have a verifier.** The rest are reported unverified by design, and the
+- **53 of 131 types have a verifier; the table covers 43 of them** (`Check` + one
+  runner, §3.86–§3.99), and the switch keeps the ten special shapes. Every
+  `FailureBody` has a fixture and a doc URL; PostHog's body is unpinned, so its 401 stays
+  inconclusive. The
+  rest are reported unverified by design, and the
   reason is stated in code — but "unverified" and "dead" are one column apart in the UI.
-- **Publishable keys are labelled, not gated.** `note.go` appends "designed for the
-  browser, not a server secret" and still emits the finding. Research 01:93 wants a deny
+- **Public-by-design values are gated at the sink** (publishable Stripe/Mapbox/GA4 are
+  suppressed and counted in a warning, §3.73); Google/Firebase/Sentry keep the advisory
+  note because an open API restriction can authenticate. Research 01:93 wanted a deny
   list matched *before* reporting.
 - **Context findings carry no evidence.** The keyword that fired and the AST label that
   justified the rule are not stored; the row carries `confidence: medium` and nothing else
@@ -168,22 +258,20 @@ are the edges, not the roadmap.
 
 - **No JS execution in any stage.** The render pass is an operator action over ten hosts; it
   discovers URLs and hands them back. Nothing renders during a scan.
-- **EXPR templates are discarded.** `jsroutes.go:129` rejects any candidate containing the
-  concatenation placeholder, so every `/api/v1/${id}/orders` built from a variable is lost —
-  and the route verifier's EXPR-hydration branch is dead code as a result.
-- **Service workers and Workers are never followed** — no `serviceWorker`, `importScripts`
-  or `new Worker` handling anywhere in the package.
-- **A JS body fetched as a route is never analysed** — the service-worker file is fetched and
-  verified but `scanJS` is not called on it.
-- **`.wasm` is parsed by nothing** — a fetched module is treated as a non-text asset.
-- **Source-map `names[]` is parsed and unused**, so the AST sees minified identifiers even
-  when the map carries the originals.
-- **Original sources are enqueued but yield nothing** — `webpack://` names are skipped and
-  reachable ones 404 (research 11:338). The ~70% binding rate depends on this.
-- **The config probe is 39 static paths**, all config-shaped: no `.git/`, no `.npmrc`, no
-  `.aws/`, no `terraform.tfstate`, no backups, no CI files, no `swagger.json`.
-- **The probe budget doesn't fit more paths** — 40/host and 600/run, and the list is already
-  39.
+- **Source-map `names[]` is persisted but not consumed by the AST yet** — it lives in
+  `scan_source_names` for the binding/triage work; the crawl still labels values from the
+  code it has in hand.
+- **Source-map originals are attempted now** — a `webpack://`/`vite://` path is rooted at
+  the map's host and a source whose `sourcesContent` is embedded is not re-fetched — but a
+  production host usually 404s the originals; the ~70% binding rate depends on them being
+  served (research 11:338).
+- **The config probe's new credential classes are fingerprint-gated** — a host that does
+  not name a stack gets only the 39 base paths (no `.git/`, no `.aws/`, no
+  `terraform.tfstate`, no CI files, no `swagger.json`). That is deliberate: a non-matching
+  host's cost stays 39, and the matching sets spend up to 64.
+- **A host matching several probe sets shares 25 spare slots** — the per-host cap is 64
+  (39 base + up to 25 conditional), so the last set in the priority order can be truncated
+  on a host that matches everything.
 - **Unlimited has no stopping condition.** An unlimited crawl ends when its frontier runs
   out; a site with an unbounded URL space needs the operator's Stop.
 - **`fetch_external_scripts` is off by default**, so third-party bundles are only read when
@@ -203,26 +291,33 @@ are the edges, not the roadmap.
 
 ### 2.4 Evidence
 
-- **Archived bodies are never fetched.** `staticPrefixRe` (`wayback.go:174`) rejects exactly
-  the paths that hold bundles — measured at 52% of index rows discarded and 16 bundle
-  versions invisible on the reference host.
-- **The index limit is spent before filtering**, and `collapse=urlkey` keeps the *oldest*
-  capture — so a credential added later is invisible.
-- **The mimetype is stored in `Title`**, and the dashboard renders `text/javascript` as a page
-  title.
-- **Scoped-out by construction**: the scan's scope filter refuses every archived URL, so
-  archive reads would need their own client, budget and egress decision.
-- **The archive host cap limits nothing** today, because archives are never read.
+- **~~Archived bodies are never fetched.~~ Fixed in §3.100–§3.101** — the archived-bundle
+  pass (`internal/evidence/archived.go`, scan option `archived_bundles`, **off by default**)
+  lists JS/JSON captures via CDX `collapse=digest`, fetches replay bodies through the
+  dedicated `jsscan-archive/1.0` client under body/byte budgets (25 captures / 8 MiB), and
+  scans them through the same `AnalyzeJSBody` sink as a fetched script; rows land as
+  `wayback-archive` URLs, deduped against crawled ones.
+- **The plain index pass still keeps one capture per URL** (`collapse=urlkey` first-seen)
+  for endpoint rows — the digest-collapsed, every-version view is the archived-bundle
+  pass's job, and it is off by default until the operator asks for it.
+- **~~The mimetype is stored in `Title`.~~ Fixed in §3.104** — `Title` stays empty and the
+  mimetype travels in the row's detail (`mimetype: …`).
+- **The archive client is deliberately separate** (`ArchiveHTTPClient`, honest agent,
+  never the target/auth client) — the "own client, budget and egress decision" the old
+  entry asked for; the egress decision itself stays the operator's (`archived_bundles`).
 
 ### 2.5 Render
 
-- **No dashboard button.** The endpoint exists (`POST /api/scans/{id}/render`); an operator
-  has to call it.
+- **~~No dashboard button.~~ Fixed in §3.104** — the scan page carries a Render DOM
+  action that confirms the traffic first and reports the server's warnings; the smoke
+  asserts its presence without clicking it.
 - **No scan auth is passed to the browser**, so an authenticated page renders as anonymous.
 - **The browser fetches subresources** (images, fonts, third-party scripts) at a rate the
   crawl's limiter never sees. That is why it is capped at ten hosts and kept off the scan.
 - **It discovers, it does not analyse** — the rendered code itself is not scanned in place;
-  only the URLs it names go back through the crawl.
+  only the URLs it names go back through the crawl. The fragment-canary DOM-flow feed
+  (§3.103) observes flow into flagged sinks without executing a payload; the
+  query-string/state feeds and DOM Invader-class instrumentation remain unshipped.
 
 ### 2.6 Platform, storage, dashboard
 
@@ -232,9 +327,19 @@ are the edges, not the roadmap.
   1/s, the UI coalesces its SSE-driven refreshes to one per 4 s (and stops re-reading
   the scan on route-candidate frames), the SSE connect reads `ScanProgress` instead of
   the shell, the URI page reads host *status* rather than host rows, and the URL kind
-  filters have an expression index. The connection itself is unchanged: a genuinely long
-  read still head-of-line blocks, which is why the next structural step (WAL concurrent
-  readers) is still an open decision, not a shipped change.
+  filters have an expression index. Writes still use the single writer connection; the
+  heavy reads now go through a WAL reader pool (below), so a long read no longer queues
+  every reader behind it.
+- **Wave 6 (WAL concurrent readers) — shipped.** When `PRAGMA journal_mode` is `wal`,
+  the store opens a separate `mode=ro`/`query_only` handle with four connections and a
+  10 s `busy_timeout`; `readDB()` serves the heavy read paths (history, scan shell,
+  URL/parameter pages, secrets list). Writes, migrations and the delete pre-check stay
+  on the writer. The TRUNCATE fallback sets `locking_mode=EXCLUSIVE`, so the reader is
+  nil there and `readDB()` falls back; the startup log names the state. A read may see
+  the pre-commit snapshot, which the SSE refresh tolerates. Pins in
+  `store_wal_test.go`: uncommitted-write snapshot + no blocking, commit visibility, a
+  checkpoint with an open reader, read-only enforcement, reader-close independence, and
+  the scan-shell/history reads behind an uncommitted write.
 - **A running status is not liveness.** `progress_at` is written with every persisted
   progress frame; the dashboard says `no progress Nm` after 10 minutes and links
   `GET /api/debug/goroutines`. A crawl can wedge in a call the context cancel never
@@ -339,14 +444,21 @@ step: one histogram over the estate's 792 credential-shaped candidates to price 
 
 ### Tier D — payload and report cost, fully measured
 
-**~~D1. Page `secrets` and `params` out of the scan payload.~~ Resolved in §3.66 (2026-10-23).**
-The scan-open read (`GetScanShellContext`) is a shell: summary, scope, names, hosts, nuclei
-rows and the secret rollup (now with `by_severity` + `policy_known`) — no `Secrets`, no
-`Params` arrays. Rows travel through `GET /api/scans/{id}/secrets` (values verbatim) and
-`GET /api/scans/{id}/params?all=1` when the tab opens, and the UI lazy-loads both with a
-loading line, keeping every client-side filter. Measured on the 44,363-param/2,142-secret
-scan: payload 28.2 MB → 11.0 MB, warm open 3.6–4.7 s → 0.61 s; history 30 ms. What remains in
-the payload is the next lever: `hosts` (4.4 MB) + `names` (3.1 MB) on a 38,040-name estate.
+**~~D1. Page `secrets` and `params` out of the scan payload.~~ Resolved in §3.66 (2026-10-23),
+finished in §3.106 (2026-10-24).**
+The scan-open read (`GetScanShellContext`) is a shell: summary, scope, nuclei rows and the
+secret rollup (with `by_severity` + `policy_known`) — no `Secrets`, no `Params`, and since
+§3.106 no `Hosts` and no `Names` arrays either (they were the named "next lever": 4.4 MB +
+3.1 MB on a 38,040-name estate). The shell carries `host_summary` (total/alive/scope counts,
+same exclusion semantics) and `name_count`; the rows travel through
+`GET /api/scans/{id}/hosts` (exclusion-applied full rows, once per scan visit on the WAL
+reader pool) and `GET /api/scans/{id}/names` (filtered, paged) when their tabs open.
+Measured after §3.106 on the live store copy: worst scan-open across all 58 scans is
+**27 KB re-read in 33 ms** (every scan-open payload on the estate sums to 0.31 MB) — the
+shell is no longer size-bound, and the 4-second SSE refresh reads something small by
+construction. The Hosts/Parameters/Secrets tabs also render-cap at 500 rows with a
+"Show all" button (the diff page's own pattern), so a 44k-param scan no longer puts 44k
+rows in the DOM.
 
 **D2. Store header findings per host, not per URL.** 122,795 rows → 10,743 facts, 91%
 repetition (`research/12:118`), and the report reads "154 hosts missing a security header"
@@ -366,10 +478,11 @@ belongs in the B1 deny list) (`research/01:65`).
 
 ### Tier F — verifier coverage
 
-**F1. 43 of 120 types are verified.** The named next candidates, each with a documented
-endpoint: okta, auth0, clerk, firebase (`accounts:lookup`), pagerduty, grafana, posthog,
-airtable, circleci, dockerhub, npm (`research/01:124`). The discipline rule already requires
-every new detector to state its verifier status.
+**F1. 53 of 131 types are verified; 43 are table-driven now** (`Check` + runner,
+§3.86–§3.99). The named next candidates, each with a documented
+endpoint: auth0, firebase (`accounts:lookup`), dockerhub, buildkite and bitrise
+(`research/26`; the last three need pinned detector shapes). The discipline
+rule already requires every new detector to state its verifier status.
 
 ---
 
@@ -407,7 +520,7 @@ them can be promoted into the Tier list above.
 | Not scheduled | The argument against | Cost to overturn |
 | --- | --- | --- |
 | Control-flow-flattening / dead-code deobfuscation, JSFuck decoding | no measured yield; the deterministic four-step deobfuscation is the bounded alternative (`research/05:380`) | a subsystem, not a task |
-| **DOM-XSS coverage** | *this entry was wrong in the earlier version.* The objection was to in-process JS (`happy-dom`, CVE-2025-61927); the **out-of-process render pass now removes that objection**. SWIPE measures 15% more DOM-XSS findings with a browser (`research/05:621`) | **openable now**: render a page, drive the sinks the JS heuristics already flag, observe. Unmeasured on our estate |
+| **DOM-XSS coverage** | *this entry was wrong in the earlier version.* The objection was to in-process JS (`happy-dom`, CVE-2025-61927); the **out-of-process render pass now removes that objection**. SWIPE measures 15% more DOM-XSS findings with a browser (`research/05:621`). The static sink list now covers jQuery markup, attribute and navigation sinks as well as innerHTML/eval, all with the runtime demotion | **openable now**: render a page, drive the sinks the JS heuristics already flag, observe. The render feed is an operator action and is unmeasured on our estate |
 | A local LLM classifier tier | F1 0.9852 measured, but a 7B model is a large dependency for a Go scanner — and it would read every credential we find (`research/03:318`) | a dependency + a privacy decision for the operator |
 | Server-side / CI credentials, internal repos, Docker registries | a different scanner's job (`research/01:84`, `research/15:133`) | a product-scope change |
 | Leaks outside code (Slack, Jira, Confluence) | 28% of leaks, explicitly out of product scope (`research/15:127`) | a product-scope change |
@@ -449,5 +562,7 @@ go test ./cmd/serve -run TestShellPayloadAndRowEndpoints -v
 CGO_ENABLED=0 go test ./... && go test ./...
 ```
 
-**Last verified:** `043addb` (docs) on top of `9ae8401` (render) — both suites green, bench
-1.0000/1.0000, dashboard live at `127.0.0.1:8080`.
+**Last verified:** the §3.79–§3.104 working tree (uncommitted) on top of `86b4959` (tls
+honesty) — Windows CGO-free suite green (23 packages), `go vet` clean, dashboard smoke
+green against the live build at `127.0.0.1:8080`, bench 191 rows with the 0.85/0.90
+floors holding. The WSL cgo/`-tags integration` suites are the operator's to run.

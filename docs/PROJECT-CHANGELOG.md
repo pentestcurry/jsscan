@@ -4634,4 +4634,20 @@ repository.
 
 The route gate is 25/25 with 10 deferred.
 
+### 3.133 Rust cutover, waves 19–20: export, report and scope import (2026-10-29)
+
+`GET /export` answers every format Go does: the full-scan JSON, eighteen text views, the
+evidence bundle, and OpenAPI 3.0.3 plus Postman v2.1 built from verified routes and parameter
+rows — off a new full-scan composite with empty row arrays omitted exactly where Go's
+`omitempty` drops them. Value comparison on a real scan caught two drifts the key gate could
+not: the export path must normalise hosts' TLS records like the tab routes, and the nuclei
+row's field is `template`, not `template_name`.
+
+`GET /report` renders the findings as markdown with numbered sections and a proof-of-concept
+line per finding, replacing backticks so evidence cannot break its own fence. `POST /scope`
+folds a published scope file onto the exclusions, merging rather than replacing so a one-line
+import cannot erase what an operator typed.
+
+Route gate 27/27 with 8 deferred; mutation gate eight requests, identical.
+
 
