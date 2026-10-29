@@ -4449,4 +4449,20 @@ history) and `auth_configured` from the stored options. The route gate is 24/24 
 deferred, and a value comparison on the live estate matched Go exactly for `/findings`,
 `/evidence` and `/evidence?detail=1&limit=5`.
 
+### 3.120 Rust cutover, wave 6: the signals analyzers (2026-10-29)
+
+`jsscan-signals` brings the passive analyzer layer across: header, cookie, JWT,
+JavaScript (DOM, jQuery, attribute and navigation sinks; origin-unchecked message
+listeners; prototype-pollution shapes; runtime/HMR demotion), leak files, OpenAPI,
+GraphQL, WAF fingerprinting and blast-radius notes, with the scorer, the sort, the
+host-level dedupe and the canary generator. Every passive case in `signals_test.go` is a
+Rust test now.
+
+Headers are name/value pairs rather than a typed map, because that is what the crawler
+produces and what Go hands the analyzers. OpenAPI and GraphQL iterate deterministically,
+where Go's map iteration can truncate a different subset at its cap — the finding set is
+the same. The active confirmers and browser transport stay out until the runner exists,
+because they need a client whose caps and redirect policy the caller owns. The ledger's
+missing-package count drops from eight to seven.
+
 

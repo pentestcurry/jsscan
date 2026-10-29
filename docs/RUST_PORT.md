@@ -1963,6 +1963,28 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 6 — signals, passive half (2026-10-29)
+
+`jsscan-signals` ports the analyzers that turn bytes the pipeline already holds into
+findings: header, cookie, JWT, JavaScript (DOM sinks, jQuery/attribute/navigation sinks,
+origin-unchecked message listeners, prototype-pollution shapes, with runtime/HMR
+demotion), leak files, OpenAPI, GraphQL, WAF fingerprinting and blast-radius notes, plus
+the scorer, the sort, the host-level dedupe and the canary generator. Every passive case
+in `signals_test.go` is transcribed as a Rust test.
+
+Two shapes needed a decision. Headers are `Vec<(String, String)>` rather than a typed
+map: the crawler already produces pairs, Go hands the analyzers `http.Header`, and a
+struct would bind the crate to one HTTP implementation. OpenAPI and GraphQL iterate in
+`BTreeMap` order — Go iterates a map, so its 200/100 cap can truncate a different subset
+between runs; deterministic order is an improvement, and the finding set is unchanged.
+
+The active confirmers (`ConfirmReflection`, `ConfirmRedirect`, `ConfirmMiddlewareBypass`,
+`ConfirmCORS`, `ConfirmCache`), the canary request helpers and the browser transport are
+not ported. They need a client whose caps, redirect policy and dialer the caller owns, and
+the caller is the runner, which does not exist yet — shipping network code with no
+consumer and no way to pin its request shape would be the opposite of this port's method.
+The ledger's missing-package count drops from eight to seven.
+
 ## Wave 5 — the aggregation reads (2026-10-29)
 
 The Findings and Evidence tabs now answer as Go does, closing the last two store-only GET

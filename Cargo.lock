@@ -901,6 +901,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "jsscan-signals"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "jsscan-store"
 version = "0.1.0"
 dependencies = [
