@@ -49,6 +49,9 @@ pub struct Queue {
     handle: Option<JoinHandle<()>>,
     /// Completions, in the order the worker finished them.
     events: Arc<Mutex<VecDeque<(String, Completion)>>>,
+    /// Scans the worker is running right now. Deleting a running scan is refused: the
+    /// worker still owns rows that the delete would pull out from under it.
+    running: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 impl Queue {
@@ -64,11 +67,22 @@ impl Queue {
         let stop = Arc::new(AtomicBool::new(false));
         let events: Arc<Mutex<VecDeque<(String, Completion)>>> =
             Arc::new(Mutex::new(VecDeque::new()));
+        let running: Arc<Mutex<std::collections::HashSet<String>>> =
+            Arc::new(Mutex::new(std::collections::HashSet::new()));
 
         let worker_stop = Arc::clone(&stop);
         let worker_events = Arc::clone(&events);
+        let worker_running = Arc::clone(&running);
         let handle = std::thread::spawn(move || {
-            worker(store, fetch, receiver, worker_stop, worker_events, hub);
+            worker(
+                store,
+                fetch,
+                receiver,
+                worker_stop,
+                worker_events,
+                worker_running,
+                hub,
+            );
         });
 
         Self {
@@ -76,12 +90,21 @@ impl Queue {
             stop,
             handle: Some(handle),
             events,
+            running,
         }
     }
 
     /// Queue a scan. Returns false once the worker is gone.
     pub fn submit(&self, job: Job) -> bool {
         self.sender.send(job).is_ok()
+    }
+
+    /// Whether the worker is running this scan right now.
+    pub fn is_running(&self, scan_id: &str) -> bool {
+        self.running
+            .lock()
+            .map(|running| running.contains(scan_id))
+            .unwrap_or(false)
     }
 
     /// Completions so far; draining is the caller's choice.
@@ -119,6 +142,7 @@ fn worker(
     receiver: Receiver<Job>,
     stop: Arc<AtomicBool>,
     events: Arc<Mutex<VecDeque<(String, Completion)>>>,
+    running: Arc<Mutex<std::collections::HashSet<String>>>,
     hub: Option<Hub>,
 ) {
     while !stop.load(Ordering::Relaxed) {
@@ -129,6 +153,9 @@ fn worker(
         };
 
         let _ = store.set_status(&job.scan_id, Status::Crawling, "");
+        if let Ok(mut set) = running.lock() {
+            set.insert(job.scan_id.clone());
+        }
         let outcome = match &hub {
             Some(hub) => run_scan_with_hub(
                 &store,
@@ -158,6 +185,9 @@ fn worker(
             }
         };
 
+        if let Ok(mut set) = running.lock() {
+            set.remove(&job.scan_id);
+        }
         if let Ok(mut queue) = events.lock() {
             queue.push_back((job.scan_id.clone(), completion));
         }

@@ -1963,6 +1963,18 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 17 — delete and bulk delete (2026-10-29)
+
+`DELETE /api/scans/{id}` removes the row through the existing fourteen-table cascade, and a
+running scan answers 409 rather than deleting: the worker still owns rows the cascade would
+pull out from under it. The queue now tracks the scans it is running for exactly that check,
+which is also what the cancel and resume routes will need. `POST /api/scans/delete` reports
+a per-id outcome — deleted ids in order, a skipped map carrying each reason — so one running
+or missing scan cannot fail the batch.
+
+The mutation gate grows to seven requests and stays identical; the GET gate is unchanged at
+24/24 with 11 deferred.
+
 ## Wave 16 — the scope and schedule mutations (2026-10-29)
 
 The first mutating routes answer: `POST`/`DELETE` on `/exclude` and `/exclude-urls`, and

@@ -4611,4 +4611,15 @@ shell must decode stored options through the model — a row written as `{}` rea
 Go's full default shape. Both are fixed; all five mutations are identical and the GET gate
 stays 24/24.
 
+### 3.131 Rust cutover, wave 17: delete and bulk delete (2026-10-29)
+
+`DELETE /api/scans/{id}` runs the existing fourteen-table cascade, and a running scan is a
+409 rather than a delete: the worker still owns rows the cascade would pull out from under
+it. The queue tracks its running scans for that check, which cancel and resume will use too.
+`POST /api/scans/delete` answers with deleted ids and a skipped map carrying each reason, so
+one missing scan cannot fail the batch.
+
+The mutation gate is up to seven requests and stays value-identical; the GET gate is
+unchanged at 24/24 with 11 deferred.
+
 

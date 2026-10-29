@@ -50,8 +50,10 @@ done
 
 # The same scan row on both sides; the fixture is the request sequence, not a store.
 for db in "$work/go/scans.db" "$work/rust/scans.db"; do
-  sqlite3 "$db" "INSERT INTO scans (id,domain,status,created_at,options_json)
-                 VALUES ('m1','example.test','done','2026-01-01T00:00:00Z','{}');"
+  sqlite3 "$db" "INSERT INTO scans (id,domain,status,created_at,options_json) VALUES
+                   ('m1','example.test','done','2026-01-01T00:00:00Z','{}'),
+                   ('m2','example.test','done','2026-01-01T00:00:00Z','{}'),
+                   ('m3','example.test','done','2026-01-01T00:00:00Z','{}');"
 done
 
 failures=0
@@ -121,6 +123,8 @@ compare "PATCH schedule" PATCH "/api/scans/m1/schedule" \
   '{"schedule_interval_min":90,"webhook_url":"https://hooks.example/x"}'
 compare "DELETE exclude" DELETE "/api/scans/m1/exclude"
 compare "DELETE exclude-urls" DELETE "/api/scans/m1/exclude-urls"
+compare "DELETE scan" DELETE "/api/scans/m2"
+compare "POST scans/delete" POST "/api/scans/delete" '{"ids":["m3","missing"]}' 
 
 if [ "$failures" -ne 0 ]; then
   echo "$failures mutation(s) differ"

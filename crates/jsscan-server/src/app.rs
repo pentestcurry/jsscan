@@ -97,7 +97,14 @@ impl App {
                     self.scans(request)
                 }
             }
-            "/api/scans/{}" => self.scan_shell(&params[0]),
+            "/api/scans/delete" => self.bulk_delete(request),
+            "/api/scans/{}" => {
+                if method == "DELETE" {
+                    self.delete_scan(&params[0])
+                } else {
+                    self.scan_shell(&params[0])
+                }
+            }
             "/api/scans/{}/urls" => self.urls(request, &params[0]),
             "/api/scans/{}/params" => self.params(request, &params[0]),
             "/api/scans/{}/secrets" => self.secrets(&params[0]),
@@ -534,6 +541,81 @@ impl App {
             Ok(None) => scan_not_found(),
             Err(error) => internal(error),
         }
+    }
+
+    /// `DELETE /api/scans/{id}` — remove the row and every scan-scoped table with it.
+    ///
+    /// A running scan is a conflict, not a delete: the worker still owns rows the cascade
+    /// would pull out from under it.
+    fn delete_scan(&self, id: &str) -> Response {
+        let Some(store) = &self.store else {
+            return scan_not_found();
+        };
+        if !exists(store, id) {
+            return scan_not_found();
+        }
+        if self
+            .queue
+            .as_ref()
+            .is_some_and(|queue| queue.is_running(id))
+        {
+            return Response::json(
+                409,
+                json!({ "error": "scan is running — stop it before deleting" }),
+            );
+        }
+        match jsscan_store::delete_scan(store, id) {
+            Ok(()) => Response::json(200, json!({ "id": id, "status": "deleted" })),
+            Err(error) => internal(error),
+        }
+    }
+
+    /// `POST /api/scans/delete` — several deletes in one request, with a per-id outcome so
+    /// one running scan cannot fail the whole batch.
+    fn bulk_delete(&self, request: &Request) -> Response {
+        let Some(store) = &self.store else {
+            return Response::json(400, json!({ "error": "ids is required" }));
+        };
+        let body: Value = match serde_json::from_slice(&request.body) {
+            Ok(value) => value,
+            Err(_) => return Response::json(400, json!({ "error": "invalid JSON body" })),
+        };
+        let ids: Vec<String> = body["ids"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|entry| entry.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if ids.is_empty() {
+            return Response::json(400, json!({ "error": "ids is required" }));
+        }
+
+        let mut deleted: Vec<String> = Vec::new();
+        let mut skipped = serde_json::Map::new();
+        for id in ids {
+            if self
+                .queue
+                .as_ref()
+                .is_some_and(|queue| queue.is_running(&id))
+            {
+                skipped.insert(id, json!("scan is running — stop it before deleting"));
+                continue;
+            }
+            match jsscan_store::delete_scan(store, &id) {
+                Ok(()) => deleted.push(id),
+                Err(error) => {
+                    skipped.insert(id, json!(error.to_string()));
+                }
+            }
+        }
+
+        let mut response = json!({ "deleted": deleted });
+        if !skipped.is_empty() {
+            response["skipped"] = Value::Object(skipped);
+        }
+        Response::json(200, response)
     }
 
     /// `POST /api/scans/{id}/exclude` and `/exclude-urls`: replace the scan's scope list.
@@ -1494,5 +1576,61 @@ mod tests {
             .status,
             404
         );
+    }
+
+    #[test]
+    fn deleting_a_scan_removes_it_and_a_missing_one_is_404() {
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let options: jsscan_core::model::Options =
+            serde_json::from_value(json!({"domain": "a.test"})).expect("options");
+        store.create_scan("s1", &options).expect("create");
+        store.create_scan("s2", &options).expect("create");
+        let app = App::new(Some(store.clone()));
+
+        let response = app.handle(&Request::new("DELETE", "/api/scans/s1"));
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).expect("json");
+        assert_eq!(body["status"], "deleted");
+        assert!(!store.scan_exists("s1").expect("exists"));
+        assert!(
+            store.scan_exists("s2").expect("exists"),
+            "the other scan stays"
+        );
+
+        assert_eq!(
+            app.handle(&Request::new("DELETE", "/api/scans/missing"))
+                .status,
+            404
+        );
+    }
+
+    #[test]
+    fn bulk_delete_reports_each_id_and_skips_the_missing_one() {
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let options: jsscan_core::model::Options =
+            serde_json::from_value(json!({"domain": "a.test"})).expect("options");
+        store.create_scan("a1", &options).expect("a1");
+        store.create_scan("a2", &options).expect("a2");
+        let app = App::new(Some(store.clone()));
+
+        let body = json!({"ids": ["a1", "missing"]});
+        let response = app.handle(
+            &Request::new("POST", "/api/scans/delete").with_body(body.to_string().into_bytes()),
+        );
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).expect("json");
+        assert_eq!(body["deleted"], json!(["a1"]));
+        assert_eq!(body["skipped"]["missing"], "scan not found");
+        assert!(
+            store.scan_exists("a2").expect("exists"),
+            "unlisted scans stay"
+        );
+
+        let empty = app.handle(
+            &Request::new("POST", "/api/scans/delete").with_body(br#"{"ids":[]}"#.to_vec()),
+        );
+        assert_eq!(empty.status, 400);
     }
 }
