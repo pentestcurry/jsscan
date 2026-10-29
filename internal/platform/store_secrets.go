@@ -1,0 +1,387 @@
+package platform
+
+import (
+	"context"
+	"database/sql"
+	"strings"
+
+	"jsscan/internal/astsink"
+	"jsscan/internal/policy"
+	"jsscan/internal/secrets"
+)
+
+func (s *Store) InsertSecrets(id string, secrets []SecretRow) error {
+	if len(secrets) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.Prepare(`INSERT INTO scan_secrets
+  (scan_id, type, value, context, source_url, line_number, severity, description, entropy, confidence, note,
+   ast_sink_type, enclosing_symbol_path, webpack_module_id, token_meta_json, policy_status)
+  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+  ON CONFLICT(scan_id, type, value) DO UPDATE SET occurrences = occurrences + 1`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmt.Close() }()
+	for _, sec := range secrets {
+		sink, sym, mod, meta, pol := secretDefaults(sec)
+		if _, err := stmt.Exec(id, sec.Type, sec.Value, sec.Context, sec.SourceURL, sec.LineNumber, sec.Severity, sec.Description, sec.Entropy, sec.Confidence, sec.Note, sink, sym, mod, meta, pol); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// secretDefaults applies triage-column defaults in Go so the pre-enrichment
+// ingest path and the enriched path share one INSERT.
+func secretDefaults(sec SecretRow) (sink, sym, mod, meta, pol string) {
+	if sink = sec.ASTSinkType; sink == "" {
+		sink = astsink.Bare
+	}
+	if sym = sec.SymbolPath; sym == "" {
+		sym = ""
+	}
+	if mod = sec.ModuleID; mod == "" {
+		mod = ""
+	}
+	if meta = sec.TokenMeta; meta == "" {
+		meta = "{}"
+	}
+	if pol = sec.Policy; pol == "" {
+		pol = policy.StatusUnclassified
+	}
+	return sink, sym, mod, meta, pol
+}
+
+func (s *Store) loadSecrets(ctx context.Context, id string) ([]SecretRow, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT type, value, context, source_url, line_number, severity, description, entropy, confidence, note, verified, verify_detail,
+ ast_sink_type, enclosing_symbol_path, webpack_module_id, token_meta_json, policy_status, occurrences
+FROM scan_secrets WHERE scan_id=? ORDER BY severity DESC, type`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SecretRow
+	for rows.Next() {
+		var s SecretRow
+		var verified sql.NullInt64
+		if err := rows.Scan(&s.Type, &s.Value, &s.Context, &s.SourceURL, &s.LineNumber, &s.Severity, &s.Description, &s.Entropy, &s.Confidence, &s.Note, &verified, &s.VerifyDetail,
+			&s.ASTSinkType, &s.SymbolPath, &s.ModuleID, &s.TokenMeta, &s.Policy, &s.Occurrences); err != nil {
+			return nil, err
+		}
+		if verified.Valid {
+			v := verified.Int64 != 0
+			s.Verified = &v
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// GetScanSecrets is the Secrets tab's read: the full secret row list for a
+// scan, values verbatim — the never-mask rule is about findings, and a reader
+// must be able to copy a value into a provider checker. The scan payload
+// stopped carrying these rows (28.2 MB → shell); this endpoint is where they
+// travel instead, only when the tab opens.
+func (s *Store) GetScanSecrets(id string) ([]SecretRow, error) {
+	return s.loadSecrets(context.Background(), id)
+}
+
+// SecretVerdictCounts counts the verification verdicts in one query, for the
+// verify-secrets response that used to load every row just to count three
+// numbers. checked counts rows with a verdict; live and notConfirmed split
+// them. NULL stays NULL: an unchecked type is not "not confirmed" (§3.52).
+func (s *Store) SecretVerdictCounts(ctx context.Context, id string) (checked, live, notConfirmed int, err error) {
+	row := s.db.QueryRowContext(ctx, `
+SELECT COALESCE(SUM(CASE WHEN verified IS NOT NULL THEN 1 ELSE 0 END), 0),
+       COALESCE(SUM(CASE WHEN verified = 1 THEN 1 ELSE 0 END), 0),
+       COALESCE(SUM(CASE WHEN verified = 0 THEN 1 ELSE 0 END), 0)
+FROM scan_secrets WHERE scan_id=?`, id)
+	err = row.Scan(&checked, &live, &notConfirmed)
+	return
+}
+
+// VerifySecrets runs the opt-in active verification pass for a scan's stored
+// secrets: deduplicates candidates, asks internal/secrets to probe the four
+// safe checks (≤5 concurrent, 5s timeout, per-provider throttle), then records
+// each verdict. Unchecked types (public-by-design keys, unsupported detectors)
+// keep verified=NULL — the JSON simply omits the field.
+func (s *Store) VerifySecrets(id string) error {
+	rows, err := s.loadSecrets(context.Background(), id)
+	if err != nil {
+		return err
+	}
+	verifiable := secrets.VerifiableTypes()
+	cands := make([]secrets.Candidate, 0, len(rows))
+	seen := make(map[string]struct{}, len(rows))
+	// AWS needs the pair: an access key id is only verifiable alongside its secret access
+	// key. Pairs are matched on the source they were both found in, falling back to the
+	// scan's single secret key when exactly one exists.
+	pairs := make(map[string]string, len(rows))
+	singles := []string{}
+	for _, r := range rows {
+		if r.Type != "aws_secret_access_key" || r.Value == "" || looksMasked(r.Value) {
+			continue
+		}
+		if r.SourceURL != "" {
+			if _, dup := pairs[r.SourceURL]; !dup {
+				pairs[r.SourceURL] = r.Value
+			}
+		}
+		singles = append(singles, r.Value)
+	}
+	for _, r := range rows {
+		if !verifiable[r.Type] || r.Value == "" || looksMasked(r.Value) {
+			continue
+		}
+		key := r.Type + "\x00" + r.Value
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		cand := secrets.Candidate{Type: r.Type, Value: r.Value}
+		if r.Type == "aws_access_key_id" {
+			cand.Secret = pairs[r.SourceURL]
+			if cand.Secret == "" && len(singles) == 1 {
+				cand.Secret = singles[0]
+			}
+		}
+		cands = append(cands, cand)
+	}
+	if len(cands) == 0 {
+		return nil
+	}
+	for _, v := range secrets.Verify(context.Background(), cands) {
+		if err := s.SetSecretVerdict(id, v.Type, v.Value, v.Verified, v.Detail); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SetSecretVerdict records one active-verification verdict and the reason
+// behind it.
+//
+// A verified pair is promoted to critical; a checked pair keeps its severity
+// (the JS still leaked the string — the provider just refused it). The detail
+// is kept because a false verdict covers both "the provider rejected it" and
+// "the probe failed", and only the detail tells them apart.
+func (s *Store) SetSecretVerdict(id, typ, value string, verified bool, detail string) error {
+	newSeverity := ""
+	if verified {
+		newSeverity = "critical"
+	}
+	_, err := s.db.Exec(`UPDATE scan_secrets
+SET verified=?, verify_detail=?, severity=CASE WHEN ? != '' THEN ? ELSE severity END
+WHERE scan_id=? AND type=? AND value=?`,
+		boolToInt(verified), detail, newSeverity, newSeverity, id, typ, value)
+	return err
+}
+
+// SecretRollup computes the value-level view of a scan's secrets.
+//
+// The stored table keeps one row per value — one value found in six bundles is
+// one finding with an occurrence count, because the file each came from is
+// evidence and the count records how many places there were. This is the
+// roll-up a reader needs instead of counting 22,000 rows by hand.
+//
+// The unit is a distinct (type, value) pair. The noise family — the unnamed
+// high-entropy strings — is counted separately, and a value whose policy
+// verdict is "public" or "invalid" is not signal either.
+func (s *Store) SecretRollup(ctx context.Context, scanID string) (*SecretValueRollup, error) {
+	rollup := &SecretValueRollup{ByType: map[string]int{}, BySeverity: map[string]int{}}
+
+	rows, err := s.db.QueryContext(ctx, `
+SELECT type, COUNT(*), COUNT(DISTINCT value)
+FROM scan_secrets WHERE scan_id = ?
+GROUP BY type`, scanID)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var typ string
+		var rowCount, valueCount int
+		if err := rows.Scan(&typ, &rowCount, &valueCount); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		rollup.Rows += rowCount
+		rollup.DistinctValues += valueCount
+		rollup.ByType[typ] = valueCount
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if rollup.Rows == 0 {
+		return rollup, nil
+	}
+
+	// Signal: a typed provider finding whose policy verdict is neither
+	// "public by design" nor "provably fake".
+	if err := s.db.QueryRowContext(ctx, `
+SELECT COUNT(DISTINCT value) FROM scan_secrets
+WHERE scan_id = ? AND type != 'high_entropy_string'
+  AND (policy_status IS NULL OR policy_status NOT IN ('DEMOTED_PUBLIC', 'INVALID_CHECKSUM'))`,
+		scanID).Scan(&rollup.SignalValues); err != nil {
+		return nil, err
+	}
+	// Noise: the unnamed high-entropy family, whether or not a rule demoted it.
+	if err := s.db.QueryRowContext(ctx, `
+SELECT COUNT(DISTINCT value) FROM scan_secrets
+WHERE scan_id = ? AND type = 'high_entropy_string'`, scanID).Scan(&rollup.NoiseValues); err != nil {
+		return nil, err
+	}
+	// How many places the values came from: a value in six bundles is one
+	// finding seen six times. The stored table keeps one row per value, so
+	// the count is the sum of the rows' occurrence counts rather than the
+	// number of distinct files — the same key in one file twice is two
+	// places, and a file list per value would put the duplication back.
+	if err := s.db.QueryRowContext(ctx, `
+SELECT COALESCE(SUM(occurrences), 0) FROM scan_secrets WHERE scan_id = ? AND source_url != ''`,
+		scanID).Scan(&rollup.Places); err != nil {
+		return nil, err
+	}
+	// Severity over stored rows and the rows the triage pass actually
+	// classified — what the Pi scan-detail tool needs from the shell (§3.66);
+	// UNCLASSIFIED is the ingest default, not a verdict.
+	severityRows, err := s.db.QueryContext(ctx, `
+SELECT severity, COUNT(*) FROM scan_secrets WHERE scan_id = ?
+GROUP BY severity`, scanID)
+	if err != nil {
+		return nil, err
+	}
+	for severityRows.Next() {
+		var sev string
+		var n int
+		if err := severityRows.Scan(&sev, &n); err != nil {
+			_ = severityRows.Close()
+			return nil, err
+		}
+		rollup.BySeverity[sev] = n
+	}
+	_ = severityRows.Close()
+	if err := severityRows.Err(); err != nil {
+		return nil, err
+	}
+	if err := s.db.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM scan_secrets
+WHERE scan_id = ? AND policy_status != '' AND policy_status != 'UNCLASSIFIED'`,
+		scanID).Scan(&rollup.PolicyKnown); err != nil {
+		return nil, err
+	}
+	return rollup, nil
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// looksMasked reports whether a stored value has the shape the old masking helper produced:
+// a short prefix, a run of asterisks, and a short suffix. Such a value can never be verified.
+func looksMasked(v string) bool {
+	if v == "" {
+		return false
+	}
+	if strings.Trim(v, "*") == "" {
+		return true
+	}
+	if len(v) <= 8 {
+		return false
+	}
+	return strings.Trim(v[4:len(v)-4], "*") == ""
+}
+
+// PruneMaskedSecrets drops secret rows whose value was masked before storage and whose source
+// URL was fetched again by this crawl. Restricting it to re-fetched URLs means the masked
+// placeholder is replaced rather than simply deleted.
+func (s *Store) PruneMaskedSecrets(id string, crawledURLs []string) (int, error) {
+	if len(crawledURLs) == 0 {
+		return 0, nil
+	}
+	refetched := make(map[string]struct{}, len(crawledURLs))
+	for _, u := range crawledURLs {
+		refetched[u] = struct{}{}
+	}
+	rows, err := s.db.Query(`SELECT type, value, source_url FROM scan_secrets WHERE scan_id=?`, id)
+	if err != nil {
+		return 0, err
+	}
+	type secretKey struct{ typ, val, src string }
+	var doomed []secretKey
+	for rows.Next() {
+		var k secretKey
+		if err := rows.Scan(&k.typ, &k.val, &k.src); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		if !looksMasked(k.val) {
+			continue
+		}
+		if _, ok := refetched[k.src]; ok {
+			doomed = append(doomed, k)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if len(doomed) == 0 {
+		return 0, nil
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, k := range doomed {
+		if _, err := tx.Exec(`DELETE FROM scan_secrets WHERE scan_id=? AND type=? AND value=? AND source_url=?`, id, k.typ, k.val, k.src); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return len(doomed), nil
+}
+
+// EnrichSecrets backfills the triage columns for rows already stored, keyed by
+// the (scan_id, type, value, source_url) primary key. Only non-empty fields
+// are written; every affected row keeps the rest of its enrichment.
+func (s *Store) EnrichSecrets(scanID string, rows []SecretEnrichment) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.Prepare(`UPDATE scan_secrets SET
+  ast_sink_type = CASE WHEN ?<>'' THEN ? ELSE ast_sink_type END,
+  enclosing_symbol_path = CASE WHEN ?<>'' THEN ? ELSE enclosing_symbol_path END,
+  webpack_module_id = CASE WHEN ?<>'' THEN ? ELSE webpack_module_id END,
+  token_meta_json = CASE WHEN ? NOT IN ('','{}') THEN ? ELSE token_meta_json END,
+  policy_status = CASE WHEN ?<>'' THEN ? ELSE policy_status END
+  WHERE scan_id=? AND type=? AND value=? AND source_url=?`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmt.Close() }()
+	for _, r := range rows {
+		if _, err := stmt.Exec(r.Sink, r.Sink, r.SymbolPath, r.SymbolPath, r.ModuleID, r.ModuleID, r.TokenMeta, r.TokenMeta, r.Policy, r.Policy, scanID, r.Type, r.Value, r.SourceURL); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}

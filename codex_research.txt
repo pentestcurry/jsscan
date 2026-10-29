@@ -1,0 +1,194 @@
+# Research report: hardcoded secrets and related client-side exposures
+
+## Executive summary
+
+Client-side security research starts with a simple fact: **anything delivered to a browser can be inspected and changed by the person using it**. JavaScript bundles, HTML, network responses, source maps, browser storage, and page state can all reveal information or show how the application works.
+
+But seeing a key or a hidden control is only a lead. A defensible finding establishes:
+
+1. what was exposed or controlled by the client;
+2. whether it was meant to be confidential or security-relevant;
+3. what permissions or data it actually reaches; and
+4. what in-scope impact can be demonstrated safely.
+
+The research reviewed supports a broader method than “search the JavaScript for API keys.” It includes tracing sensitive data to third-party scripts, checking OAuth tokens and response URLs, reviewing browser storage and cache, and verifying that authorization happens on the server.
+
+## Scope and research coverage
+
+This report covers web-application findings that arise in or relate to browser-visible code and data:
+
+- hardcoded credentials and API keys;
+- exposed configuration, source maps, and debug artifacts;
+- tokens and sensitive data in browser storage, URLs, or page state;
+- data passed to third-party scripts;
+- OAuth response and referrer leakage;
+- client-side-only authorization or transaction controls; and
+- API responses that include more data than the interface displays.
+
+**Coverage:** I ran 44 targeted web searches and opened 34 distinct pages for closer review across the conversation. The sources include OWASP guidance, provider documentation, standards, public disclosure and incident material, and academic studies. For some papers, I reviewed the abstract and relevant sections surfaced by the browser; I did not read every page of every full paper.
+
+This is **not** a 10,000-link review. The figures reported below are measurements from the cited researchers’ own studies, not counts I independently reproduced.
+
+## The researcher’s core reasoning
+
+Use this chain to evaluate a candidate issue:
+
+> **Observation → classification → permission boundary → minimal validation → impact → report**
+
+A string that resembles a key does not establish that it is secret. A source map does not establish that its contents create risk. A disabled button does not establish that a protected operation can be performed. Each observation needs to be connected to a security boundary and a consequence.
+
+OWASP recommends reviewing JavaScript and related web content for sensitive information, including private keys, credentials, internal routes, and source maps. It also notes that source maps can make production code easier to inspect. Whether an artifact is reportable depends on its content and impact. [OWASP WSTG: Information Leakage](https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/01-Information_Gathering/05-Review_Web_Page_Content_for_Information_Leakage/)
+
+## Findings and investigation methodology
+
+### 1. Hardcoded secrets and API credentials
+
+**Where to look:** browser-delivered JavaScript, inline configuration, HTML, JSON, source maps, network responses, and public code history.
+
+**What to establish:**
+
+- What service issued the credential?
+- Is it intended to be public?
+- Is it active and associated with the in-scope organization?
+- What restrictions and permissions apply?
+- Does it reach protected data or operations?
+- Could it create a material, in-scope financial or operational impact?
+
+Provider documentation matters. For example, Firebase says its Firebase-service API keys are public by design; access to Firebase data is governed by Security Rules, IAM, and App Check. Supabase distinguishes publishable keys intended for client code from secret keys that bypass Row Level Security. Next.js documents that `NEXT_PUBLIC_` values are inlined into browser JavaScript. The prefix means “browser-visible,” not “secret.” [Firebase API key guidance](https://firebase.google.com/docs/projects/api-keys) [Supabase API key documentation](https://supabase.com/docs/guides/getting-started/api-keys) [Next.js environment variables](https://nextjs.org/docs/pages/guides/environment-variables)
+
+Google recommends restricting API keys to the applications and APIs that need them. An exposed key’s practical risk therefore depends in part on its restrictions and the service it can access. [Google API key guidance](https://support.google.com/googleapi/answer/6310037?hl=en)
+
+**Common weak report:** “I found a key in JavaScript.”
+
+**Stronger report:** identifies the key’s purpose and owner, establishes that it is an in-scope credential or misconfiguration, shows the relevant permission with the least intrusive allowed proof, and explains the consequence.
+
+Bugcrowd’s taxonomy reflects this distinction by separating exposed credentials into different contexts, such as publicly accessible assets, pay-per-use abuse, intentionally public values, and sensitive versus non-sensitive browser tokens. Severity still depends on program policy and demonstrated impact. [Bugcrowd credential-exposure classifications](https://www.bugcrowd.com/blog/bugcrowd-releases-vulnerability-rating-taxonomy-1-9-with-more-classifications-for-credential-exposure/)
+
+### 2. Bundles, build-time configuration, and source maps
+
+Modern applications combine code and dependencies into large JavaScript bundles. Build-time configuration can accidentally put a server-side value into a bundle even when a developer does not see it in the expected source file.
+
+A study of 10 million rendered websites reported 1,748 credentials from 14 providers. Its authors found that 62% of JavaScript-based exposures appeared only in compiled deployment bundles and 16% propagated through third-party inclusions. These are the paper’s measurements; they should not be treated as universal rates. [“Keys on Doormats: Exposed API Credentials on the Web”](https://arxiv.org/abs/2603.12498)
+
+Another 2026 study of an authorized, Azure-heavy enterprise engagement reported live credentials in 113 of approximately 2,000 assets. In its scanner evaluation, 27 of 194 credentials in the study’s ground-truth set were found by none of the nine evaluated production scanners. The authors limit their conclusions to that corpus. [“Secrets That Survive Everything”](https://arxiv.org/abs/2609.23042)
+
+Source maps can reconstruct original source for debugging. Webpack’s `nosources-source-map` omits the original source contents but still exposes filenames and structure. A map file should therefore be assessed for what it reveals, not automatically reported merely because it is available. [Webpack source-map options](https://webpack.js.org/configuration/devtool/) [OWASP WSTG: Information Leakage](https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/01-Information_Gathering/05-Review_Web_Page_Content_for_Information_Leakage/)
+
+JavaScript bundles are also a supply-chain surface. A CCS 2023 study found at least one bundle on 40% of the websites it crawled and identified vulnerable packages included in deployed bundles. This supports examining bundled dependencies as well as first-party strings. [“Jack-in-the-box: An Empirical Study of JavaScript Bundling on the Web”](https://www.staicu.org/publications/ccs2023.pdf)
+
+### 3. Browser storage, cache, and history
+
+Review `localStorage`, `sessionStorage`, IndexedDB, cookies, and cached responses for authentication tokens or sensitive business data. OWASP notes that JavaScript-accessible tokens can increase the impact of client-side attacks and recommends checking whether sensitive entries remain after logout or session expiry. [OWASP WSTG: Browser Storage](https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/11-Client-side/12-Browser_Storage)
+
+Also consider whether sensitive pages remain available in browser history or cache after a user leaves or logs out. OWASP’s browser-cache test focuses on whether sensitive information can be reviewed outside the intended authorized session. [OWASP WSTG: Browser Cache Weaknesses](https://owasp.org/www-project-web-security-testing-guide/v4.1/4-Web_Application_Security_Testing/04-Authentication_Testing/06-Testing_for_Browser_Cache_Weaknesses/)
+
+A report needs to say what sensitive information is exposed, to whom, and under what conditions. The presence of a token in storage is not by itself a complete impact analysis.
+
+### 4. OAuth tokens, URLs, referrers, and browser history
+
+OAuth authorization codes, `state` values, or access tokens can leak through response URLs, referrer headers, browser history, or scripts running on the page.
+
+RFC 9700 explains that a page containing third-party content or external links after an OAuth response can disclose authorization-response URL values through the `Referer` header. Its recommendations include limiting third-party resources on those pages, applying an appropriate `Referrer-Policy`, using authorization code flows, and binding codes to PKCE. [RFC 9700: OAuth 2.0 Security Best Current Practice](https://www.rfc-editor.org/rfc/rfc9700.html)
+
+RFC 10017 describes how tokens in URL fragments may be visible to third-party scripts and how access tokens can persist in browser history. It also explains why browser applications are public clients and cannot keep a client secret confidential. [RFC 10017: OAuth 2.0 for Browser-Based Applications](https://www.rfc-editor.org/rfc/rfc10017.html)
+
+The testing question is not merely “does the URL contain a parameter?” It is whether a sensitive value is present, who can receive it, whether it remains usable, and what the program allows you to verify.
+
+### 5. Third-party JavaScript and data flows
+
+Analytics scripts, tag managers, embedded widgets, and other vendor JavaScript execute in the page’s context. OWASP identifies risks including loss of control over remotely changing code, arbitrary code execution in the page, and disclosure of sensitive information to third parties. A tag-manager data layer is not itself a sandbox. [OWASP: Third-Party JavaScript Management](https://cheatsheetseries.owasp.org/cheatsheets/Third_Party_JavaScript_Management_Cheat_Sheet.html)
+
+A PoPETs study measured 300,000 pages across 50,000 sites and reported third-party scripts collecting data through invisible login forms, social-login flows, and broad DOM collection. The researchers found examples involving passwords, payment details, and health data. This is a different issue from a hardcoded key: it concerns what data page scripts can read and transmit. [PoPETs: “No Boundaries: Data Exfiltration by Third Parties Embedded on Web Pages”](https://petsymposium.org/popets/2020/popets-2020-0070.php)
+
+A useful review follows the data:
+
+- What sensitive values are in the DOM or page state?
+- Which scripts can read them?
+- Which external destinations receive requests?
+- Are URL paths, query values, or referrers carrying sensitive data?
+- Is a tag manager allowed to publish arbitrary JavaScript?
+
+### 6. Client-side authorization and business logic
+
+A browser control can be edited, hidden UI can be revealed, and client-side checks can be bypassed. The security question is whether the backend independently checks authorization and validates the operation.
+
+OWASP says transaction authorization must be enforced server-side and that client-supplied transaction data must not control the authorization result. It also recommends checking that transaction steps cannot be skipped or reordered. [OWASP: Transaction Authorization Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Transaction_Authorization_Cheat_Sheet.html)
+
+For a client-side-only flag, role check, or price value, changing it is a lead. Confirming a vulnerability requires showing that the server accepts an action or data the user should not be allowed to submit.
+
+### 7. API responses that the interface filters
+
+An API may return more fields than the page displays, relying on client-side code to hide them. OWASP describes this as excessive data exposure: raw API responses remain accessible to anyone able to make the request, regardless of what the interface renders. [OWASP WSTG: Excessive Data Exposure](https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/12-API_Testing/03-Excessive_Data_Exposure/)
+
+The useful comparison is between the raw response, the displayed data, and the user’s authorization. Do not access data belonging to other users unless the program explicitly authorizes that test and the proof can be kept minimal.
+
+### 8. Cross-origin script and `postMessage` leakage
+
+OWASP’s XSSI guidance describes cases where authenticated JavaScript responses expose sensitive values through globals or function arguments when included cross-origin. That is distinct from a public script file containing a static credential: the important condition is that an authenticated response leaks session-specific data. [OWASP WSTG: Cross-Site Script Inclusion](https://owasp.org/www-project-web-security-testing-guide/v4.2/4-Web_Application_Security_Testing/11-Client-side_Testing/13-Testing_for_Cross_Site_Script_Inclusion/)
+
+A study surfaced in the research found that weak `postMessage` handling may expose OAuth-related values when message receivers do not distinguish senders correctly. I reviewed the search-result summary, not the full paper, so this is a research lead rather than a fully assessed finding. [DangerNeighbor study](https://www.sciencedirect.com/science/article/abs/pii/S0167404818308484)
+
+## What large-scale studies suggest
+
+The studies reviewed measure different populations and should not be combined into one prevalence figure:
+
+- A public GitHub study examined billions of files and reported secret leakage affecting more than 100,000 repositories. This concerns source repositories, not necessarily live browser-delivered code. [NDSS: “How Bad Can It Git?”](https://www.ndss-symposium.org/ndss-paper/how-bad-can-it-git-characterizing-secret-leakage-in-public-github-repositories/)
+- The 10-million-rendered-websites study focused on credentials exposed in live web content and found many in JavaScript resources and compiled bundles. [“Keys on Doormats”](https://arxiv.org/abs/2603.12498)
+- A study of 110,993 WeChat mini-apps and 10,000 Baidu mini-apps reported developer-secret leakage in 36,425 WeChat apps and 112 Baidu apps. Mini-apps are a different environment, but the work demonstrates that distributed client code can expose credentials at scale. [“Measuring the Leakage and Exploitability of Authentication Secrets in Super-apps”](https://arxiv.org/abs/2307.09317)
+- A comparison of nine secret-detection tools found that precision and recall varied by tool and benchmark. Generic patterns contributed to false positives; faulty rules and skipped file types contributed to false negatives. Scanner output should be treated as candidate evidence, not a final verdict. [“A Comparative Study of Software Secrets Reporting by Secret Detection Tools”](https://arxiv.org/abs/2307.00714)
+
+## Common false positives and weak reports
+
+| Observation | Why it may not be a vulnerability by itself | What to establish |
+|---|---|---|
+| Key-shaped string in JavaScript | May be intentionally public or restricted | Provider, intended use, restrictions, and access |
+| Firebase configuration in frontend | Some Firebase keys are public by design | Security Rules, App Check, and API restrictions |
+| Supabase publishable key in frontend | Designed for public components | Whether RLS and grants restrict access correctly |
+| Source map is accessible | May reveal code without sensitive information | Whether it exposes secrets or enables a concrete issue |
+| Button or feature flag can be changed | UI state may not control server authorization | Whether the backend accepts the protected operation |
+| Token appears in browser storage | May be expected, short-lived, or non-sensitive | What it authorizes and whether exposure enables misuse |
+| API returns hidden fields | The user may still be authorized to receive them | Data sensitivity and authorization for that user |
+| Scanner reports a match | Could be a placeholder, sample, or public identifier | Contextual and provider-specific verification |
+
+SecretBench illustrates the false-positive problem: its authors manually labeled 97,479 candidates from 818 repositories and classified 15,084 as true secrets. That result is specific to the dataset, but it shows why format matching alone is insufficient. [SecretBench](https://github.com/michoo/secretbench)
+
+## Responsible validation
+
+For bug bounty work:
+
+1. Read the program scope and testing rules before interacting with a candidate.
+2. Keep tests on assets the program authorizes.
+3. Prefer documentation and passive evidence before active checks.
+4. Use the smallest safe validation that establishes the relevant permission or failure.
+5. Avoid accessing unrelated users’ data, modifying records, creating resources, generating costs, or testing at scale.
+6. Stop once the security consequence is clear.
+7. Submit through the program’s required channel, redact secrets and personal data, and follow its disclosure policy.
+
+A report should give a concise title, reproducible steps, evidence, impact, and—where useful—remediation. HackerOne’s report guidance emphasizes reproducibility and impact rather than vague claims. [HackerOne: Quality Reports](https://docs.hackerone.com/en/articles/8475116-quality-reports)
+
+## Reporting structure
+
+**Title:** Describe the exposed value or control and the consequence.
+
+**Affected asset and location:** Identify the in-scope page, bundle, response, storage location, or flow.
+
+**Description:** State what was exposed or controlled and why it is security-relevant.
+
+**Reproduction:** Provide the minimum steps needed for the security team to verify it.
+
+**Impact:** Explain what access, data, or operation becomes available, and to whom.
+
+**Evidence:** Include redacted screenshots, request/response excerpts, or a short recording if the program allows it.
+
+**Remediation:** For a real credential, recommend revocation and rotation at the issuing service, removal from deployed artifacts, and appropriate scope restrictions. Deleting a value from the latest file does not revoke it; credentials can persist in history, forks, backups, or logs. [GitHub: Secret Leakage Risks](https://docs.github.com/en/code-security/concepts/secret-security/secret-leakage-risks) [OWASP: Secrets Management](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html)
+
+## Final synthesis
+
+The most useful way to think about this class of research is to separate **visibility**, **confidentiality**, **authorization**, and **impact**:
+
+- A value being visible to the browser is an observation.
+- Whether it should be confidential depends on the service and architecture.
+- Whether it grants access depends on provider restrictions and server-side controls.
+- Whether the issue is reportable depends on the program’s scope and demonstrated consequence.
+
+The strongest investigations combine live-client inspection with contextual analysis of the service, backend permissions, and data flow. They treat scanners and unusual strings as leads, verify findings minimally, and report only what the evidence supports.

@@ -1,0 +1,4060 @@
+(() => {
+  const app = document.getElementById("app");
+
+  // A failure in one view must not take the whole dashboard down silently.
+  //
+  // The build-drift watch was first registered with its interval constant
+  // declared further down the file, so the call at init hit a temporal dead
+  // zone and threw. The launch page had already rendered, and every other
+  // page then failed on constants that were never initialised — with no
+  // message anywhere. An uncaught error is now reported on screen.
+  window.addEventListener("error", (e) => {
+    const detail = e?.error?.stack || e?.message || "unknown error";
+    console.error("jsscan: uncaught error", e?.error || detail);
+    try {
+      showToast(`Dashboard error: ${String(detail).split("\n")[0].slice(0, 160)}`, "error");
+    } catch (_) { /* the toast itself failed; the console line is the fallback */ }
+  });
+  window.addEventListener("unhandledrejection", (e) => {
+    const detail = e?.reason?.stack || e?.reason?.message || e?.reason || "unknown rejection";
+    console.error("jsscan: unhandled rejection", e?.reason);
+    try {
+      showToast(`Dashboard error: ${String(detail).split("\n")[0].slice(0, 160)}`, "error");
+    } catch (_) { /* as above */ }
+  });
+
+  const state = {
+    filter: "all",
+    urlFilter: "all",
+    urlSort: "count_desc",
+    urlPage: 0,
+    urlPageSize: 10,
+    urlPageData: null,
+    urlSearch: "",
+    // §3.66: the scan payload is a shell — the two big row tables travel
+    // through /secrets and /params when their tab opens, then live here keyed
+    // by scan id, so tab chips and repaints never re-read the payload.
+    rowsCache: { id: null, params: null, secrets: null, paramsLoading: false, secretsLoading: false, badges: null, badgesLoading: false },
+    currentScan: null,
+    es: null,
+    nucleiSeverity: "all",
+    scanTab: "hosts",
+    paramTypeFilter: "all",
+    paramGroup: "type",
+    paramVerifiedMethods: false,
+    secretSeverity: "all",
+    secretGroup: "value",
+    agentModel: null,
+    authDiffFilter: "all",
+    authDiffRows: [],
+    authDiffDomain: "",
+    diffOtherId: null,
+    compareOptions: [],
+    selectedScans: new Set(),
+    // Authorization tab: last fetched /api/vdp payload, keyed by domain so a
+    // repaint or tab switch can render it without re-running the lookup.
+    authData: null,
+    // Evidence tab: stored OpenAPI/Wayback rows for the current scan, loaded
+    // separately from the scan payload. evidenceSource is a client-side filter.
+    evidenceData: null,
+    evidenceSource: "all",
+    evidenceUseAuth: false,
+    evidenceBearer: "",
+    // Persistent, non-toast warnings for the scan being viewed (e.g. nuclei missing).
+    // Kept on state so a repaint re-renders them instead of losing them.
+    scanWarnings: [],
+    // Agent view (Pi harness telemetry): the live/pause toggle and kind filter
+    // survive polling repaints; the log itself is refetched each tick.
+    agentPaused: false,
+    agentKind: "all",
+  };
+
+  // Initialize theme from localStorage or default to dark
+  function initTheme() {
+    const savedTheme = localStorage.getItem("theme") || "light";
+    document.documentElement.dataset.theme = savedTheme;
+    updateThemeToggle(savedTheme);
+  }
+
+  function updateThemeToggle(theme) {
+    const toggle = document.getElementById("theme-toggle");
+    if (!toggle) return;
+    const icon = toggle.querySelector(".theme-icon");
+    const text = toggle.querySelector(".theme-text");
+    if (theme === "dark") {
+      icon.textContent = "🌙";
+      text.textContent = "Light";
+      toggle.title = "Switch to light mode (T)";
+      toggle.setAttribute("aria-pressed", "true");
+    } else {
+      icon.textContent = "☀️";
+      text.textContent = "Dark";
+      toggle.title = "Switch to dark mode (T)";
+      toggle.setAttribute("aria-pressed", "false");
+    }
+  }
+
+  function toggleTheme() {
+    const current = document.documentElement.dataset.theme || "dark";
+    const next = current === "dark" ? "light" : "dark";
+    document.documentElement.dataset.theme = next;
+    localStorage.setItem("theme", next);
+    updateThemeToggle(next);
+  }
+
+  // Toast notifications
+  function showToast(message, type = "info") {
+    const container = document.getElementById("toast-container");
+    if (!container) return;
+    
+    const toast = document.createElement("div");
+    toast.className = `toast ${type}`;
+    toast.textContent = message;
+    // Identical live toasts replace instead of stacking (rapid clicks, SSE retries).
+    const dup = [...container.children].find((t) => t.textContent === message && t.classList.contains(type));
+    if (dup) dup.remove();
+    container.appendChild(toast);
+    while (container.children.length > 4) container.firstElementChild.remove();
+    
+    // Auto-remove after 5 seconds
+    setTimeout(() => {
+      toast.style.animation = "slide-in 0.3s ease reverse";
+      setTimeout(() => toast.remove(), 300);
+    }, 5000);
+  }
+
+  // Scan-level warnings that must outlive a repaint. Toasts auto-dismiss; these do
+  // not, because a skipped stage changes how the whole result should be read.
+  function addScanWarning(message) {
+    if (!message) return;
+    if (!state.scanWarnings.includes(message)) state.scanWarnings.push(message);
+  }
+
+  // Keyboard shortcut help overlay
+  function showShortcutHelp() {
+    const overlay = document.getElementById("shortcut-help-overlay");
+    if (overlay) {
+      overlay.classList.remove("hidden");
+      overlay.querySelector("#close-shortcut-help")?.focus();
+    }
+  }
+
+  function hideShortcutHelp() {
+    const overlay = document.getElementById("shortcut-help-overlay");
+    if (overlay) overlay.classList.add("hidden");
+  }
+
+  // Global keyboard shortcuts
+  document.addEventListener("keydown", (e) => {
+    // Ctrl/Cmd + K for command palette
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      if (paletteDOM && !paletteDOM.hidden) closePalette();
+      else openPalette();
+      return;
+    }
+
+    // Ignore shortcuts when typing in inputs
+    if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.isContentEditable) {
+      return;
+    }
+
+    switch (e.key.toLowerCase()) {
+      case "t":
+        e.preventDefault();
+        toggleTheme();
+        break;
+      case "n":
+        if (location.hash === "" || location.hash === "#/") {
+          e.preventDefault();
+          const input = document.querySelector("input[name=domain]");
+          if (input) input.focus();
+        }
+        break;
+      case "h":
+        if (location.hash !== "#/history") {
+          e.preventDefault();
+          location.hash = "#/history";
+        }
+        break;
+      case "/":
+        if (location.hash.includes("/scan/") && location.hash.includes("/urls")) {
+          e.preventDefault();
+          const searchInput = document.querySelector("#url-search-form input[name=q]");
+          if (searchInput) searchInput.focus();
+        }
+        break;
+      case "?":
+        e.preventDefault();
+        showShortcutHelp();
+        break;
+      case "escape":
+        hideShortcutHelp();
+        closePalette();
+        closeReplayModal();
+        break;
+    }
+  });
+
+  // Initialize theme on load
+  initTheme();
+
+  // Wire up theme toggle
+  document.getElementById("theme-toggle")?.addEventListener("click", toggleTheme);
+  document.getElementById("close-shortcut-help")?.addEventListener("click", hideShortcutHelp);
+  document.getElementById("shortcut-help-overlay")?.addEventListener("click", (e) => {
+    if (e.target === e.currentTarget) hideShortcutHelp();
+  });
+
+  // Copy-cURL buttons are re-rendered constantly (tab switches, filters), so the
+  // listener is delegated once on the document instead of per paint.
+  document.addEventListener("click", async (e) => {
+    const btn = e.target.closest("button.copy-curl");
+    if (!btn) return;
+    const cmd = btn.getAttribute("data-curl") || "";
+    try {
+      await navigator.clipboard.writeText(cmd);
+      showToast("Copied cURL", "ok");
+    } catch {
+      showToast("Clipboard unavailable — copy the skeleton instead", "error");
+    }
+  });
+
+  document.addEventListener("click", async (e) => {
+    // "Show all" on a capped diff table: the remaining rows are already in memory, so this
+    // is a pure re-render — no refetch, and the button disappears with the cap message.
+    const showAll = e.target.closest("button.diff-show-all");
+    if (showAll) {
+      const key = showAll.getAttribute("data-diff-key");
+      const entry = diffRegistry.get(key);
+      const holder = document.getElementById(key);
+      if (entry && holder) {
+        holder.innerHTML = diffTable(entry.rows, entry.cols);
+        diffRegistry.delete(key);
+        showAll.closest(".diff-more")?.remove();
+      }
+      return;
+    }
+
+    const copyRaw = e.target.closest("button.copy-raw");
+    if (copyRaw) {
+      try {
+        await navigator.clipboard.writeText(copyRaw.getAttribute("data-raw") || "");
+        showToast("Copied raw HTTP", "ok");
+      } catch {
+        showToast("Clipboard unavailable", "error");
+      }
+      return;
+    }
+
+    const replayOne = e.target.closest("button.replay-one");
+    if (replayOne) {
+      const scanID = replayOne.getAttribute("data-scan");
+      const skeleton = replayOne.getAttribute("data-skeleton") || "";
+      const endpoint = replayOne.getAttribute("data-endpoint") || "";
+      const payload = skeleton ? { skeletons: [skeleton] } : { urls: [endpoint] };
+      if (e.shiftKey) {
+        // Shift-click aims the dialog at this one row instead of firing immediately.
+        openReplayModal({ id: scanID }, { payload, label: endpoint || skeleton });
+        return;
+      }
+      await replayThroughProxy(scanID, payload, replayOne);
+      return;
+    }
+
+    const replayURL = e.target.closest("button.replay-url");
+    if (replayURL) {
+      const scanID = replayURL.getAttribute("data-scan");
+      const url = replayURL.getAttribute("data-url") || "";
+      if (e.shiftKey) {
+        openReplayModal({ id: scanID }, { payload: { urls: [url] }, label: url });
+        return;
+      }
+      await replayThroughProxy(scanID, { urls: [url] }, replayURL);
+      return;
+    }
+
+    const verifyBtn = e.target.closest("button.verify-secrets-now");
+    if (verifyBtn) {
+      const scanID = verifyBtn.getAttribute("data-scan");
+      verifyBtn.disabled = true;
+      verifyBtn.textContent = "Verifying…";
+      try {
+        const res = await api(`/api/scans/${scanID}/verify-secrets`, { method: "POST", body: "{}" });
+        const live = res.verified ?? 0;
+        const notConfirmed = res.not_confirmed ?? res.rejected ?? 0;
+        showToast(`Checked ${res.checked ?? 0} credential(s): ${live} live, ${notConfirmed} not confirmed`, live ? "ok" : "info");
+        // §3.66: the pass just rewrote verdicts on the stored rows — drop the
+        // cached secret rows (and the badge) so the tab refetches instead of
+        // showing verdicts the pass replaced.
+        if (state.rowsCache.id === scanID) {
+          state.rowsCache.secrets = null;
+          state.rowsCache.badges = null;
+        }
+        if (res.scan) paintScan(res.scan);
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        verifyBtn.disabled = false;
+        verifyBtn.textContent = "Verify Secrets Now";
+      }
+      return;
+    }
+  });
+
+  // Secondary auth only matters when auth-diff is on, so the block stays hidden until the
+  // checkbox is ticked (and keeps whatever was typed if it is toggled back off).
+  document.addEventListener("change", (e) => {
+    if (e.target && e.target.id === "auth-diff-toggle") {
+      const block = document.getElementById("secondary-auth-block");
+      if (block) block.hidden = !e.target.checked;
+    }
+  });
+
+  window.addEventListener("hashchange", route);
+  // The first render happens at the end of this block, not here: a route can
+  // reach state that is declared further down (the poll timers), and reading
+  // a `let` before its declaration is a temporal-dead-zone error that kills
+  // the whole view. Opening the dashboard straight onto #/agent used to leave
+  // a blank page for exactly that reason.
+  //
+  // The Pi pill polls on every route, not just the Agent page: whether a
+  // harness session is alive (and armed) is useful at a glance.
+  function hashParts() {
+    const hash = location.hash.replace(/^#/, "") || "/";
+    const qIndex = hash.indexOf("?");
+    const path = qIndex >= 0 ? hash.slice(0, qIndex) : hash;
+    return path.split("/").filter(Boolean);
+  }
+
+  // ── build drift ────────────────────────────────────────────────────────
+  // The shell carries the build it was served with; the server reports the
+  // build it is serving now. When they differ, the dashboard was rebuilt
+  // under this tab and everything on screen may be stale.
+
+  function pageBuild() {
+    const meta = document.querySelector('meta[name="jsscan-build"]');
+    return meta ? String(meta.content || "") : "";
+  }
+
+  function showBuildDrift(serverBuild) {
+    if (document.getElementById("build-drift")) return;
+    const el = document.createElement("div");
+    el.id = "build-drift";
+    el.className = "build-drift";
+    el.setAttribute("role", "status");
+    el.innerHTML = `
+      <span>⚠ The dashboard was rebuilt while this tab was open — the numbers on screen may be stale.</span>
+      <button type="button" class="btn" id="build-drift-reload">Reload</button>
+      <button type="button" class="btn secondary" id="build-drift-dismiss">Dismiss</button>`;
+    document.body.appendChild(el);
+    el.querySelector("#build-drift-reload")?.addEventListener("click", () => location.reload());
+    el.querySelector("#build-drift-dismiss")?.addEventListener("click", () => el.remove());
+  }
+
+  async function checkBuildDrift() {
+    const mine = pageBuild();
+    if (!mine) return;
+    try {
+      const res = await api("/api/build");
+      const server = String(res?.build || "");
+      if (server && server !== mine) showBuildDrift(server);
+    } catch (_) { /* the dashboard is down; nothing to say about drift */ }
+  }
+
+  function startBuildWatch() {
+    setInterval(checkBuildDrift, 60000);
+    // Coming back to a tab is the moment a stale page is most likely to be
+    // believed, so check on the way in.
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) checkBuildDrift();
+    });
+    window.addEventListener("focus", checkBuildDrift);
+  }
+
+  // True when the hash still matches the scan view an SSE subscription is allowed to repaint.
+  function sseViewMatches(id, view) {
+    const parts = hashParts();
+    if (parts[0] !== "scan" || parts[1] !== id) return false;
+    if (view === "urls") return parts[2] === "urls";
+    if (view === "hosts") return parts.length === 2;
+    return false;
+  }
+
+  function route() {
+    closeES();
+    const hash = location.hash.replace(/^#/, "") || "/";
+    // Query lives after the first "?" so `#/scan/{id}/diff?other={id}` keeps a clean path.
+    const qIndex = hash.indexOf("?");
+    const query = new URLSearchParams(qIndex >= 0 ? hash.slice(qIndex + 1) : "");
+    const parts = (qIndex >= 0 ? hash.slice(0, qIndex) : hash).split("/").filter(Boolean);
+    document.title = parts[0] === "history" ? "Run History · JS Scanner"
+      : parts[0] === "agent" ? "Agent activity · JS Scanner"
+      : parts[0] === "scan" ? "Scan · JS Scanner"
+      : "JS Scanner";
+    updateChrome(parts);
+    if (parts[0] === "history") return renderHistory();
+    if (parts[0] === "agent") return renderAgent();
+    if (parts[0] === "scan" && parts[1] && parts[2] === "urls") return renderURIs(parts[1]);
+    if (parts[0] === "scan" && parts[1] && parts[2] === "tls") return renderTLS(parts[1]);
+    if (parts[0] === "scan" && parts[1] && parts[2] === "nuclei") return renderNuclei(parts[1]);
+    if (parts[0] === "scan" && parts[1] && parts[2] === "authdiff") return renderAuthDiff(parts[1]);
+    if (parts[0] === "scan" && parts[1] && parts[2] === "signals") return renderSignals(parts[1]);
+    if (parts[0] === "scan" && parts[1] && parts[2] === "diff") return renderDiff(parts[1], query.get("other") || "");
+    if (parts[0] === "scan" && parts[1]) return renderScan(parts[1]);
+    return renderHome();
+  }
+
+  function renderHome() {
+    app.innerHTML = `
+      <div class="stats" id="stats-strip"><span class="muted">Loading…</span></div>
+      <section class="hero">
+        <h1>JS Scanner</h1>
+        <p>Stage 1 local dashboard — runs all free passive sources and installed enumerators, then optionally probes which hosts are alive.</p>
+        <p class="muted kbd-hint">Press <kbd>Ctrl</kbd>+<kbd>K</kbd> to jump anywhere</p>
+        <form class="scan-form" id="start-form">
+          <label class="field">Domain
+            <input type="text" name="domain" placeholder="example.com" required autocomplete="off" spellcheck="false" />
+          </label>
+          <label class="field">VDP / policy link (optional)
+            <input type="text" name="policy_url" placeholder="https://example.com/vulnerability-disclosure.md" autocomplete="off" spellcheck="false" title="Name the policy that governs this scan. It is fetched once at scan start, stored verbatim on the domain's authorisation record (source: operator), and the discovered subdomains it does not cover become exclusions before any request goes out. Leave empty to use the record the scanner discovers itself (security.txt, platform scope dumps, own-site policy)." />
+          </label>
+          <p class="muted" style="margin:0.15rem 0 0.6rem">The scan auto-drafts a read-only harness policy from this domain's authorisation record when it reaches live probing — Pi does not need to be running. Review it in the scan's Authorization tab; <code>/jsscan-policy</code> still loads it.</p>
+          <p class="muted" id="subdomain-hint" style="display:none">Subdomain detected — subdomain discovery will be skipped and this host will be crawled directly.</p>
+          <details class="collapsible" id="advanced-options" open>
+            <summary>Advanced Options</summary>
+            <div class="toggles" id="source-toggles">
+              <label><input type="checkbox" name="live" value="1" checked /> run live check</label>
+              <label title="The crawl stage runs straight after live probing. Uncheck to stop after live and start the crawl by hand."><input type="checkbox" name="auto_crawl" value="1" checked /> auto-crawl after the live check</label>
+              <label title="After passive sources, resolve ~400 common subdomain words via DNS — plus every label in the domain itself (e.g. scanning 'kavayahcybersecurity.in' also tries kavayahcybersecurity.kavayahcybersecurity.in). Finds hosts that no passive source listed. Off by default — active DNS probing is an explicit decision."><input type="checkbox" name="brute" value="1" /> DNS brute-force (+ self-words)</label>
+              <label title="Removes the enumeration's per-source timeout, the nuclei target cap and the nuclei stage timeout. Can run for a long time. The URI crawl is always unlimited — it has one mode."><input type="checkbox" name="unlimited" value="1" /> unlimited nuclei + enumeration</label>
+              <label title="Fetch paths robots.txt disallows. Only for a target you are authorised to test — it changes nothing else, and sitemap entries are still read."><input type="checkbox" name="ignore_robots" value="1" /> ignore robots.txt</label>
+              <label title="Fetch the cross-host scripts pages reference (CDNs, analytics, vendor bundles) and analyse them for routes, params and secrets. Off by default: it sends requests to hosts outside your target's scope, and those hosts show as out of scope."><input type="checkbox" name="fetch_external_scripts" value="1" /> fetch third-party scripts</label>
+              <label title="After route verification, replay each verified route with the scan's auth config and unauthenticated; identical 2xx answers are flagged potential_bac. Off by default — an explicit decision for a target you are authorised to test."><input type="checkbox" name="auth_diff" value="1" id="auth-diff-toggle" /> auth-diff replay</label>
+              <details class="collapsible" id="secondary-auth-block" hidden>
+                <summary>Secondary / Low-Priv Auth (Auth-Diff)</summary>
+                <p class="muted" style="margin:0.35rem 0 0.6rem">The second identity for the auth-diff replay. Fill it in to compare two real roles (admin vs. low-privilege); leave it empty and the replay compares the primary identity against an unauthenticated client.</p>
+                <label class="field">Bearer token (optional)
+                  <input type="password" name="secondary_auth_bearer" autocomplete="off" placeholder="eyJhbGciOi…" />
+                </label>
+                <label class="field">Cookies (JSON array, optional)
+                  <textarea name="secondary_auth_cookies" rows="3" placeholder='[{"name":"sid","value":"…"}]'></textarea>
+                </label>
+                <label class="field">Headers (JSON object, optional)
+                  <textarea name="secondary_auth_headers" rows="3" placeholder='{"X-Role":"low-priv"}'></textarea>
+                </label>
+              </details>
+              <label title="After the crawl, run safe read-only live checks against high-signal credentials found in JS (GitHub, Slack, Stripe, Google keys). Off by default — the tool never uses a found key unless you ask."><input type="checkbox" name="verify_secrets" value="1" /> verify secrets actively</label>
+              <label title="Findings are collected either way — they read responses the crawl already fetched. This adds the requests: each collected parameter and a sample of alive in-scope URLs are replayed once with a harmless canary (jsscan + 8 hex), GET only, to confirm reflection, open redirect, CORS and cache behaviour. Capped at 40 params, 20 redirect params, 1 CORS check per host, 15 cache probes. Off by default."><input type="checkbox" name="confirm_signals" value="1" /> confirm signals (active)</label>
+            </div>
+            <div class="external-hosts">
+              <label class="field">External hosts allow-list (optional, comma-separated hostnames)
+                <input type="text" name="allowed_external_hosts" placeholder="cdn.vendor.example, js.example.org" title="When set and 'fetch third-party scripts' is on, only scripts from these hosts are fetched. Empty fetches every recorded third-party script up to its cap." />
+              </label>
+            </div>
+            <details class="collapsible">
+              <summary>Scheduled Monitoring</summary>
+              <div class="auth-config" id="monitor-options">
+                <label class="field">Re-scan interval (minutes)
+                  <input type="number" name="schedule_interval_min" min="1" placeholder="off" title="Every N minutes the scheduler starts a fresh scan with the same options. The first run is measured from this scan finishing; restarts do not double-fire." />
+                </label>
+                <label class="field">Diff webhook URL (optional)
+                  <input type="text" name="webhook_url" placeholder="http://127.0.0.1:9000/alerts" title="After each scheduled scan, a compact JSON diff (domain, scan_id, summary, counts) is POSTed here when the run added hosts, secrets, nuclei findings or changed JS content." />
+                </label>
+                <p class="muted">Leave the interval empty to disable. Prefer a loopback webhook — the scanner signed off remote collection on purpose.</p>
+              </div>
+            </details>
+            <details class="collapsible">
+              <summary>Live Probe Tuning</summary>
+              <div class="auth-config" id="probe-options">
+                <label class="field">DNS resolvers (comma-separated host:port)
+                  <input type="text" name="dns_resolvers" placeholder="1.1.1.1:53,8.8.8.8:53" title="Extra resolvers consulted before a host is declared dead." />
+                </label>
+                <label class="field">Extra probe ports (comma-separated integers)
+                  <input type="text" name="probe_ports" placeholder="8000,9090" title="Ports swept when a host resolves but answers neither HTTP nor HTTPS. Empty uses the built-in set." />
+                </label>
+                <label title="Widen the port sweep beyond the built-in set and use a bigger sweep budget."><input type="checkbox" name="deep" value="1" /> deep port sweep</label>
+              </div>
+            </details>
+            <details class="collapsible">
+              <summary>Source Selection</summary>
+              <div class="toggles" id="source-checkboxes"></div>
+            </details>
+            <details class="collapsible">
+              <summary>Authentication</summary>
+              <div class="auth-config" id="auth-config">
+                <label class="field">Cookies (JSON array)
+                  <textarea name="auth_cookies" rows="4" placeholder='[{"name":"session","value":"abc123","domain":".example.com"}]'></textarea>
+                </label>
+                <label class="field">Headers (JSON object)
+                  <textarea name="auth_headers" rows="4" placeholder='{"X-Custom-Header":"test"}'></textarea>
+                </label>
+                <details class="collapsible">
+                  <summary>Form Login</summary>
+                  <label class="field">Login URL
+                    <input type="text" name="auth_form_url" placeholder="https://example.com/login" />
+                  </label>
+                  <label class="field">Username
+                    <input type="text" name="auth_form_username" />
+                  </label>
+                  <label class="field">Password
+                    <input type="password" name="auth_form_password" />
+                  </label>
+                  <label class="field">Credential encoding
+                    <select name="auth_form_content_type" title="form posts application/x-www-form-urlencoded (classic HTML form); json posts an application/json body.">
+                      <option value="form" selected>form (urlencoded)</option>
+                      <option value="json">json (application/json)</option>
+                    </select>
+                  </label>
+                  <label class="field">Username Field
+                    <input type="text" name="auth_form_username_field" value="username" />
+                  </label>
+                  <label class="field">Password Field
+                    <input type="text" name="auth_form_password_field" value="password" />
+                  </label>
+                  <label class="field">CSRF Token (optional)
+                    <input type="text" name="auth_form_csrf_token" />
+                  </label>
+                  <label class="field">CSRF Field (optional)
+                    <input type="text" name="auth_form_csrf_field" />
+                  </label>
+                  <label class="field">Pre-login URL (optional)
+                    <input type="text" name="auth_form_pre_login_url" placeholder="https://example.com/login" title="Fetched with the wired cookie jar before the credential POST — seeds session cookies and, with a selector below, captures a dynamic CSRF token." />
+                  </label>
+                  <label class="field">CSRF Selector (optional)
+                    <input type="text" name="auth_form_csrf_selector" placeholder="csrf_cookie_name or meta regex" title="A cookie name first, else a regex over the pre-login body (first group wins) whose match becomes the CSRF value." />
+                  </label>
+                  <label class="field">Token JSON path (optional)
+                    <input type="text" name="auth_form_token_json_path" placeholder="data.accessToken" title="Dot path into the JSON login response; a non-empty string result becomes the Bearer token for the rest of the scan, including mid-crawl 401 recovery." />
+                  </label>
+                  <label><input type="checkbox" name="auth_form_follow_redirects" value="1" checked /> Follow Redirects</label>
+                </details>
+                <details class="collapsible">
+                  <summary>Token Refresh (OAuth2)</summary>
+                  <label class="field">Refresh URL
+                    <input type="text" name="auth_refresh_url" placeholder="https://example.com/oauth/token" />
+                  </label>
+                  <label class="field">Refresh Token
+                    <input type="text" name="auth_refresh_token" />
+                  </label>
+                  <label class="field">Client ID (optional)
+                    <input type="text" name="auth_client_id" />
+                  </label>
+                  <label class="field">Client Secret (optional)
+                    <input type="password" name="auth_client_secret" />
+                  </label>
+                  <label class="field">Access Token Field
+                    <input type="text" name="auth_access_token_field" value="access_token" />
+                  </label>
+                  <label class="field">Interval (seconds)
+                    <input type="number" name="auth_refresh_interval" value="900" />
+                  </label>
+                </details>
+              </div>
+            </details>
+            <details class="collapsible">
+              <summary>Nuclei Scan</summary>
+              <label class="field">Severities (comma-separated)
+                <input type="text" name="nuclei_severities" placeholder="critical,high,medium,low,info" />
+              </label>
+              <label class="field">Tags (comma-separated)
+                <input type="text" name="nuclei_tags" placeholder="cve,vuln,misconfiguration,exposure,generic" />
+              </label>
+              <label class="field">Exclude Tags (comma-separated)
+                <input type="text" name="nuclei_exclude_tags" placeholder="dos,intrusive" />
+              </label>
+              <label class="field">Concurrency
+                <input type="number" name="nuclei_concurrency" placeholder="10" min="1" />
+              </label>
+              <label class="field">Rate Limit (req/s)
+                <input type="number" name="nuclei_rate_limit" placeholder="50" min="1" />
+              </label>
+              <label class="field">Timeout (seconds)
+                <input type="number" name="nuclei_timeout" placeholder="15" min="1" />
+              </label>
+              <label class="field">Retries
+                <input type="number" name="nuclei_retries" placeholder="1" min="0" />
+              </label>
+              <label class="field">Templates Directory
+                <input type="text" name="nuclei_templates_dir" placeholder="/home/kali/nuclei-templates" />
+              </label>
+              <label class="field">Proxy URL
+                <input type="text" name="nuclei_proxy_url" placeholder="http://127.0.0.1:8080" />
+              </label>
+            </details>
+            <div class="actions">
+              <button type="submit">Start scan</button>
+              <a class="btn secondary" href="#/history">History</a>
+            </div>
+          </details>
+        </form>
+        <div id="tools-panel" class="panel" style="display:none"></div>
+      </section>`;
+
+    document.getElementById("start-form").addEventListener("submit", onStart);
+    const domainInput = document.querySelector("input[name=domain]");
+    const subdomainHint = document.getElementById("subdomain-hint");
+    if (domainInput && subdomainHint) {
+      domainInput.addEventListener("input", () => {
+        subdomainHint.style.display = looksLikeSubdomain(domainInput.value) ? "block" : "none";
+      });
+    }
+    loadSources();
+    loadTools();
+    loadStats();
+  }
+
+  async function loadStats() {
+    const strip = document.getElementById("stats-strip");
+    if (!strip) return;
+    try {
+      const list = await api("/api/scans");
+      const running = list.filter(s => !isTerminal(s.status)).length;
+      const names = list.reduce((a, s) => a + (s.name_count || 0), 0);
+      const alive = list.reduce((a, s) => a + (s.alive_count || 0), 0);
+      strip.innerHTML = `
+        <div class="stat-card"><div class="stat-num" data-count="${list.length}">0</div><div class="stat-label">scans</div></div>
+        <div class="stat-card"><div class="stat-num${running ? " run" : ""}" data-count="${running}">0</div><div class="stat-label">running</div></div>
+        <div class="stat-card"><div class="stat-num" data-count="${names}">0</div><div class="stat-label">names found</div></div>
+        <div class="stat-card"><div class="stat-num" data-count="${alive}">0</div><div class="stat-label">alive hosts</div></div>`;
+      countUpStats(strip);
+    } catch (_) {
+      strip.innerHTML = "";
+    }
+  }
+
+  async function loadSources() {
+    try {
+      const payload = await api("/api/tools");
+      const registry = Array.isArray(payload) ? payload : payload.registry || [];
+      const passive = Array.isArray(payload) ? [] : payload.passive || [];
+      const kali = Array.isArray(payload) ? [] : payload.kali || [];
+      const recommended = Array.isArray(payload) ? {} : payload.recommended || {};
+      const reliability = Array.isArray(payload) ? {} : payload.reliability || {};
+      const recPassive = recommended.passive || [];
+      const recTools = recommended.tools || [];
+      const panel = document.getElementById("source-checkboxes");
+      if (!panel) return;
+      // A source that failed every recent run is not pre-checked, and says so.
+      // The default set is the recommended one; everything else stays one
+      // click away.
+      const alwaysFailing = (name) => {
+        const r = reliability[name];
+        return !!(r && r.runs > 0 && r.failed === r.runs);
+      };
+      const relNote = (name) => {
+        const r = reliability[name];
+        if (!r || !r.runs) return "";
+        const bad = r.failed === r.runs;
+        return ` <span class="${bad ? "err" : "muted"}">${r.failed}/${r.runs} recent runs failed</span>`;
+      };
+      const recommendedOn = (name) => recPassive.includes(name) || recTools.includes(name);
+      let html = "";
+      if (passive.length) {
+        html += `<div class="group-head">passive sources (built-in)</div>`;
+        html += passive.map((name) => `
+          <label><input type="checkbox" name="sources" value="${esc(name)}" ${recommendedOn(name) && !alwaysFailing(name) ? "checked" : ""} /> ${esc(name)} <span class="ok">built-in</span>${relNote(name)}</label>
+        `).join("");
+      }
+      if (registry.length) {
+        html += `<div class="group-head">external tools</div>`;
+        html += registry.map((t) => `
+          <label><input type="checkbox" name="tools" value="${esc(t.name)}" ${recommendedOn(t.name) && t.available && !alwaysFailing(t.name) ? "checked" : ""} /> ${esc(t.name)} ${t.available ? `<span class="ok">ok</span>` : `<span class="err">missing</span>`}${relNote(t.name)}</label>
+        `).join("");
+      }
+      if (kali.length) {
+        html += `<div class="group-head">kali tools</div>`;
+        html += kali.map((t) => `
+          <label><input type="checkbox" name="tools" value="${esc(t.name)}" ${recommendedOn(t.name) && t.available && !alwaysFailing(t.name) ? "checked" : ""} /> ${esc(t.name)} ${t.available ? `<span class="ok">ok</span>` : `<span class="err">missing</span>`}${relNote(t.name)}</label>
+        `).join("");
+      }
+      panel.innerHTML = html;
+    } catch (_) { /* ignore */ }
+  }
+
+  async function loadTools() {
+    try {
+      const payload = await api("/api/tools");
+      // Shape is {registry, kali, nuclei}; older builds returned a bare array.
+      const registry = Array.isArray(payload) ? payload : payload.registry || [];
+      const kali = Array.isArray(payload) ? [] : payload.kali || [];
+      const nuc = Array.isArray(payload) ? null : payload.nuclei;
+      const panel = document.getElementById("tools-panel");
+      if (!panel) return;
+      const row = (t) => {
+        const mark = t.available ? `<span class="ok">ok</span> ${esc(t.path || "")}` : `<span class="err">missing</span>`;
+        const elsewhere = t.found_elsewhere ? `<div class="muted">${esc(t.found_elsewhere)}</div>` : "";
+        const version = t.version ? `<div class="muted">${esc(t.version)}</div>` : "";
+        return `<div><strong>${esc(t.name)}</strong> — ${mark}${version}${elsewhere}</div>`;
+      };
+      const lines = registry.map(row).join("");
+      const kaliBlock = kali.length
+        ? `<h2>Kali apt tools</h2>${kali.map(row).join("")}`
+        : "";
+      const nucleiBlock = nuc
+        ? `<h2>Vulnerability scanning</h2>${row(nuc)}`
+        : "";
+      panel.style.display = "block";
+      panel.innerHTML = `<h2>Tools on this machine</h2>${lines}${kaliBlock}${nucleiBlock}`;
+    } catch (_) { /* ignore */ }
+  }
+
+  async function onStart(e) {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const splitCSV = (v) => String(v || "").split(",").map(s => s.trim()).filter(Boolean);
+    const body = {
+      domain: String(fd.get("domain") || "").trim(),
+      policy_url: String(fd.get("policy_url") || "").trim(),
+      live: fd.get("live") === "1",
+      auto_crawl: fd.get("auto_crawl") === "1",
+      brute: fd.get("brute") === "1",
+      unlimited: fd.get("unlimited") === "1",
+      ignore_robots: fd.get("ignore_robots") === "1",
+      fetch_external_scripts: fd.get("fetch_external_scripts") === "1",
+      auth_diff: fd.get("auth_diff") === "1",
+      verify_secrets: fd.get("verify_secrets") === "1",
+      confirm_signals: fd.get("confirm_signals") === "1",
+      allowed_external_hosts: splitCSV(fd.get("allowed_external_hosts")),
+      schedule_interval_min: parseInt(fd.get("schedule_interval_min") || "0", 10) || 0,
+      webhook_url: String(fd.get("webhook_url") || "").trim(),
+      dns_resolvers: splitCSV(fd.get("dns_resolvers")),
+      probe_ports: splitCSV(fd.get("probe_ports")).map(Number).filter(n => n > 0),
+      deep: fd.get("deep") === "1",
+      sources: fd.getAll("sources"),
+      tools: fd.getAll("tools"),
+    };
+
+    // Auth config
+    const cookies = String(fd.get("auth_cookies") || "").trim();
+    const headers = String(fd.get("auth_headers") || "").trim();
+    const formUrl = String(fd.get("auth_form_url") || "").trim();
+    const formUsername = String(fd.get("auth_form_username") || "").trim();
+    const formPassword = String(fd.get("auth_form_password") || "").trim();
+    const refreshUrl = String(fd.get("auth_refresh_url") || "").trim();
+    const refreshToken = String(fd.get("auth_refresh_token") || "").trim();
+
+    const authConfig = {};
+    if (cookies) {
+      try { authConfig.cookies = JSON.parse(cookies); } catch { showToast("Invalid cookies JSON", "error"); return; }
+    }
+    if (headers) {
+      try { authConfig.headers = JSON.parse(headers); } catch { showToast("Invalid headers JSON", "error"); return; }
+    }
+    if (formUrl && formUsername && formPassword) {
+      authConfig.form_login = {
+        url: formUrl,
+        username: formUsername,
+        password: formPassword,
+        username_field: String(fd.get("auth_form_username_field") || "username"),
+        password_field: String(fd.get("auth_form_password_field") || "password"),
+        csrf_token: String(fd.get("auth_form_csrf_token") || ""),
+        csrf_field: String(fd.get("auth_form_csrf_field") || ""),
+        follow_redirects: fd.get("auth_form_follow_redirects") === "1",
+        content_type: String(fd.get("auth_form_content_type") || "form"),
+        pre_login_url: String(fd.get("auth_form_pre_login_url") || "").trim(),
+        csrf_selector: String(fd.get("auth_form_csrf_selector") || "").trim(),
+        token_json_path: String(fd.get("auth_form_token_json_path") || "").trim(),
+      };
+    }
+    if (refreshUrl && refreshToken) {
+      authConfig.token_refresh = {
+        url: refreshUrl,
+        refresh_token: refreshToken,
+        client_id: String(fd.get("auth_client_id") || ""),
+        client_secret: String(fd.get("auth_client_secret") || ""),
+        access_token_field: String(fd.get("auth_access_token_field") || "access_token"),
+        interval: parseInt(String(fd.get("auth_refresh_interval") || "900")) * 1000,
+      };
+    }
+    if (Object.keys(authConfig).length > 0) {
+      body.auth_config = authConfig;
+    }
+
+    // Secondary identity only matters when auth-diff is on; it travels as its own
+    // Options field so the auth-diff stage can replay both roles.
+    if (fd.get("auth_diff") === "1") {
+      const sec = {};
+      const secCookies = String(fd.get("secondary_auth_cookies") || "").trim();
+      const secHeaders = String(fd.get("secondary_auth_headers") || "").trim();
+      const secBearer = String(fd.get("secondary_auth_bearer") || "").trim();
+      if (secCookies) {
+        try { sec.cookies = JSON.parse(secCookies); } catch { showToast("Invalid secondary cookies JSON", "error"); return; }
+      }
+      if (secHeaders) {
+        try { sec.headers = JSON.parse(secHeaders); } catch { showToast("Invalid secondary headers JSON", "error"); return; }
+      }
+      if (secBearer) sec.bearer_token = secBearer;
+      if (Object.keys(sec).length > 0) body.secondary_auth = sec;
+    }
+
+    // Nuclei options
+    const nucleiConfig = {};
+    if (splitCSV(fd.get("nuclei_severities")).length) nucleiConfig.severities = splitCSV(fd.get("nuclei_severities"));
+    if (splitCSV(fd.get("nuclei_tags")).length) nucleiConfig.tags = splitCSV(fd.get("nuclei_tags"));
+    if (splitCSV(fd.get("nuclei_exclude_tags")).length) nucleiConfig.exclude_tags = splitCSV(fd.get("nuclei_exclude_tags"));
+    const nucNum = (name) => parseInt(String(fd.get(name) || "0"));
+    if (nucNum("nuclei_concurrency") > 0) nucleiConfig.concurrency = nucNum("nuclei_concurrency");
+    if (nucNum("nuclei_rate_limit") > 0) nucleiConfig.rate_limit = nucNum("nuclei_rate_limit");
+    if (nucNum("nuclei_timeout") > 0) nucleiConfig.timeout = nucNum("nuclei_timeout");
+    if (nucNum("nuclei_retries") >= 0 && String(fd.get("nuclei_retries") || "").trim() !== "") nucleiConfig.retries = nucNum("nuclei_retries");
+    const nucTemplates = String(fd.get("nuclei_templates_dir") || "").trim();
+    if (nucTemplates) nucleiConfig.templates_dir = nucTemplates;
+    const nucProxy = String(fd.get("nuclei_proxy_url") || "").trim();
+    if (nucProxy) nucleiConfig.proxy_url = nucProxy;
+    if (Object.keys(nucleiConfig).length > 0) {
+      body.nuclei = nucleiConfig;
+    }
+
+    if (!body.domain) return;
+    const btn = e.target.querySelector("button[type=submit]");
+    btn.disabled = true;
+    btn.textContent = "Starting…";
+    try {
+      const res = await api("/api/scans", {
+        method: "POST",
+        body: JSON.stringify(body),
+        headers: { "X-JSSCAN-Auto-Policy": "1" },
+      });
+      location.hash = `#/scan/${res.id}`;
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = "Start scan";
+      showToast(err.message || String(err), "error");
+    }
+  }
+
+  // A scan that is still in flight shows what it is doing, not just its status: the list
+  // endpoint carries the last progress frame (stage, percent, message). Pipeline order:
+  // enumerate → probe → crawl (→ nuclei) → done.
+  const ACTIVE_STATUS = new Set(["queued", "enumerating", "probing", "crawling"]);
+  // A running scan whose stored progress snapshot has not moved for this long is
+  // stalled, not busy. The status field keeps saying "crawling" until something
+  // transitions it, so the age is the only honest liveness signal a wedged stage
+  // leaves behind (a crawl can block in a call the context cancel never reaches).
+  const STALL_MIN = 10;
+  function progressAgeMin(scan) {
+    if (!scan || !scan.progress_at) return 0;
+    const t = Date.parse(scan.progress_at);
+    if (!Number.isFinite(t)) return 0;
+    return (Date.now() - t) / 60000;
+  }
+  function statusText(scan) {
+    if (scan.status === "queued") return "queued";
+    if (!ACTIVE_STATUS.has(scan.status)) return String(scan.status || "");
+    const p = scan.progress || {};
+    const stage = p.stage || scan.status;
+    const base = Number.isFinite(p.pct) ? `running · ${stage} ${p.pct}%` : `running · ${stage}`;
+    const age = progressAgeMin(scan);
+    return age >= STALL_MIN ? `${base} · no progress ${Math.round(age)}m` : base;
+  }
+  // Rendered under the progress bar on the scan and URI pages. It names the
+  // likely cause and the two remedies (dump the goroutines, or stop the run)
+  // instead of leaving a frozen bar looking live.
+  function stallNotice(scan) {
+    if (!scan || !ACTIVE_STATUS.has(scan.status)) return "";
+    const age = progressAgeMin(scan);
+    if (age < STALL_MIN) return "";
+    return `<p class="err">No progress for ${Math.round(age)} minute(s) — the ${esc(scan.status)} stage may be wedged. <a href="/api/debug/goroutines" target="_blank" rel="noopener">goroutine stacks</a>, or stop the run.</p>`;
+  }
+  // The history poll refreshes only the status cells; a full re-render happens when the
+  // set of in-flight scans changes (or when the user acts). Module-level so navigating
+  // away cancels it.
+  let historyTimer = null;
+  function stopHistoryPoll() { if (historyTimer) { clearInterval(historyTimer); historyTimer = null; } }
+
+  async function renderHistory() {
+    closeES();
+    stopHistoryPoll();
+    app.innerHTML = `<section class="panel"><h2>History</h2><div class="muted">Loading…</div></section>`;
+    try {
+      const list = await api("/api/scans");
+      if (hashParts()[0] !== "history") return;
+      if (!list.length) {
+        app.innerHTML = `<section class="panel"><h2>History</h2><p class="muted">No scans yet.</p><a class="btn" href="#/">New scan</a></section>`;
+        return;
+      }
+      // Drop ids that no longer exist so a stale selection cannot delete the wrong scan.
+      const live = new Set(list.map((s) => s.id));
+      for (const id of [...state.selectedScans]) if (!live.has(id)) state.selectedScans.delete(id);
+
+      const selected = state.selectedScans.size;
+      // Diffing two runs of different domains is meaningless — the diff joins on host and
+      // URL, so a cross-domain pair would report every single row as both added and
+      // removed. The button only lights up for a same-domain pair.
+      const selectedRows = () => [...state.selectedScans].map((sid) => list.find((s) => s.id === sid)).filter(Boolean);
+      const comparablePair = () => {
+        const rows = selectedRows();
+        return rows.length === 2 && rows[0].domain === rows[1].domain ? rows : null;
+      };
+      const refreshCompareButton = () => {
+        const btn = document.getElementById("compare-selected");
+        if (!btn) return;
+        const rows = selectedRows();
+        const sameDomain = rows.length === 2 && rows[0].domain === rows[1].domain;
+        btn.disabled = !sameDomain;
+        btn.title = rows.length !== 2
+          ? "Select exactly two runs to diff them (newer against older)"
+          : (sameDomain ? "Diff these two runs (newer against older)" : "Both runs must be for the same domain");
+      };
+      const pair = comparablePair();
+      const compareTitle = selected !== 2
+        ? "Select exactly two runs to diff them (newer against older)"
+        : (pair ? "Diff these two runs (newer against older)" : "Both runs must be for the same domain");
+      app.innerHTML = `<section class="panel">
+        <h2>History</h2>
+        <div class="actions" style="margin-bottom:0.75rem">
+          <label class="check"><input type="checkbox" id="select-all-scans"${selected === list.length ? " checked" : ""}> Select all</label>
+          <button type="button" class="secondary" id="compare-selected"${pair ? "" : " disabled"} title="${compareTitle}">Compare (2)</button>
+          <button type="button" class="danger" id="delete-selected"${selected ? "" : " disabled"}>Delete selected${selected ? ` (${selected})` : ""}</button>
+          <span class="muted">${list.length} scan(s)</span>
+        </div>
+        <div class="list">${list.map((s) => `
+        <div class="history-row">
+          <input type="checkbox" class="scan-check" data-id="${esc(s.id)}"${state.selectedScans.has(s.id) ? " checked" : ""} aria-label="Select scan ${esc(s.domain)}">
+          <a href="#/scan/${esc(s.id)}">
+            <div>
+              <div class="domain">${esc(s.domain)}</div>
+              <div class="meta"><span class="scan-status" data-scan="${esc(s.id)}"${s.progress && s.progress.message ? ` title="${esc(s.progress.message)}"` : ""}>${esc(statusText(s))}</span> · names ${fmtNum(s.name_count)} · alive ${fmtNum(s.alive_count)}${scheduleBadge(s)}</div>
+            </div>
+            <div class="meta">${esc(fmtTime(s.created_at))}</div>
+          </a>
+          <button type="button" class="btn secondary rescan-btn" data-id="${esc(s.id)}" title="Re-run subdomain + URI scan and merge new data">Scan again</button>
+          <button type="button" class="btn danger delete-btn" data-id="${esc(s.id)}" title="Delete scan and all its data">Delete</button>
+        </div>`).join("")}</div></section>`;
+
+      document.querySelectorAll(".scan-check").forEach((box) => {
+        box.addEventListener("change", () => {
+          const id = box.getAttribute("data-id");
+          if (box.checked) state.selectedScans.add(id);
+          else state.selectedScans.delete(id);
+          const n = state.selectedScans.size;
+          const action = document.getElementById("delete-selected");
+          if (action) {
+            action.disabled = n === 0;
+            action.textContent = n ? `Delete selected (${n})` : "Delete selected";
+          }
+          refreshCompareButton();
+          const all = document.getElementById("select-all-scans");
+          if (all) all.checked = n === list.length;
+        });
+      });
+      document.getElementById("compare-selected")?.addEventListener("click", () => {
+        const ids = [...state.selectedScans];
+        if (ids.length !== 2) {
+          showToast("Select exactly two runs to compare", "error");
+          return;
+        }
+        const rows = comparablePair();
+        if (!rows) {
+          showToast("Both runs must be for the same domain", "error");
+          return;
+        }
+        // Newer scan is the subject; older one is the baseline.
+        const [older, newer] = rows.slice().sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+        location.hash = `#/scan/${newer.id}/diff?other=${older.id}`;
+      });
+      document.getElementById("select-all-scans")?.addEventListener("change", (e) => {
+        for (const s of list) {
+          if (e.target.checked) state.selectedScans.add(s.id);
+          else state.selectedScans.delete(s.id);
+        }
+        renderHistory();
+      });
+      document.getElementById("delete-selected")?.addEventListener("click", async (e) => {
+        const ids = [...state.selectedScans];
+        if (!ids.length) return;
+        if (!(await uiConfirm(`Delete ${ids.length} scan(s)?`, "Every host, URL, secret and finding stored for the selected run(s) is removed permanently."))) return;
+        e.target.disabled = true;
+        e.target.textContent = "Deleting…";
+        try {
+          const res = await api("/api/scans/delete", { method: "POST", body: JSON.stringify({ ids }) });
+          for (const id of res.deleted || []) state.selectedScans.delete(id);
+          const skipped = Object.keys(res.skipped || {});
+          if (skipped.length) {
+            showToast(`Deleted ${(res.deleted || []).length}, skipped ${skipped.length} (${skipped.join(", ")})`, "error");
+          } else {
+            showToast(`Deleted ${(res.deleted || []).length} scan(s)`, "info");
+          }
+        } catch (err) {
+          showToast(err.message || String(err), "error");
+        }
+        renderHistory();
+      });
+
+      document.querySelectorAll(".rescan-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const id = btn.getAttribute("data-id");
+          btn.disabled = true;
+          btn.textContent = "Rescanning…";
+          try {
+            await api(`/api/scans/${id}/rescan`, { method: "POST", body: "{}" });
+            showToast("Rescan started", "info");
+            renderHistory();
+          } catch (err) {
+            showToast(err.message || String(err), "error");
+            btn.disabled = false;
+            btn.textContent = "Scan again";
+          }
+        });
+      });
+      document.querySelectorAll(".delete-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const id = btn.getAttribute("data-id");
+          if (!(await uiConfirm("Delete this scan?", "Every host, URL, secret and finding stored for this run is removed permanently."))) return;
+          btn.disabled = true;
+          btn.textContent = "Deleting…";
+          try {
+            await api(`/api/scans/${id}`, { method: "DELETE" });
+            showToast("Scan deleted", "info");
+            state.selectedScans.delete(id);
+            renderHistory();
+          } catch (err) {
+            showToast(err.message || String(err), "error");
+            btn.disabled = false;
+            btn.textContent = "Delete";
+          }
+        });
+      });
+
+      // While anything on this page is still in flight, refresh the status cells every
+      // 5s from the list endpoint. A full re-render happens only when the set of
+      // in-flight scans changes — the rest of a row, the selection and the buttons are
+      // stable.
+      const activeIds = new Set(list.filter((s) => ACTIVE_STATUS.has(s.status)).map((s) => s.id));
+      if (activeIds.size) {
+        historyTimer = setInterval(async () => {
+          if (hashParts()[0] !== "history") { stopHistoryPoll(); return; }
+          let fresh;
+          try { fresh = await api("/api/scans"); } catch { return; }
+          if (hashParts()[0] !== "history") { stopHistoryPoll(); return; }
+          const freshActive = new Set(fresh.filter((s) => ACTIVE_STATUS.has(s.status)).map((s) => s.id));
+          if (freshActive.size !== activeIds.size || [...activeIds].some((id) => !freshActive.has(id))) {
+            renderHistory();
+            return;
+          }
+          for (const s of fresh) {
+            const cell = document.querySelector(`.scan-status[data-scan="${s.id}"]`);
+            if (!cell) continue;
+            cell.textContent = statusText(s);
+            const msg = (s.progress || {}).message;
+            if (msg) cell.title = msg;
+          }
+        }, 5000);
+      }
+    } catch (err) {
+      app.innerHTML = `<section class="panel"><h2>History</h2><p class="err">${esc(err.message)}</p></section>`;
+    }
+  }
+
+  // ---- Agent activity (Pi harness telemetry) ------------------------------
+  //
+  // The Pi extension posts a heartbeat every 10 s plus one event per notable
+  // action: the operator's prompt, jsscan tool calls (with duration), gate
+  // blocks, policy loads, arming and scan starts. The header pill is global;
+  // this page is the full log with a live/pause toggle.
+
+  const AGENT_GROUPS = {
+    session: "session",
+    prompt: "prompt",
+    tool_ok: "tool",
+    tool_err: "tool",
+    block: "block",
+    policy: "policy",
+    policy_err: "policy",
+    arm: "arm",
+    scan_start: "scan",
+  };
+  const AGENT_GROUP_LABELS = {
+    all: "everything",
+    session: "session lifecycle",
+    prompt: "prompts",
+    tool: "tool calls",
+    block: "gate blocks",
+    policy: "policy loads",
+    arm: "scan-start arming",
+    scan: "scan starts",
+  };
+
+  function agentGroup(kind) { return AGENT_GROUPS[kind] || "other"; }
+
+  function agentKindLabel(kind) {
+    if (kind === "tool_ok") return "tool ok";
+    if (kind === "tool_err") return "tool error";
+    if (kind === "policy_err") return "policy error";
+    return kind;
+  }
+
+  function agentAge(sec) {
+    const s = Math.max(0, Math.round(Number(sec) || 0));
+    if (s < 60) return `${s}s`;
+    if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+    return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+  }
+
+  // applyAgentPill paints the header pill from a /api/agent/state payload.
+  function applyAgentPill(st) {
+    const pill = document.getElementById("agent-pill");
+    const text = document.getElementById("agent-pill-text");
+    if (!pill || !text) return;
+    let cls = "top-status agent-pill";
+    let label;
+    if (st.connected) {
+      cls += st.busy ? " on busy" : " on";
+      label = st.busy ? "Pi: working…" : "Pi: active";
+      if (st.armed && st.armed_seconds_left > 0) {
+        label += ` · armed ${Math.max(1, Math.ceil(st.armed_seconds_left / 60))}m`;
+      } else if (!st.policy_loaded) {
+        label += " · no policy";
+      } else if (!st.allow_scan_start) {
+        label += " · read-only";
+      }
+    } else {
+      label = st.last_seen ? "Pi: offline" : "Pi: no session";
+    }
+    text.textContent = label;
+    pill.className = cls;
+    const bits = [];
+    if (st.session_id) bits.push(`session ${st.session_id}`);
+    bits.push(st.policy_loaded ? `policy ${st.policy_hash} (${st.policy_domain})` : "no policy loaded");
+    if (st.last_seen) bits.push(`last heartbeat ${agentAge(st.last_seen_sec_ago)} ago`);
+    bits.push("click for the live agent log");
+    pill.title = bits.join(" · ");
+  }
+
+  async function refreshAgentPill() {
+    let st;
+    try { st = await api("/api/agent/state"); } catch { return; }
+    applyAgentPill(st);
+  }
+
+  let agentTimer = null;
+  function stopAgentPoll() { if (agentTimer) { clearInterval(agentTimer); agentTimer = null; } }
+
+  async function renderAgent() {
+    closeES();
+    stopHistoryPoll();
+    stopAgentPoll();
+    app.innerHTML = `<section class="panel"><h2>Agent activity</h2><div class="muted">Loading…</div></section>`;
+    let st = null;
+    let events = [];
+    let logSig = "";
+
+    function stateHTML() {
+      if (!st || (!st.session_id && !st.last_seen)) {
+        return `<p class="muted">No Pi session has checked in. Start Pi in this repository — the harness extension reports its session, prompts, tool calls and gate decisions here automatically. <code>JSSCAN_AGENT_LOG=0</code> turns that off.</p>`;
+      }
+      const live = st.connected
+        ? `<span class="live-dot"></span> active · last heartbeat ${esc(agentAge(st.last_seen_sec_ago))} ago`
+        : `<span class="agent-dot"></span> offline · last heartbeat ${esc(agentAge(st.last_seen_sec_ago))} ago`;
+      const policy = st.policy_loaded
+        ? `<b>${esc(st.policy_hash || "?")}</b> · ${esc(st.policy_domain || "?")}
+           <div class="muted">${esc(st.manual_only ? "manual only" : "agent may triage")} · ${
+             st.allow_scan_start
+               ? (st.armed
+                   ? `<span class="ok">scan start armed ~${Math.max(1, Math.ceil(st.armed_seconds_left / 60))} min</span>`
+                   : "scan start not armed")
+               : "scan start not allowed"
+           }</div>`
+        : `<span class="warn">no policy loaded</span> — jsscan tools are blocked`;
+      const scope = st.policy_loaded
+        ? `<div>in: ${esc((st.scope_in || []).join(", ") || "(none)")}</div>
+           <div>out: ${esc((st.scope_out || []).join(", ") || "(none)")}</div>`
+        : `<span class="muted">—</span>`;
+      return `<div class="agent-state">
+        <div class="agent-cell"><div class="muted">connection</div><div>${live}</div></div>
+        <div class="agent-cell"><div class="muted">session</div><div><code>${esc(st.session_id || "?")}</code> · ${st.busy ? "working…" : "idle"}</div></div>
+        <div class="agent-cell"><div class="muted">policy</div><div>${policy}</div></div>
+        <div class="agent-cell"><div class="muted">scope</div><div>${scope}</div></div>
+        ${st.cwd ? `<div class="agent-cell"><div class="muted">cwd</div><div><code>${esc(st.cwd)}</code></div></div>` : ""}
+      </div>`;
+    }
+
+    function logHTML() {
+      const visible = events
+        .filter((e) => state.agentKind === "all" || agentGroup(e.kind) === state.agentKind)
+        .slice()
+        .reverse(); // newest first
+      if (!visible.length) {
+        return `<p class="muted">${events.length ? "No events match this filter." : "No agent events yet."}</p>`;
+      }
+      return visible.map((e) => {
+        const group = agentGroup(e.kind);
+        let detail = "";
+        try { detail = e.data && Object.keys(e.data).length ? JSON.stringify(e.data) : ""; } catch { detail = ""; }
+        return `<div class="agent-ev">
+          <time class="agent-ev-ts" title="${esc(fmtTime(e.ts))}">${esc(fmtClock(e.ts))}</time>
+          <span class="agent-kind ${esc(group)}">${esc(agentKindLabel(e.kind))}</span>
+          <span class="agent-ev-msg"${detail ? ` title="${esc(detail.slice(0, 400))}"` : ""}>${esc(e.msg)}</span>
+        </div>`;
+      }).join("");
+    }
+
+    function modelCardHTML() {
+      const sel = state.agentModel && state.agentModel.selection;
+      if (!sel) return "";
+      const providers = sel.providers || [];
+      const p = providers.find((x) => x.id === sel.provider) || {};
+      const local = !!sel.local;
+      return `
+        <details class="param-section" id="agent-model" style="margin-bottom:12px">
+          <summary><strong>Model</strong> <span class="muted">${esc(sel.provider || "—")} · ${esc(sel.model || "—")}</span>
+            ${local ? `<span class="badge sev-low">local</span>` : `<span class="badge sev-medium">remote</span>`}</summary>
+          <div class="muted" style="margin:.5rem 0">
+            ${esc(p.note || "")}
+            ${!local ? `<br><span class="warn">Tool results — including verbatim credentials — go to this provider.</span>` : ""}
+          </div>
+          <div class="actions" style="align-items:flex-end;gap:.6rem;flex-wrap:wrap">
+            <label class="muted">provider
+              <select id="model-provider">
+                ${providers.map((x) => `<option value="${esc(x.id)}"${x.id === sel.provider ? " selected" : ""}>${esc(x.name)}${x.local ? " — local" : ""}</option>`).join("")}
+              </select>
+            </label>
+            <label class="muted">model
+              <input id="model-id" list="model-list" value="${esc(sel.model || "")}" placeholder="model id" style="min-width:18rem" />
+              <datalist id="model-list"></datalist>
+            </label>
+            <label class="muted">api key
+              <input id="model-key" type="password" placeholder="${sel.has_key ? "stored — leave blank to keep" : "not set"}" style="min-width:12rem" />
+            </label>
+            <button type="button" id="model-apply">Apply</button>
+            <button type="button" class="secondary" id="model-refresh">List models</button>
+          </div>
+          <div id="model-status" class="muted" style="margin-top:.5rem"></div>
+        </details>`;
+    }
+
+    // The model selection is read once per visit, before the page is painted:
+    // it is the operator's setting, not a live signal, and reading it on every
+    // poll would ask the dashboard for a file read every two seconds.
+    try {
+      state.agentModel = await api("/api/agent/model");
+    } catch {
+      // The card is optional: an older dashboard has no such endpoint.
+    }
+
+    app.innerHTML = `<section class="panel">
+      <h2>Agent activity</h2>
+      <div id="agent-state" class="muted">Loading…</div>
+      ${modelCardHTML()}
+      <div class="agent-toolbar">
+        <button type="button" class="secondary" id="agent-live"></button>
+        <label class="muted">show
+          <select id="agent-kind">${Object.entries(AGENT_GROUP_LABELS)
+            .map(([v, l]) => `<option value="${v}"${state.agentKind === v ? " selected" : ""}>${l}</option>`)
+            .join("")}</select>
+        </label>
+        <span class="muted" id="agent-count"></span>
+        <button type="button" class="danger" id="agent-clear">Clear log</button>
+      </div>
+      <div class="agent-log" id="agent-log"><p class="muted">Loading…</p></div>
+    </section>`;
+
+    // The model switch: list the provider's models, then apply the choice.
+    const modelStatus = (msg, cls) => {
+      const el = document.getElementById("model-status");
+      if (el) el.innerHTML = msg ? `<span class="${cls || "muted"}">${esc(msg)}</span>` : "";
+    };
+    const loadModels = async (provider) => {
+      modelStatus("asking " + provider + " for its models…");
+      try {
+        const res = await api(`/api/agent/model?models=1&provider=${encodeURIComponent(provider)}`);
+        const list = res.models || [];
+        const dl = document.getElementById("model-list");
+        if (dl) {
+          dl.innerHTML = list.map((m) => {
+            const bits = [m.id];
+            if (m.free) bits.push("free");
+            if (m.size_mb) bits.push(Math.round(m.size_mb) + " MB");
+            if (m.details) bits.push(m.details);
+            return `<option value="${esc(m.id)}">${esc(bits.join(" · "))}</option>`;
+          }).join("");
+        }
+        if (res.models_error) modelStatus(res.models_error, "err");
+        else modelStatus(`${list.length} model(s) from ${provider}`);
+      } catch (e) {
+        modelStatus(String(e.message || e), "err");
+      }
+    };
+    const providerSel = document.getElementById("model-provider");
+    if (providerSel) {
+      providerSel.addEventListener("change", () => loadModels(providerSel.value));
+    }
+    const refreshBtn = document.getElementById("model-refresh");
+    if (refreshBtn) {
+      refreshBtn.addEventListener("click", () => loadModels(providerSel ? providerSel.value : ""));
+    }
+    const applyBtn = document.getElementById("model-apply");
+    if (applyBtn) {
+      applyBtn.addEventListener("click", async () => {
+        const provider = providerSel ? providerSel.value : "";
+        const model = (document.getElementById("model-id") || {}).value || "";
+        const key = (document.getElementById("model-key") || {}).value || "";
+        modelStatus("applying…");
+        try {
+          const res = await api("/api/agent/model", {
+            method: "POST",
+            body: JSON.stringify({ provider, model: model.trim(), api_key: key.trim() }),
+          });
+          state.agentModel = res;
+          modelStatus(
+            `now ${res.selection?.provider} / ${res.selection?.model}` +
+            (res.restarted ? " — the supervised session was restarted" : " — the next session will use it"),
+            "ok"
+          );
+          await renderAgent();
+        } catch (e) {
+          modelStatus(String(e.message || e), "err");
+        }
+      });
+    }
+
+    const paintLive = () => {
+      const b = document.getElementById("agent-live");
+      if (b) b.textContent = state.agentPaused ? "Resume live" : "Pause live";
+    };
+    function paint(forceLog) {
+      if (hashParts()[0] !== "agent") return;
+      const se = document.getElementById("agent-state");
+      if (se) se.innerHTML = stateHTML();
+      paintLive();
+      const count = document.getElementById("agent-count");
+      if (count) count.textContent = `${events.length} recent event(s)`;
+      const sig = `${state.agentKind}|${events.length}|${events.length ? events[events.length - 1].id : 0}`;
+      if (forceLog || sig !== logSig) {
+        logSig = sig;
+        const el = document.getElementById("agent-log");
+        if (el) el.innerHTML = logHTML();
+      }
+    }
+
+    const poll = async () => {
+      if (hashParts()[0] !== "agent") { stopAgentPoll(); return; }
+      let nextState;
+      let nextEvents;
+      try {
+        [nextState, nextEvents] = await Promise.all([
+          api("/api/agent/state"),
+          api("/api/agent/events?limit=250"),
+        ]);
+      } catch {
+        return; // dashboard restart mid-poll: the next tick retries
+      }
+      if (hashParts()[0] !== "agent") { stopAgentPoll(); return; }
+      st = nextState;
+      events = Array.isArray(nextEvents) ? nextEvents : [];
+      applyAgentPill(st);
+      paint();
+    };
+
+    document.getElementById("agent-live").addEventListener("click", () => {
+      state.agentPaused = !state.agentPaused;
+      paintLive();
+      if (!state.agentPaused) poll();
+    });
+    document.getElementById("agent-kind").addEventListener("change", (e) => {
+      state.agentKind = e.target.value;
+      paint(true);
+    });
+    document.getElementById("agent-clear").addEventListener("click", async () => {
+      if (!(await uiConfirm("Clear the agent log?", "Every recorded prompt, tool call, gate block and policy event is removed. Scans are untouched."))) return;
+      try {
+        const r = await api("/api/agent/events", { method: "DELETE" });
+        events = [];
+        showToast(`Cleared ${r.deleted ?? 0} agent event(s)`, "info");
+        paint(true);
+      } catch (err) {
+        showToast(err.message || String(err), "error");
+      }
+    });
+
+    await poll();
+    agentTimer = setInterval(() => { if (!state.agentPaused) poll(); }, 2000);
+  }
+
+  async function renderScan(id) {
+    state.filter = "all";
+    state.scanWarnings = [];
+    state.evidenceData = null;
+    state.evidenceSource = "all";
+    state.evidenceUseAuth = false;
+    state.evidenceBearer = "";
+    closeES();
+    app.innerHTML = `<section class="panel"><h2>Scan</h2><div class="muted">Loading…</div></section>`;
+    try {
+      let scan = await api(`/api/scans/${id}`);
+      if (!sseViewMatches(id, "hosts")) return;
+      // Compare candidates: same domain, different run. Kept on state so later
+      // re-paints (exclusions, stop/resume) can still render the picker.
+      // Only this target's other runs can be compared; ask the server for them
+      // instead of pulling the whole estate and filtering here.
+      const all = await api(`/api/scans?domain=${encodeURIComponent(scan.domain)}`).catch(() => []);
+      if (!sseViewMatches(id, "hosts")) return;
+      state.compareOptions = (all || [])
+        .filter((s) => s.id !== scan.id && s.domain === scan.domain)
+        .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+      paintScan(scan);
+      if (!isTerminal(scan.status)) {
+        watchEvents(id, "hosts", async () => {
+          scan = await api(`/api/scans/${id}`);
+          paintScan(scan);
+        });
+      }
+    } catch (err) {
+      app.innerHTML = `<section class="panel"><h2>Scan</h2><p class="err">${esc(err.message)}</p></section>`;
+    }
+  }
+
+  async function renderURIs(id) {
+    state.urlFilter = "in_scope";
+    state.urlPage = 0;
+    closeES();
+    app.innerHTML = `<section class="panel"><h2>URI crawl</h2><div class="muted">Loading…</div></section>`;
+    try {
+      let scan = await api(`/api/scans/${id}`);
+      if (!sseViewMatches(id, "urls")) return;
+      await refreshURIs(scan);
+      if (scan.status === "crawling") {
+        watchEvents(id, "urls", async () => {
+          scan = await api(`/api/scans/${id}`);
+          await refreshURIs(scan);
+        });
+      }
+    } catch (err) {
+      app.innerHTML = `<section class="panel"><h2>URI crawl</h2><p class="err">${esc(err.message)}</p></section>`;
+    }
+  }
+
+  function paintScan(scan) {
+    state.currentScan = scan;
+    // The Parameters badge needs a separate read (see loadBadges); fire it once
+    // per scan visit, and the repaint fills the number in.
+    loadBadges(scan);
+    const liveCounts = scan.live?.counts || {};
+    const enumCounts = scan.enum?.counts || {};
+    const scope = scan.scope || {};
+    const hosts = scan.hosts || [];
+    const excluded = scan.excluded || [];
+    const inScopeAlive = hosts.filter((h) => h.status === "alive" && !h.out_of_scope).length;
+    const filtered = hosts.filter((h) => {
+      if (state.filter === "all") return true;
+      if (state.filter === "in_scope") return h.status === "alive" && !h.out_of_scope;
+      if (state.filter === "out_of_scope") return h.out_of_scope;
+      return h.status === state.filter;
+    });
+    const running = scan.status === "queued" || scan.status === "enumerating" || scan.status === "probing";
+    const canResume = (scan.status === "stopped" || scan.status === "cancelled") &&
+      scan.stopped_stage && scan.stopped_stage !== "crawling";
+    const canRescan = isTerminal(scan.status);
+    const canOpenURI = inScopeAlive > 0 && (scan.status === "done" || scan.status === "stopped" ||
+      scan.status === "cancelled" || scan.status === "error" || scan.status === "crawling");
+    const stageHint = scan.stopped_stage ? ` · stopped at ${esc(scan.stopped_stage)}` : "";
+
+    // Warnings that must survive a repaint: those recorded live from the stream, plus
+    // the persisted progress frame — so reloading a finished scan still shows the banner.
+    const scanWarnings = (state.scanWarnings || []).slice();
+    const progMsg = scan.progress?.message || "";
+    if (scan.progress?.stage === "nuclei" && /not found/i.test(progMsg) && !scanWarnings.includes(progMsg)) {
+      scanWarnings.push(progMsg);
+    }
+
+    // Determine active tab
+    const activeTab = state.scanTab || "hosts";
+
+    app.innerHTML = `
+      <section class="panel">
+        <h2>${esc(scan.domain)} ${scheduleBadge(scan)}</h2>
+        <div class="muted">status: <strong>${esc(scan.status)}</strong> · id ${esc(scan.id)}${stageHint}</div>
+        ${scheduleControl(scan)}
+        <div class="progress ${progressMode(scan.status)}"><i id="bar" style="width:${scan.progress?.pct ?? progressWidth(scan.status)}%"></i></div>
+        <div id="progress-msg" class="muted">${esc(scan.progress?.message || "")}</div>
+        ${stallNotice(scan)}
+        ${scan.error ? `<p class="err">${esc(scan.error)}</p>` : ""}
+        <div class="counts">
+          <span>unique <strong>${enumCounts.unique ?? (scan.names || []).length}</strong></span>
+          ${enumCounts.confirmed !== undefined ? `<span>confirmed <strong>${enumCounts.confirmed}</strong></span>` : ""}
+          ${enumCounts.sole !== undefined ? `<span>sole <strong>${enumCounts.sole}</strong></span>` : ""}
+          ${enumCounts.resolves !== undefined ? `<span>resolve <strong>${enumCounts.resolves}</strong>${enumCounts.not_resolves ? ` (${enumCounts.not_resolves} do not)` : ""}</span>` : ""}
+          ${enumCounts.in_scope !== undefined ? `<span>in scope <strong>${enumCounts.in_scope}</strong></span>` : ""}
+          ${enumCounts.out_of_scope ? `<span>out of scope <strong>${enumCounts.out_of_scope}</strong></span>` : ""}
+          ${enumCounts.confirmed_in_scope !== undefined ? `<span>confirmed in scope <strong>${enumCounts.confirmed_in_scope}</strong></span>` : ""}
+          ${enumCounts.sole_in_scope !== undefined ? `<span>sole in scope <strong>${enumCounts.sole_in_scope}</strong></span>` : ""}
+          ${enumCounts.dropped_unresolvable ? `<span>dropped <strong>${enumCounts.dropped_unresolvable}</strong></span>` : ""}
+          <span>alive <strong>${liveCounts.alive ?? countStatus(hosts, "alive")}</strong></span>
+          <span>in-scope <strong>${scope.alive_in_scope ?? "—"}</strong></span>
+          <span>oos alive <strong>${scope.alive_out_of_scope ?? 0}</strong></span>
+          <span>dead <strong>${liveCounts.dead ?? countStatus(hosts, "dead")}</strong></span>
+          <span>no_http <strong>${liveCounts.no_http ?? countStatus(hosts, "no_http")}</strong></span>
+          <span>dangling <strong>${liveCounts.dangling ?? countStatus(hosts, "dangling")}</strong></span>
+          <span>dns_only <strong>${liveCounts.dns_only ?? countStatus(hosts, "dns_only")}</strong></span>
+        </div>
+        <div class="actions">
+          ${canOpenURI ? `<a class="btn" href="#/scan/${esc(scan.id)}/urls">URI crawl →</a>` : ""}
+          ${running ? `<button type="button" class="secondary" id="stop-btn">Stop</button>` : ""}
+          ${canResume ? `<button type="button" id="resume-btn">Resume</button>` : ""}
+          ${canRescan ? `<button type="button" id="rescan-btn" class="secondary" title="Re-run subdomain + URI scan and merge new data">Scan again</button>` : ""}
+          <a class="btn secondary" href="/api/scans/${esc(scan.id)}/stream">Stream</a>
+          <a class="btn secondary" href="#/scan/${esc(scan.id)}/authdiff" title="Opt-in differential replay results (potential broken access control)">Auth diff</a>
+          <a class="btn secondary" href="#/scan/${esc(scan.id)}/signals" title="Passive findings — headers, cookies, DOM sinks, exposed files, API specs — plus anything the opt-in confirmation pass proved.">Signals</a>
+          <button type="button" class="secondary" id="replay-btn" title="Send verified routes and request skeletons through a local HTTP proxy you control (httpx, Burp, mitmproxy…). Loopback addresses only.">Proxy replay</button>
+          ${(state.compareOptions || []).length ? `<label class="export-picker">
+            <span class="muted">Compare…</span>
+            <select id="compare-select" aria-label="Compare with another scan of this domain">
+              <option value="">pick a run</option>
+              ${state.compareOptions.map((o) => `<option value="${esc(o.id)}">${esc(fmtTime(o.created_at))} · ${esc(o.status)}</option>`).join("")}
+            </select>
+          </label>` : ""}
+          <label class="export-picker">
+            <span class="muted">Export</span>
+            <select id="export-select" aria-label="Export scan data">
+              <option value="">Choose format…</option>
+              <option value="json">JSON</option>
+              <option value="names">Names</option>
+              <option value="alive">In-scope alive</option>
+              <option value="alive-all">All alive</option>
+              <option value="excluded">Excluded</option>
+              <option value="urls">In-scope URLs</option>
+              <option value="urls-all">All URLs</option>
+              <option value="js">In-scope JS</option>
+              <option value="routes">JS route candidates</option>
+              <option value="takeovers">Subdomain takeovers</option>
+              <option value="cnames">CNAME records</option>
+              <option value="params">All parameters</option>
+              <option value="params-wordlist">Parameter wordlist</option>
+              <option value="skeletons">Request skeletons</option>
+              <option value="openapi">OpenAPI 3.0</option>
+              <option value="postman">Postman collection (v2.1)</option>
+              <option value="routes-verified">Verified routes</option>
+              <option value="secrets">All secrets (plain text, unmasked)</option>
+              <option value="secrets-high">High-severity secrets</option>
+            </select>
+          </label>
+          ${canRescan ? `<button type="button" class="danger" id="delete-btn" title="Delete scan and all its data">Delete</button>` : ""}
+        </div>
+        ${arr(scan.warnings).length ? `<p class="muted">${arr(scan.warnings).map(esc).join(" · ")}</p>` : ""}
+        ${scanWarnings.map((w) => `<div class="scan-banner" role="alert"><span aria-hidden="true">⚠</span> ${esc(w)}</div>`).join("")}
+        ${enumDroppedNote(scan.enum?.dropped) ? `<div class="scan-banner" role="alert"><span aria-hidden="true">⚠</span> ${esc(enumDroppedNote(scan.enum?.dropped))}</div>` : ""}
+        <div class="tabs" id="scan-tabs">
+          <button type="button" data-tab="hosts" class="${activeTab === "hosts" ? "active" : ""}">Hosts <span class="badge count">${(scan.hosts || []).length}</span></button>
+          <button type="button" data-tab="params" class="${activeTab === "params" ? "active" : ""}"${scan.crawl || (scan.urls || []).length ? "" : " disabled title=\"No crawl has run, so there are no parameters yet\""}>Parameters <span class="badge count">${paramBadge(scan)}</span></button>
+          <button type="button" data-tab="secrets" class="${activeTab === "secrets" ? "active" : ""}"${scan.crawl || (scan.urls || []).length ? "" : " disabled title=\"No crawl has run, so there are no secrets yet\""}>Secrets <span class="badge count">${secretBadge(scan)}</span></button>
+          <button type="button" data-tab="tls" class="${activeTab === "tls" ? "active" : ""}">TLS</button>
+          <button type="button" data-tab="nuclei" class="${activeTab === "nuclei" ? "active" : ""}">Nuclei</button>
+          <button type="button" data-tab="auth" class="${activeTab === "auth" ? "active" : ""}" title="What authorises testing this domain: security.txt, platform scope dumps, disclose.io registry, own-site disclosure pages">Authorization</button>
+          <button type="button" data-tab="evidence" class="${activeTab === "evidence" ? "active" : ""}" title="Independent evidence: OpenAPI/Swagger operations and targeted Wayback historical URLs, with an explicit gated verifier">Evidence <span class="badge count">${state.evidenceData?.summary?.total ?? scan.evidence_count ?? 0}</span></button>
+        </div>
+        <div id="tab-content">
+          ${renderScanTab(scan, activeTab)}
+        </div>
+      </section>`;
+
+    document.getElementById("scan-tabs")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-tab]");
+      if (!btn) return;
+      state.scanTab = btn.getAttribute("data-tab");
+      // Paint first: the row tabs draw their loading line (their rows are not
+      // in the payload, §3.66), the paint runs, and ensureRows' completion
+      // repaints with the rows. Same shape as renderURIs' "Loading…" shell.
+      paintScan(scan);
+      if (state.scanTab === "params" || state.scanTab === "secrets") {
+        ensureRows(scan, state.scanTab);
+      }
+    });
+    document.getElementById("tab-content")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-sev]");
+      if (!btn) return;
+      state.nucleiSeverity = btn.getAttribute("data-sev");
+      paintScan(scan);
+    });
+    document.getElementById("tab-content")?.addEventListener("click", (e) => {
+      const methodBtn = e.target.closest("button#param-method-filter");
+      if (methodBtn) {
+        state.paramVerifiedMethods = !state.paramVerifiedMethods;
+        paintScan(scan);
+        return;
+      }
+      const btn = e.target.closest("button[data-ptype]");
+      if (!btn) return;
+      state.paramTypeFilter = btn.getAttribute("data-ptype");
+      paintScan(scan);
+    });
+    document.getElementById("tab-content")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-pgroup]");
+      if (!btn) return;
+      state.paramGroup = btn.getAttribute("data-pgroup");
+      paintScan(scan);
+    });
+    document.getElementById("tab-content")?.addEventListener("click", (e) => {
+      const groupBtn = e.target.closest("button[data-sgroup]");
+      if (groupBtn) {
+        state.secretGroup = groupBtn.getAttribute("data-sgroup") || "row";
+        paintScan(scan);
+        return;
+      }
+      const btn = e.target.closest("button[data-ssev]");
+      if (!btn) return;
+      state.secretSeverity = btn.getAttribute("data-ssev");
+      paintScan(scan);
+    });
+    document.getElementById("filters")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-f]");
+      if (!btn) return;
+      state.filter = btn.getAttribute("data-f");
+      paintScan(scan);
+    });
+    document.getElementById("export-select")?.addEventListener("change", (e) => {
+      const format = e.target.value;
+      if (!format) return;
+      window.location.href = `/api/scans/${scan.id}/export?format=${format}`;
+      showToast(`Exporting ${format}...`, "info");
+      e.target.value = "";
+    });
+    wireStopResume(scan, paintScan, "hosts");
+    // The authorization tab needs a fetch of its own (it is not part of the
+    // scan payload); cached per domain so repaints and SSE updates do not
+    // re-run the lookup.
+    if (activeTab === "auth") fillAuthPanel(scan.domain, false);
+    if (activeTab === "evidence") fillEvidencePanel(scan.id);
+    const patchSchedule = async (payload) => {
+      try {
+        const next = await api(`/api/scans/${scan.id}/schedule`, { method: "PATCH", body: JSON.stringify(payload) });
+        paintScan(next);
+        const info = scheduleInfo(next);
+        showToast(info.mins > 0
+          ? (info.paused ? `Monitoring paused (every ${info.mins}m)` : `Monitoring every ${info.mins} minute(s)`)
+          : "Monitoring cleared", "info");
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    };
+    document.getElementById("schedule-apply")?.addEventListener("click", (e) => {
+      const mins = parseInt(document.getElementById("schedule-interval")?.value || "0", 10) || 0;
+      if (mins <= 0) {
+        showToast("Enter an interval in minutes", "error");
+        return;
+      }
+      // e.currentTarget is only valid while the event is being dispatched, and
+      // the schedule is applied after an await — by then the view has been
+      // re-rendered and the button is a different element. Hold the reference.
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      patchSchedule({
+        schedule_interval_min: mins,
+        schedule_paused: false,
+        webhook_url: String(document.getElementById("schedule-webhook")?.value || "").trim(),
+      }).finally(() => { btn.disabled = false; });
+    });
+    document.getElementById("schedule-pause")?.addEventListener("click", (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      patchSchedule({ schedule_paused: !scheduleInfo(scan).paused }).finally(() => { btn.disabled = false; });
+    });
+    document.getElementById("schedule-clear")?.addEventListener("click", (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      patchSchedule({ schedule_interval_min: 0 }).finally(() => { btn.disabled = false; });
+    });
+    document.getElementById("compare-select")?.addEventListener("change", (e) => {
+      const other = e.target.value;
+      if (other) location.hash = `#/scan/${scan.id}/diff?other=${other}`;
+    });
+    document.getElementById("replay-btn")?.addEventListener("click", () => openReplayModal(scan));
+    document.getElementById("exclude-btn")?.addEventListener("click", async () => {
+      const text = document.getElementById("exclude-text")?.value || "";
+      const btn = document.getElementById("exclude-btn");
+      btn.disabled = true;
+      btn.textContent = "Applying…";
+      try {
+        const next = await api(`/api/scans/${scan.id}/exclude`, {
+          method: "POST",
+          body: JSON.stringify({ text }),
+        });
+        state.filter = "in_scope";
+        paintScan(next);
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = "Remove out of scope";
+        showToast(err.message, "error");
+      }
+    });
+    document.getElementById("clear-exclude-btn")?.addEventListener("click", async () => {
+      try {
+        const next = await api(`/api/scans/${scan.id}/exclude`, { method: "DELETE" });
+        state.filter = "all";
+        paintScan(next);
+        showToast("Exclusions cleared", "info");
+      } catch (err) { showToast(err.message, "error"); }
+    });
+  }
+
+  async function refreshURIs(scan, page = state.urlPage) {
+    state.urlPage = page;
+    // Every chip is a server-side filter: kind, route-verification state and source
+    // (config-probe / ws-discovery) are all applied in SQL before paging, so the page
+    // totals and the subdomain paging count what the chip actually selects.
+    const params = new URLSearchParams({ offset: String(page * state.urlPageSize), limit: String(state.urlPageSize), filter: state.urlFilter, q: state.urlSearch, group: "host", sort: state.urlSort });
+    state.urlPageData = await api(`/api/scans/${scan.id}/urls?${params}`);
+    paintURIs(scan, state.urlPageData);
+  }
+
+  function paintURIs(scan, pageData) {
+    const crawlCounts = scan.crawl?.counts || {};
+    const urlScope = scan.url_scope || {};
+    const hosts = scan.hosts || [];
+    const urls = pageData?.items || [];
+    const resultCount = pageData?.total ?? 0;
+    const hostExcluded = scan.excluded || [];
+    const urlExcluded = scan.url_excluded || [];
+    const inScopeAlive = hosts.filter((h) => h.status === "alive" && !h.out_of_scope).length;
+    // The API filtered server-side before paging, so no second narrowing pass here —
+    // re-filtering a page that is already filtered would silently drop rows.
+    const filteredURLs = urls;
+    const sourceFilterActive = state.urlFilter === "config-probe" || state.urlFilter === "ws-discovery";
+    const urlsByHost = new Map();
+    for (const u of filteredURLs) {
+      const host = u.host || (() => { try { return new URL(u.url).host; } catch { return "unknown host"; } })();
+      if (!urlsByHost.has(host)) urlsByHost.set(host, []);
+      urlsByHost.get(host).push(u);
+    }
+    // The API pages in host units, so the offset/limit and the total both count
+    // subdomains rather than URL rows.
+    const grouped = pageData?.group_by === "host";
+    const hostOffset = pageData?.offset ?? 0;
+    const pageHosts = urlsByHost.size;
+    const hostTotal = grouped ? (pageData.total ?? 0) : 0;
+    const lastHostPage = grouped && hostOffset + pageHosts >= hostTotal;
+    const crawling = scan.status === "crawling";
+    const unlimitedOn = scan.options?.unlimited === true;
+    const ignoreRobotsOn = scan.options?.ignore_robots === true;
+    const externalScriptsOn = scan.options?.fetch_external_scripts === true;
+    const authDiffOn = scan.options?.auth_diff === true;
+    const verifySecretsOn = scan.options?.verify_secrets === true;
+    const probeWSOn = scan.options?.probe_websockets === true;
+    const confirmSignalsOn = scan.options?.confirm_signals === true;
+    const canCrawl = inScopeAlive > 0 && (scan.status === "done" || scan.status === "error" ||
+      scan.status === "stopped" || scan.status === "cancelled");
+    const canResumeCrawl = (scan.status === "stopped" || scan.status === "cancelled") &&
+      (scan.stopped_stage === "crawling" || (urlScope.total || 0) > 0);
+    const canClear = !crawling && ((urlScope.total || 0) > 0 || urlExcluded.length > 0 || !!scan.crawl);
+    const stageHint = scan.stopped_stage ? ` · stopped at ${esc(scan.stopped_stage)}` : "";
+
+    app.innerHTML = `
+      <section class="panel">
+        <div class="actions" style="margin-bottom:0.75rem">
+          <a class="btn secondary" href="#/scan/${esc(scan.id)}">← Hosts</a>
+        </div>
+        <h2>URI crawl — ${esc(scan.domain)}</h2>
+        <div class="muted">status: <strong>${esc(scan.status)}</strong> · id ${esc(scan.id)}${scan.crawl?.mode ? ` · mode ${esc(scan.crawl.mode)}` : ""}${stageHint}</div>
+        <div class="progress ${progressMode(scan.status)}"><i id="bar" style="width:${scan.progress?.pct ?? progressWidth(scan.status)}%"></i></div>
+        <div id="progress-msg" class="muted">${esc(scan.progress?.message || "")}</div>
+        ${stallNotice(scan)}
+        ${scan.error ? `<p class="err">${esc(scan.error)}</p>` : ""}
+        <div class="counts">
+          <span>targets <strong>${inScopeAlive}</strong></span>
+          <span>urls <strong>${crawlCounts.urls ?? urlScope.total ?? 0}</strong></span>
+          <span>in-scope <strong>${urlScope.in_scope ?? urls.filter((u) => !u.out_of_scope).length}</strong></span>
+          <span>oos <strong>${urlScope.excluded_count ?? 0}</strong></span>
+          <span>js in-scope <strong>${urlScope.js_in_scope ?? 0}</strong></span>
+          <span>JS endpoints <strong>${urlScope.route_candidates ?? 0}</strong>${urlScope.route_candidate_rows && urlScope.route_candidate_rows !== urlScope.route_candidates ? ` <span class="muted">(${fmtNum(urlScope.route_candidate_rows)} sightings)</span>` : ""}</span>
+        </div>
+        <div class="scope-box crawl-box">
+          <div class="field">URI crawl (${inScopeAlive} in-scope alive host(s))</div>
+          <div class="actions" id="crawl-actions">
+            <button type="button" ${canCrawl ? "" : "disabled"} id="crawl-start">Crawl (unlimited)</button>
+            <button type="button" class="secondary${unlimitedOn ? " active" : ""}" id="crawl-unlimited" data-on="${unlimitedOn ? "1" : "0"}" title="Lift the nuclei target cap, the nuclei stage timeout and the enumeration's per-source timeout. The crawl itself is always unlimited.">Unlimited nuclei + enum: ${unlimitedOn ? "on" : "off"}</button>
+            <button type="button" class="secondary${ignoreRobotsOn ? " active" : ""}" id="crawl-ignore-robots" data-on="${ignoreRobotsOn ? "1" : "0"}" title="Fetch paths robots.txt disallows. Off by default — only turn this on for a target you are authorised to test. Saved on the scan when you start a crawl.">Ignore robots: ${ignoreRobotsOn ? "on" : "off"}</button>
+            <button type="button" class="secondary${externalScriptsOn ? " active" : ""}" id="crawl-external-scripts" data-on="${externalScriptsOn ? "1" : "0"}" title="Fetch the cross-host scripts pages reference and analyse them for routes, params and secrets. Off by default: it sends requests to hosts outside your target's scope. Saved on the scan when you start a crawl.">Third-party JS: ${externalScriptsOn ? "on" : "off"}</button>
+            <button type="button" class="secondary${authDiffOn ? " active" : ""}" id="crawl-auth-diff" data-on="${authDiffOn ? "1" : "0"}" title="After route verification, replay every verified route with the scan's auth config and a second identity — the secondary (low-priv) role when the scan has one, an unauthenticated client otherwise. Endpoints answering both identically are flagged potential_bac (admin-rated review, never auto-confirmed). Off by default.">Auth diff: ${authDiffOn ? "on" : "off"}</button>
+            <button type="button" class="secondary${verifySecretsOn ? " active" : ""}" id="crawl-verify-secrets" data-on="${verifySecretsOn ? "1" : "0"}" title="After the crawl, run safe read-only live checks against high-signal credentials found in JS (GitHub, Slack, Stripe, Google keys). Off by default — the tool never uses a found key unless you ask. Saved on the scan when you start a crawl.">Verify secrets: ${verifySecretsOn ? "on" : "off"}</button>
+            <button type="button" class="secondary${probeWSOn ? " active" : ""}" id="crawl-probe-ws" data-on="${probeWSOn ? "1" : "0"}" title="After the crawl, open the WebSocket handshake at each ws-discovery endpoint and record the verdict (connected / auth_required / refused / tls_error). No frame is ever sent. Off by default — opening a socket is active probing. Saved on the scan when you start a crawl.">Probe WS: ${probeWSOn ? "on" : "off"}</button>
+            <button type="button" class="secondary${confirmSignalsOn ? " active" : ""}" id="crawl-confirm-signals" data-on="${confirmSignalsOn ? "1" : "0"}" title="Passive signal findings are always collected from responses already fetched. This adds the active requests: each collected query parameter and a sample of alive in-scope URLs are replayed once with a harmless canary (GET only, jsscan + 8 hex chars) to confirm reflection, open redirect, CORS and cache behaviour. Capped at 40 params / 20 redirect / 1 CORS per host / 15 cache probes. Off by default.">Confirm signals: ${confirmSignalsOn ? "on" : "off"}</button>
+            <button type="button" class="secondary" id="clear-crawl-btn"${canClear ? "" : " disabled"}>Clear crawl</button>
+            ${crawling ? `<button type="button" class="secondary" id="stop-btn">Stop</button>` : ""}
+            ${canResumeCrawl ? `<button type="button" id="resume-btn">Resume</button>` : ""}
+            <span class="muted">${crawling ? "Crawling…" : (canCrawl ? "Same-host spider, no caps" : "Need in-scope alive hosts")}</span>
+          </div>
+        </div>
+        <div class="actions">
+          <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=urls">Export in-scope urls</a>
+          <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=urls-all">Export all urls</a>
+          <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=js">Export in-scope js</a>
+          <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=routes">Export JS route candidates</a>
+          <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=routes-verified">Export verified routes</a>
+          <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=params">Export all params</a>
+          <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=params-wordlist">Export param wordlist</a>
+          <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=secrets-high">Export high-severity secrets</a>
+        </div>
+        <div class="scope-box">
+          <div class="field">Out of scope from hosts page</div>
+          <p class="muted" style="margin:0.35rem 0 0.75rem">${hostExcluded.length
+            ? `${hostExcluded.length} host(s) excluded on the Hosts tab — their URLs are hidden from the in-scope list here.`
+            : "None — set host OOS on the Hosts tab first."}</p>
+          ${hostExcluded.length ? `<div style="margin:0 0 0.75rem">${hostExcluded.map(h => `<span class="tag">${esc(h)}</span>`).join(" ")}</div>` : ""}
+          <div class="counts" style="margin:0 0 0.75rem">
+            <span>urls total <strong>${urlScope.total ?? 0}</strong></span>
+            <span>in scope <strong>${urlScope.in_scope ?? 0}</strong></span>
+            <span>hidden by scope <strong>${urlScope.excluded_count ?? 0}</strong></span>
+          </div>
+          <label class="field">Extra URI / host exclusions
+            <textarea id="url-exclude-text" rows="5" placeholder="Full URLs or bare hostnames, one per line&#10;https://app.example.com/logout&#10;old.example.com">${esc(arr(urlExcluded).join("\n"))}</textarea>
+          </label>
+          <div class="actions">
+            <button type="button" class="secondary" id="url-exclude-btn">Remove out of scope</button>
+            <button type="button" class="secondary" id="clear-url-exclude-btn"${urlExcluded.length ? "" : " disabled"}>Clear URI exclusions</button>
+            <span class="muted">${urlExcluded.length ? `${urlExcluded.length} extra URI exclusion(s)` : "Host OOS above is already applied; a bare hostname works here too"}</span>
+          </div>
+        </div>
+        <div class="filters" id="url-filters">
+          ${["in_scope", "out_of_scope", "all", "page", "js", "other", "route", "verified", "unverified", "config-probe", "ws-discovery"].map((f) =>
+            `<button type="button" data-uf="${f}" class="${state.urlFilter === f ? "active" : ""}">${f === "route" ? "JS route candidates" : (f === "verified" ? "Verified routes" : (f === "unverified" ? "Unverified routes" : (f === "config-probe" ? "Config probes" : (f === "ws-discovery" ? "WS / realtime" : f))))}</button>`
+          ).join("")}
+        </div>
+        ${sourceFilterActive ? `<p class="muted">Source filter — ${state.urlFilter === "config-probe" ? "paths the crawl probed from its built-in config list" : "WebSocket / EventSource endpoints found in scripts"}, filtered on the server before paging.</p>` : ""}
+        <div class="filters" id="url-sort">
+          <span class="muted" style="align-self: center;">Sort</span>
+          ${[["count_desc", "Most URIs"], ["count_asc", "Fewest URIs"]].map(([key, label]) =>
+            `<button type="button" data-usort="${key}" class="${state.urlSort === key ? "active" : ""}">${label}</button>`
+          ).join("")}
+        </div>
+        ${state.urlFilter === "route" || (crawlCounts.route ?? 0) > 0 ? `<p class="muted">JS route candidates are unverified strings extracted from in-scope scripts. Relative paths stay unresolved; the source column identifies the script. Review scope and API base before testing.</p>` : ""}
+        <form class="uri-search" id="url-search-form">
+          <input type="search" name="q" value="${esc(state.urlSearch)}" placeholder="Search URI, host, or title" />
+          <button type="submit" class="secondary">Search</button>
+        </form>
+        <div class="uri-groups">
+          ${urlsByHost.size ? [...urlsByHost].map(([host, hostURLs], idx) => `
+            <details class="uri-host"${idx === 0 ? " open" : ""}><summary><strong>${esc(host)}</strong><span class="muted">${hostURLs.length} URI${hostURLs.length === 1 ? "" : "s"}</span></summary>
+              <div style="overflow:auto"><table><thead><tr><th>URI</th><th>kind</th><th class="hide-sm">status / method</th><th class="hide-sm">source</th><th class="hide-sm">verified</th><th class="hide-sm">parent</th><th class="hide-sm">body hash</th><th class="hide-sm">type / title</th><th></th></tr></thead><tbody>
+                ${hostURLs.map((u) => `<tr class="${u.out_of_scope ? "oos" : ""}"><td>${u.unverified ? `<code>${esc(u.url)}</code>` : `<a class="url" href="${esc(u.url)}" target="_blank" rel="noopener">${esc(u.url)}</a>`}</td><td>${u.unverified ? "route candidate · unverified" : esc(u.kind)}</td><td class="hide-sm">${u.method || u.status_code ? esc(u.method || String(u.status_code)) : ""}</td><td class="hide-sm">${esc(u.source || "")}${u.ws_status ? ` <span class="badge ${u.ws_status === "connected" ? "ok" : (u.ws_status === "auth_required" ? "warn" : "danger")}" title="WebSocket handshake verdict">${esc(u.ws_status)}</span>` : ""}</td><td class="hide-sm">${u.unverified ? "<span class='badge warn'>unverified</span>" : "<span class='badge ok'>verified</span>"}</td><td class="hide-sm">${esc(u.parent_url || "")}</td><td class="hide-sm"><code>${esc(u.body_hash ? u.body_hash.substring(0, 16) + "…" : "")}</code></td><td class="hide-sm">${esc(u.candidate_type || u.title || "")}</td><td class="curl-col"><button type="button" class="secondary replay-url" data-scan="${esc(scan.id)}" data-url="${esc(u.url)}" title="Send just this URI through the proxy saved in the replay dialog (Shift-click to open the dialog aimed at this URI only)">Replay ↗</button></td></tr>`).join("")}
+              </tbody></table></div>
+            </details>`).join("") : `<p class="muted">${urls.length ? "No URLs in this filter" : "No crawl results yet — start the crawl above"}</p>`}
+        </div>
+        <div class="uri-pagination" id="url-pagination">
+          <span class="muted">${grouped
+            ? `Showing subdomains ${hostOffset + 1}–${hostOffset + pageHosts} of ${hostTotal} · ${urls.length} URL(s) on this page · sorted by ${({ count_desc: "most URIs", count_asc: "fewest URIs" }[state.urlSort] || "most URIs")}`
+            : (resultCount ? `Showing ${pageData.offset + 1}–${Math.min(pageData.offset + urls.length, resultCount)} of ${resultCount}` : "No matching URIs")}</span>
+          <div class="actions">
+            <span class="muted">Subdomains per page</span>
+            <div class="filters" style="margin:0">
+              ${[10, 20, 50, 100, 200, 500, 1000].map((n) =>
+                `<button type="button" data-psize="${n}" class="${state.urlPageSize === n ? "active" : ""}">${n}</button>`
+              ).join("")}
+            </div>
+            <button type="button" class="secondary" data-page="prev" ${state.urlPage <= 0 ? "disabled" : ""}>Previous</button>
+            <button type="button" class="secondary" data-page="next" ${grouped ? (lastHostPage ? "disabled" : "") : (pageData.offset + urls.length >= resultCount ? "disabled" : "")}>Next</button>
+          </div>
+        </div>
+      </section>`;
+
+    document.getElementById("url-filters")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-uf]");
+      if (!btn) return;
+      state.urlFilter = btn.getAttribute("data-uf");
+      refreshURIs(scan, 0);
+    });
+    document.getElementById("url-sort")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-usort]");
+      if (!btn) return;
+      state.urlSort = btn.getAttribute("data-usort");
+      // Reordering invalidates the current offset, so go back to the first page.
+      refreshURIs(scan, 0);
+    });
+    // Debounced live search: repaint keeps focus + caret so typing never jumps.
+    clearTimeout(state.searchTimer);
+    const searchInputEl = document.querySelector("#url-search-form input[name=q]");
+    searchInputEl?.addEventListener("input", () => {
+      clearTimeout(state.searchTimer);
+      state.searchTimer = setTimeout(() => {
+        state.urlSearch = searchInputEl.value.trim();
+        state.refocusSearch = true;
+        refreshURIs(scan, 0);
+      }, 300);
+    });
+    document.getElementById("url-search-form")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      clearTimeout(state.searchTimer);
+      state.urlSearch = String(new FormData(e.currentTarget).get("q") || "").trim();
+      refreshURIs(scan, 0);
+    });
+    document.getElementById("url-pagination")?.addEventListener("click", (e) => {
+      const size = e.target.closest("button[data-psize]");
+      if (size) {
+        state.urlPageSize = parseInt(size.getAttribute("data-psize"), 10) || 100;
+        refreshURIs(scan, 0);
+        return;
+      }
+      const btn = e.target.closest("button[data-page]");
+      if (!btn || btn.disabled) return;
+      refreshURIs(scan, state.urlPage + (btn.dataset.page === "next" ? 1 : -1));
+    });
+    wireStopResume(scan, (next) => refreshURIs(next), "urls");
+    document.getElementById("clear-crawl-btn")?.addEventListener("click", async () => {
+      if (!(await uiConfirm("Clear crawl data?", "All crawled URLs, route candidates and URI exclusions for this scan are removed."))) return;
+      try {
+        const next = await api(`/api/scans/${scan.id}/crawl`, { method: "DELETE" });
+        state.urlFilter = "in_scope";
+        await refreshURIs(next, 0);
+        showToast("Crawl data cleared", "info");
+      } catch (err) { showToast(err.message, "error"); }
+    });
+    document.getElementById("url-exclude-btn")?.addEventListener("click", async () => {
+      const text = document.getElementById("url-exclude-text")?.value || "";
+      const btn = document.getElementById("url-exclude-btn");
+      btn.disabled = true;
+      btn.textContent = "Applying…";
+      try {
+        const next = await api(`/api/scans/${scan.id}/exclude-urls`, {
+          method: "POST",
+          body: JSON.stringify({ text }),
+        });
+        state.urlFilter = "in_scope";
+        await refreshURIs(next, 0);
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = "Remove out of scope";
+        showToast(err.message, "error");
+      }
+    });
+    document.getElementById("clear-url-exclude-btn")?.addEventListener("click", async () => {
+      try {
+        const next = await api(`/api/scans/${scan.id}/exclude-urls`, { method: "DELETE" });
+        state.urlFilter = "in_scope";
+        await refreshURIs(next, 0);
+        showToast("URI exclusions cleared", "info");
+      } catch (err) { showToast(err.message, "error"); }
+    });
+    if (state.refocusSearch) {
+      state.refocusSearch = false;
+      const si = document.querySelector("#url-search-form input[name=q]");
+      if (si) { si.focus(); si.setSelectionRange(si.value.length, si.value.length); }
+    }
+    const wireCrawlToggle = (id, label) => {
+      document.getElementById(id)?.addEventListener("click", (e) => {
+        const el = e.currentTarget;
+        const on = el.getAttribute("data-on") !== "1";
+        el.setAttribute("data-on", on ? "1" : "0");
+        el.textContent = `${label}: ${on ? "on" : "off"}`;
+        el.classList.toggle("active", on);
+      });
+    };
+    wireCrawlToggle("crawl-unlimited", "Unlimited");
+    wireCrawlToggle("crawl-ignore-robots", "Ignore robots");
+    wireCrawlToggle("crawl-external-scripts", "Third-party JS");
+    wireCrawlToggle("crawl-auth-diff", "Auth diff");
+    wireCrawlToggle("crawl-verify-secrets", "Verify secrets");
+    wireCrawlToggle("crawl-probe-ws", "Probe WS");
+    wireCrawlToggle("crawl-confirm-signals", "Confirm signals");
+    document.getElementById("crawl-start")?.addEventListener("click", async () => {
+      try {
+        await api(`/api/scans/${scan.id}/crawl`, {
+          method: "POST",
+          body: JSON.stringify({
+            unlimited: document.getElementById("crawl-unlimited")?.getAttribute("data-on") === "1",
+            ignore_robots: document.getElementById("crawl-ignore-robots")?.getAttribute("data-on") === "1",
+            fetch_external_scripts: document.getElementById("crawl-external-scripts")?.getAttribute("data-on") === "1",
+            auth_diff: document.getElementById("crawl-auth-diff")?.getAttribute("data-on") === "1",
+            verify_secrets: document.getElementById("crawl-verify-secrets")?.getAttribute("data-on") === "1",
+            probe_websockets: document.getElementById("crawl-probe-ws")?.getAttribute("data-on") === "1",
+            confirm_signals: document.getElementById("crawl-confirm-signals")?.getAttribute("data-on") === "1",
+          }),
+        });
+        state.urlFilter = "in_scope";
+        watchEvents(scan.id, "urls", async () => {
+          const next = await api(`/api/scans/${scan.id}`);
+          await refreshURIs(next, 0);
+        });
+        const next = await api(`/api/scans/${scan.id}`);
+        await refreshURIs(next, 0);
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+  }
+
+  function wireStopResume(scan, paint, sseView) {
+    document.getElementById("stop-btn")?.addEventListener("click", async () => {
+      try {
+        await api(`/api/scans/${scan.id}/stop`, { method: "POST", body: "{}" });
+        const next = await api(`/api/scans/${scan.id}`);
+        paint(next);
+      } catch (err) { showToast(err.message, "error"); }
+    });
+    document.getElementById("resume-btn")?.addEventListener("click", async () => {
+      try {
+        await api(`/api/scans/${scan.id}/resume`, { method: "POST", body: "{}" });
+        watchEvents(scan.id, sseView, async () => {
+          const next = await api(`/api/scans/${scan.id}`);
+          paint(next);
+        });
+        const next = await api(`/api/scans/${scan.id}`);
+        paint(next);
+      } catch (err) { showToast(err.message, "error"); }
+    });
+    document.getElementById("rescan-btn")?.addEventListener("click", async () => {
+      const btn = document.getElementById("rescan-btn");
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Rescanning…";
+      }
+      try {
+        await api(`/api/scans/${scan.id}/rescan`, { method: "POST", body: "{}" });
+        watchEvents(scan.id, "hosts", async () => {
+          const next = await api(`/api/scans/${scan.id}`);
+          paint(next);
+        });
+        const next = await api(`/api/scans/${scan.id}`);
+        paint(next);
+      } catch (err) {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Scan again";
+        }
+        showToast(err.message, "error");
+      }
+    });
+    document.getElementById("delete-btn")?.addEventListener("click", async () => {
+      if (!(await uiConfirm("Delete this scan?", "Every host, URL, secret and finding stored for this run is removed permanently."))) return;
+      try {
+        await api(`/api/scans/${scan.id}`, { method: "DELETE" });
+        showToast("Scan deleted", "info");
+        location.hash = "#/history";
+      } catch (err) { showToast(err.message, "error"); }
+    });
+  }
+
+  function watchEvents(id, view, onUpdate) {
+    closeES();
+    const es = new EventSource(`/api/scans/${id}/events`);
+    state.es = es;
+    // A progress event is not a reason to re-read the scan: the crawl emits one
+    // every few scripts, and each refresh is the full scan payload plus (on the
+    // URI page) a paged URL query. Re-reading on every frame held the store's
+    // single connection against the crawl's own writer — the dashboard went
+    // unresponsive while a scan ran. Coalesce to one refresh per window, never
+    // overlapping, and always refresh once when a terminal frame arrives.
+    let inFlight = false;
+    let queued = false;
+    let lastRefresh = 0;
+    const REFRESH_MIN_MS = 4000;
+    let refreshTimer = null;
+    const runRefresh = async () => {
+      if (!sseViewMatches(id, view)) return;
+      if (inFlight) { queued = true; return; }
+      inFlight = true;
+      try { await onUpdate(); } finally {
+        inFlight = false;
+        lastRefresh = Date.now();
+        if (queued) { queued = false; scheduleRefresh(); }
+      }
+    };
+    const scheduleRefresh = () => {
+      const wait = REFRESH_MIN_MS - (Date.now() - lastRefresh);
+      if (wait <= 0) { runRefresh(); return; }
+      if (refreshTimer) return;
+      refreshTimer = setTimeout(() => { refreshTimer = null; runRefresh(); }, wait);
+    };
+    const cancelRefresh = () => {
+      if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = null; }
+    };
+    es.onmessage = async (msg) => {
+      try {
+        const ev = JSON.parse(msg.data);
+        if (sseViewMatches(id, view)) {
+          const bar = document.getElementById("bar");
+          const pm = document.getElementById("progress-msg");
+          if (bar && typeof ev.pct === "number") {
+            bar.style.width = `${ev.pct}%`;
+            bar.parentElement.className = `progress ${progressMode(ev.stage)}`;
+          }
+          if (pm) pm.textContent = ev.message || "";
+        }
+        if (ev.stage === "nuclei" && /not found/i.test(String(ev.message || ""))) {
+          // A skipped nuclei pass is a warning, not progress: record it so the banner
+          // is re-rendered on every repaint instead of vanishing with the toast.
+          if (sseViewMatches(id, view)) addScanWarning(ev.message);
+        }
+        if (ev.done) {
+          cancelRefresh();
+          closeES();
+          // A terminal frame is the one refresh that must not wait.
+          if (sseViewMatches(id, view)) await onUpdate();
+        } else if (ev.stage === "crawling" && String(ev.message || "").startsWith("JS route candidates:")) {
+          // Route candidates change the URL listing, never the host list — the
+          // scan page's host table is fixed once the live stage has run, so it
+          // has nothing to re-read here.
+          if (view !== "hosts") scheduleRefresh();
+        } else if ((ev.stage === "nuclei" || ev.stage === "authdiff" || ev.stage === "verifying_secrets") &&
+          (ev.pct >= 95 || /(complete|completed|done|finished)/i.test(String(ev.message || "")))) {
+          // Post-crawl stages flip the dashboard from "crawling" to findings; refresh
+          // at their milestones instead of waiting for the terminal event.
+          scheduleRefresh();
+        } else if ((ev.stage === "probing" || ev.stage === "crawling") && ev.pct >= 95) {
+          scheduleRefresh();
+        }
+      } catch (_) { /* ignore */ }
+    };
+  }
+
+  function closeES() {
+    if (state.es) {
+      state.es.close();
+      state.es = null;
+    }
+  }
+
+  function progressWidth(status) {
+    switch (status) {
+      case "queued": return 2;
+      case "enumerating": return 35;
+      case "probing": return 70;
+      case "crawling": return 85;
+      case "stopped":
+      case "cancelled":
+      case "done":
+      case "error": return 100;
+      default: return 5;
+    }
+  }
+
+  function progressMode(status) {
+    return ["queued", "enumerating", "probing", "crawling"].includes(status) ? `active ${status}` : "";
+  }
+
+  function isTerminal(status) {
+    return status === "done" || status === "error" || status === "cancelled" || status === "stopped";
+  }
+
+  function countStatus(hosts, status) {
+    return hosts.filter((h) => h.status === status).length;
+  }
+
+  async function api(path, opts = {}) {
+    const { headers, ...rest } = opts;
+    const res = await fetch(path, {
+      ...rest,
+      headers: { "Content-Type": "application/json", ...(headers || {}) },
+    });
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+    if (!res.ok) {
+      const msg = (data && data.error) || res.statusText || "request failed";
+      throw new Error(msg);
+    }
+    return data;
+  }
+
+  const MULTI_LABEL_SUFFIXES = ["co.uk", "gov.uk", "ac.uk", "org.uk", "me.uk", "co.in", "co.jp", "com.au", "net.au", "org.au", "co.nz", "co.za", "com.br", "com.mx", "com.ar", "com.tr", "co.kr", "or.kr", "co.id", "com.sg", "com.hk", "co.th", "com.ph", "com.my"];
+
+  function looksLikeSubdomain(value) {
+    const labels = String(value || "").trim().toLowerCase().split(".");
+    if (labels.length <= 2) return false;
+    const suffix = labels[labels.length - 2] + "." + labels[labels.length - 1];
+    if (MULTI_LABEL_SUFFIXES.includes(suffix)) return labels.length > 3;
+    return true;
+  }
+
+  // A payload field can be null rather than absent: Go's nil slice marshals as JSON null,
+  // and rows written by an older build still carry it. A view must survive that — the scan
+  // page once died on `Cannot read properties of null (reading 'join')` because one reader
+  // trusted a certificate's key usage to be an array.
+  function arr(v) {
+    return Array.isArray(v) ? v : [];
+  }
+
+  function esc(s) {
+    return String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function fmtTime(s) {
+    try { return new Date(s).toLocaleString(); } catch { return s; }
+  }
+
+  // Short clock stamp for log rows (same-day events read best as HH:MM:SS).
+  function fmtClock(s) {
+    try { return new Date(s).toLocaleTimeString([], { hour12: false }); } catch { return String(s); }
+  }
+
+  // Animated counters: ease each stat from 0 to its target so the strip feels alive
+  // on load. Skipped entirely under prefers-reduced-motion.
+  function countUpStats(root) {
+    root.querySelectorAll("[data-count]").forEach((el) => {
+      const target = parseInt(el.getAttribute("data-count") || "0", 10) || 0;
+      if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        el.textContent = fmtNum(target);
+        return;
+      }
+      const t0 = performance.now();
+      const dur = 750;
+      const tick = (t) => {
+        const p = Math.min(1, (t - t0) / dur);
+        const eased = 1 - Math.pow(1 - p, 3);
+        el.textContent = fmtNum(Math.round(target * eased));
+        if (p < 1) requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    });
+  }
+
+  // ---- Proxy replay modal -------------------------------------------------
+  // Replaces the earlier prompt()/confirm() pair: native dialogs are unstyled,
+  // unreadable in dark mode and impossible to cancel cleanly.
+  let replayModalEl = null;
+
+  const REPLAY_PROXY_KEY = "replayProxyUrl";
+  const REPLAY_PROXY_DEFAULT = "http://127.0.0.1:8081";
+
+  function closeReplayModal() {
+    if (replayModalEl) {
+      replayModalEl.remove();
+      replayModalEl = null;
+    }
+  }
+
+  // openReplayModal renders the replay dialog. With no `target` it replays the whole scan
+  // (the scan page's button); with a target it replays one row — that is what a Shift-click
+  // on a row's Replay button opens, so a single endpoint can be aimed at a proxy without
+  // firing blindly.
+  function openReplayModal(scan, target = null) {
+    closeReplayModal();
+    const savedProxy = localStorage.getItem(REPLAY_PROXY_KEY) || REPLAY_PROXY_DEFAULT;
+    const wrap = document.createElement("div");
+    wrap.className = "modal-backdrop";
+    wrap.innerHTML = `
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="replay-title">
+        <h3 id="replay-title">${target ? "Replay one request" : "Proxy replay"}</h3>
+        <p class="muted">${target
+          ? "Sends just the request below through a proxy you control. Only loopback addresses (127.0.0.1 / ::1) are accepted."
+          : "Sends this scan's verified routes and request skeletons through a proxy you control. Only loopback addresses (127.0.0.1 / ::1) are accepted — the scanner does not hand collected requests to a remote collector."}</p>
+        ${target && target.label ? `<p><code>${esc(target.label)}</code></p>` : ""}
+        <label class="field">Proxy URL
+          <input type="text" id="replay-proxy" value="${esc(savedProxy)}" spellcheck="false" autocomplete="off" />
+        </label>
+        <div class="actions" style="margin-top:1rem">
+          <button type="button" class="secondary" id="replay-save" title="Remember this proxy URL for the row-level Replay buttons, without replaying anything now">Save Proxy URL</button>
+          <button type="button" class="secondary" id="replay-cancel">Cancel</button>
+          <button type="button" id="replay-run">${target ? "Replay this request" : "Replay"}</button>
+        </div>
+      </div>`;
+    document.body.appendChild(wrap);
+    replayModalEl = wrap;
+
+    wrap.addEventListener("click", (e) => { if (e.target === wrap) closeReplayModal(); });
+    wrap.querySelector("#replay-cancel")?.addEventListener("click", closeReplayModal);
+    wrap.querySelector("#replay-save")?.addEventListener("click", () => {
+      const proxy = String(wrap.querySelector("#replay-proxy")?.value || "").trim();
+      if (!proxy) {
+        showToast("Proxy URL is required", "error");
+        return;
+      }
+      localStorage.setItem(REPLAY_PROXY_KEY, proxy);
+      closeReplayModal();
+      showToast("Proxy URL saved", "ok");
+    });
+    wrap.querySelector("#replay-run")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const proxy = String(wrap.querySelector("#replay-proxy")?.value || "").trim();
+      if (!proxy) {
+        showToast("Proxy URL is required", "error");
+        return;
+      }
+      localStorage.setItem(REPLAY_PROXY_KEY, proxy);
+      btn.disabled = true;
+      btn.textContent = "Replaying…";
+      try {
+        // only_verified is gone: the replay pass always sends the scan's verified routes
+        // plus its request skeletons, and row-level targets are exactly the clicked row.
+        const res = await api(`/api/scans/${scan.id}/replay`, {
+          method: "POST",
+          body: JSON.stringify(target ? { proxy_url: proxy, ...target.payload } : { proxy_url: proxy }),
+        });
+        const errCount = (res.errors || []).length;
+        // A replay that sent nothing must say why: the rows that carry no
+        // request context have no endpoint to send, and an operator who sees
+        // "0 sent" deserves to know that is the reason and not a failure.
+        const skipped = res.skipped_reason
+          ? `, ${res.skipped_reason}`
+          : (res.skipped ? `, ${res.skipped} row(s) not replayable` : "");
+        const capped = res.capped ? " (capped)" : "";
+        showToast(`Replay through local proxy: ${res.sent ?? 0} sent${skipped}${errCount ? `, ${errCount} error(s)` : ""}${capped}`,
+          errCount ? "error" : "ok");
+        closeReplayModal();
+      } catch (err) {
+        showToast(err.message, "error");
+        btn.disabled = false;
+        btn.textContent = target ? "Replay this request" : "Replay";
+      }
+    });
+    wrap.querySelector("#replay-proxy")?.focus();
+  }
+
+  // ---- Schedule badge & controls -----------------------------------------
+  // A monitor is a scan with an interval. The badge is deliberately tiny: it sits in a
+  // heading, not in a panel of its own, and it also renders from the compact history rows
+  // (which carry the two schedule fields rather than the whole options object).
+  function scheduleInfo(scan) {
+    const opts = scan?.options || {};
+    const mins = Number(opts.schedule_interval_min ?? scan?.schedule_interval_min ?? 0);
+    const paused = Boolean(opts.schedule_paused ?? scan?.schedule_paused ?? false);
+    const webhook = String(opts.webhook_url ?? "");
+    return { mins, paused, webhook };
+  }
+
+  function scheduleBadge(scan) {
+    const { mins, paused } = scheduleInfo(scan);
+    if (!(mins > 0)) return "";
+    if (paused) {
+      return `<span class="badge schedule paused" title="Monitoring paused — the interval and history are kept, nothing fires until you resume">⏸ Paused</span>`;
+    }
+    return `<span class="badge schedule" title="A fresh scan runs every ${mins} minute(s); a webhook alert fires when a run adds hosts, secrets, nuclei findings or changed JS">⏱ Every ${mins}m</span>`;
+  }
+
+  // scheduleControl renders the monitor editor on the scan page: set/update the interval,
+  // pause or resume, and clear it. All three post to PATCH /api/scans/{id}/schedule.
+  function scheduleControl(scan) {
+    const { mins, paused, webhook } = scheduleInfo(scan);
+    return `<div class="actions schedule-control" id="schedule-actions" data-scan="${esc(scan.id)}">
+      <span class="muted">Monitor</span>
+      <input type="number" id="schedule-interval" min="1" placeholder="minutes" value="${mins > 0 ? mins : ""}" aria-label="Schedule interval in minutes" />
+      <button type="button" class="secondary" id="schedule-apply">${mins > 0 ? "Update" : "Schedule"}</button>
+      ${mins > 0 ? `<button type="button" class="secondary" id="schedule-pause">${paused ? "Resume" : "Pause"}</button>
+      <button type="button" class="secondary" id="schedule-clear">Clear</button>` : ""}
+      <input type="text" id="schedule-webhook" placeholder="webhook URL (optional)" value="${esc(webhook)}" aria-label="Webhook URL for diff alerts" />
+    </div>`;
+  }
+
+  // ---- cURL skeletons -----------------------------------------------------
+  // Mirrors the server-side body-shape rendering: keys real, values empty.
+  function parseShapeInto(shape, out) {
+    const body = String(shape || "").slice(1, -1);
+    let i = 0;
+    while (i < body.length) {
+      const start = i;
+      while (i < body.length && !":,{".includes(body[i])) i++;
+      const key = body.slice(start, i).trim();
+      if (!key) { i++; continue; }
+      if (body[i] === ":") i++;
+      if (body[i] === "{") {
+        let depth = 0;
+        const subStart = i;
+        while (i < body.length) {
+          if (body[i] === "{") depth++;
+          else if (body[i] === "}") depth--;
+          i++;
+          if (depth === 0) break;
+        }
+        const sub = {};
+        parseShapeInto(body.slice(subStart, i), sub);
+        out[key] = sub;
+      } else {
+        out[key] = "";
+        while (i < body.length && body[i] !== ",") i++;
+      }
+      while (i < body.length && body[i] === ",") i++;
+    }
+    return out;
+  }
+
+  function shapeStub(shape) {
+    const s = String(shape || "").trim();
+    if (!s.startsWith("{")) return "{}";
+    try { return JSON.stringify(parseShapeInto(s, {})); } catch { return "{}"; }
+  }
+
+  // methodFor picks a verb a copied request can actually carry. An unknown method ("?" or
+  // empty) is the common case for skeletons extracted without an enclosing call site, and
+  // "curl -X ?" or "? /path HTTP/1.1" is worse than a guess: a shape with a body implies
+  // POST, anything else is a safe GET.
+  function methodFor(p) {
+    const raw = String(p.http_method || "").trim().toUpperCase();
+    if (raw && raw !== "?") return raw;
+    const hasBody = String(p.body_shape || "").trim() !== "";
+    return hasBody ? "POST" : "GET";
+  }
+
+  function curlFor(p) {
+    const method = methodFor(p);
+    let target = String(p.endpoint || "").trim();
+    if (target && !/^https?:\/\//i.test(target)) {
+      target = `https://${p.host || "TARGET"}${target.startsWith("/") ? "" : "/"}${target}`;
+    }
+    if (!target) target = p.source_url || `https://${p.host || "TARGET"}/`;
+    const parts = [
+      `curl -X ${method} '${target}'`,
+      "-H 'User-Agent: jsscan/1.0 (authorized security assessment)'",
+    ];
+    if (p.param_type === "graphql") {
+      parts.push("-H 'Content-Type: application/json'", `--data '{"query":"","variables":{}}'`);
+    } else if (p.param_type === "body_json") {
+      parts.push("-H 'Content-Type: application/json'", `--data '${shapeStub(p.body_shape)}'`);
+    }
+    return parts.join(" ");
+  }
+
+  // rawHTTP renders the same request as a protocol-level block, for pasting into a proxy
+  // or a repeater rather than a shell.
+  function rawHTTP(p) {
+    const method = methodFor(p);
+    let target = String(p.endpoint || "").trim();
+    if (!target) target = p.source_url || "/";
+    let origin = "TARGET";
+    let path = target;
+    try {
+      const u = new URL(/^https?:\/\//i.test(target) ? target : `https://${p.host || "TARGET"}${target.startsWith("/") ? "" : "/"}${target}`);
+      origin = u.host;
+      path = `${u.pathname}${u.search}`;
+    } catch { /* keep the raw target */ }
+    const lines = [`${method} ${path} HTTP/1.1`, `Host: ${origin}`,
+      "User-Agent: jsscan/1.0 (authorized security assessment)"];
+    const bodyJSON = p.param_type === "body_json" ? shapeStub(p.body_shape) : "";
+    if (p.param_type === "graphql") {
+      lines.push("Content-Type: application/json");
+      const gql = `{"query":"","variables":{}}`;
+      lines.push(`Content-Length: ${gql.length}`, "", gql);
+      return lines.join("\n");
+    }
+    if (bodyJSON && method !== "GET") {
+      lines.push("Content-Type: application/json");
+      lines.push(`Content-Length: ${bodyJSON.length}`, "", bodyJSON);
+    }
+    return lines.join("\n");
+  }
+
+  // replayThroughProxy posts one targeted replay — a single skeleton or URL — through the
+  // proxy saved in the replay modal, so a row can be sent to Burp/httpx without opening
+  // the modal again. The server still enforces loopback-only.
+  async function replayThroughProxy(scanID, payload, btn) {
+    const proxy = localStorage.getItem(REPLAY_PROXY_KEY) || REPLAY_PROXY_DEFAULT;
+    const label = btn ? btn.textContent : "";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Sending…";
+    }
+    try {
+      // only_verified is gone: the replay pass always sends the scan's verified routes
+      // plus its request skeletons, and row-level targets are exactly the clicked row.
+      const res = await api(`/api/scans/${scanID}/replay`, {
+        method: "POST",
+        body: JSON.stringify({ proxy_url: proxy, ...payload }),
+      });
+      const errCount = (res.errors || []).length;
+      // A replay that sent nothing must say why: the rows that carry no
+      // request context have no endpoint to send, and an operator who sees
+      // "Sent 0" deserves to know that is the reason and not a failure.
+      const skipped = res.skipped_reason
+        ? `, ${res.skipped_reason}`
+        : (res.skipped ? `, ${res.skipped} row(s) not replayable` : "");
+      const capped = res.capped ? " (capped)" : "";
+      showToast(`Sent ${res.sent ?? 0} to ${proxy}${skipped}${errCount ? `, ${errCount} error(s)` : ""}${capped}`,
+        errCount ? "error" : "ok");
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = label;
+      }
+    }
+  }
+
+  // rowActions builds the per-row request actions for anything that can be described as a
+  // method + absolute endpoint (parameter rows and auth-diff rows alike). `p.skeleton` is
+  // optional: when it is absent the replay payload falls back to the endpoint URL.
+  function rowActions(scanID, p) {
+    return `<button type="button" class="secondary copy-curl" data-curl="${esc(curlFor(p))}" title="Copy a ready-to-run curl command">Copy cURL</button>
+      <button type="button" class="secondary copy-raw" data-raw="${esc(rawHTTP(p))}" title="Copy the raw HTTP request">Copy Raw HTTP</button>
+      <button type="button" class="secondary replay-one" data-scan="${esc(scanID)}" data-skeleton="${esc(p.skeleton || "")}" data-endpoint="${esc(p.endpoint || "")}" title="Send just this request through the proxy saved in the replay dialog (Shift-click to open the dialog aimed at this row only)">Replay ↗</button>`;
+  }
+
+  function paramRowActions(scan, p) {
+    return rowActions(scan.id, p);
+  }
+
+  // ---- Scan diff ---------------------------------------------------------
+  // A diff of two large runs can carry thousands of rows per table; rendering them all at
+  // once freezes the tab. Each section renders the first DIFF_ROW_CAP rows and keeps the
+  // remainder in memory behind a "Show all" button, so the cap costs nothing until asked.
+  const DIFF_ROW_CAP = 250;
+  const diffRegistry = new Map();
+  let diffRegistrySeq = 0;
+
+  function diffTable(rows, cols) {
+    return `<div style="overflow:auto"><table><thead><tr>${cols.map((c) => `<th>${c.h}</th>`).join("")}</tr></thead>
+      <tbody>${rows.map((r) => `<tr>${cols.map((c) => `<td${c.cls ? ` class="${c.cls}"` : ""}>${c.v(r)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+  }
+
+  function diffSection(title, rows, cols) {
+    if (!rows || !rows.length) return "";
+    const shown = rows.slice(0, DIFF_ROW_CAP);
+    const rest = rows.length - shown.length;
+    const key = `diff${++diffRegistrySeq}`;
+    if (rest > 0) diffRegistry.set(key, { rows, cols });
+    return `<details class="param-section" open>
+      <summary><strong>${title}</strong> <span class="muted">(${rows.length})</span></summary>
+      <div style="margin-top:0.5rem">
+        <div class="diff-rows" id="${key}">${diffTable(shown, cols)}</div>
+        ${rest > 0 ? `<div class="actions diff-more">
+          <button type="button" class="secondary diff-show-all" data-diff-key="${key}">Show all (${rest} remaining)</button>
+          <span class="muted">First ${DIFF_ROW_CAP} of ${rows.length} rows rendered to keep the page responsive</span>
+        </div>` : ""}
+      </div>
+    </details>`;
+  }
+
+  async function renderDiff(id, otherId) {
+    state.diffOtherId = otherId || null;
+    diffRegistry.clear();
+    diffRegistrySeq = 0;
+    closeES();
+    if (!otherId) {
+      app.innerHTML = `<section class="panel"><h2>Scan diff</h2>
+        <p class="err">No comparison run selected.</p>
+        <p class="muted">Pick a run from the “Compare…” dropdown on the scan page, or select exactly two scans in History and press “Compare (2)”.</p>
+        <a class="btn secondary" href="#/scan/${esc(id)}">← Back to scan</a></section>`;
+      return;
+    }
+    app.innerHTML = `<section class="panel"><h2>Scan diff</h2><div class="muted">Loading…</div></section>`;
+    try {
+      const [diff, scan, findingsRes] = await Promise.all([
+        api(`/api/scans/${id}/diff?other=${encodeURIComponent(otherId)}`),
+        api(`/api/scans/${id}`),
+        api(`/api/scans/${id}/findings`).catch(() => ({ findings: [] })),
+      ]);
+      const list = (k) => diff[k] || [];
+      const added = (k) => list(k).length;
+      const badge = (label, n, cls) => `<span class="badge ${cls}">${label} <strong>${n}</strong></span>`;
+      const jsChanges = list("js_content_changed");
+      // Delta findings are stored like any other finding, under kind "delta"; they are
+      // the signals answer to "what changed since the last completed run".
+      const deltaFindings = (findingsRes.findings || []).filter((f) => f.kind === "delta");
+
+      app.innerHTML = `<section class="panel">
+        <h2>Scan diff</h2>
+        <div class="muted">comparing <strong>${esc(scan.domain)}</strong> run ${esc(id)} against ${esc(otherId)}</div>
+        <div class="counts" style="margin:0.75rem 0">
+          ${badge("+Hosts", added("hosts_added"), added("hosts_added") ? "ok" : "")}
+          ${badge("−Hosts", added("hosts_removed"), added("hosts_removed") ? "warn" : "")}
+          ${badge("+URLs", added("urls_added"), added("urls_added") ? "ok" : "")}
+          ${badge("−URLs", added("urls_removed"), added("urls_removed") ? "warn" : "")}
+          ${badge("+Secrets", added("secrets_added"), added("secrets_added") ? "sev-critical" : "")}
+          ${badge("+Nuclei", added("nuclei_added"), added("nuclei_added") ? "sev-high" : "")}
+          ${badge("JS changed", jsChanges.length, jsChanges.length ? "warn" : "")}
+          ${badge("+Params", added("params_added"), "")}
+          ${badge("Tech hints", list("tech_hints_changed").length, "")}
+          ${badge("Δ findings", deltaFindings.length, deltaFindings.length ? "warn" : "")}
+        </div>
+        <div class="actions" style="margin-bottom:0.75rem">
+          <a class="btn secondary" href="#/scan/${esc(id)}">← Back to scan</a>
+          <a class="btn secondary" href="#/history">History</a>
+        </div>
+        ${diffSection("Hosts added", list("hosts_added"), [
+          { h: "Host", v: (r) => esc(r.host) },
+          { h: "Status", v: (r) => esc(r.status || "") },
+          { h: "CNAME", v: (r) => esc(r.cname || "") },
+        ])}
+        ${diffSection("Delta findings (new since the previous completed scan)", deltaFindings, [
+          { h: "Score", v: (r) => String(r.score) },
+          { h: "Kind", v: (r) => esc(r.kind) },
+          { h: "Host", v: (r) => esc(r.host || "") },
+          { h: "URL", v: (r) => r.url ? `<a class="url" href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.url)}</a>` : "" },
+          { h: "Evidence", v: (r) => esc(r.evidence || "") },
+          { h: "Detail", v: (r) => esc(r.detail || "") },
+        ])}
+        ${diffSection("Hosts removed", list("hosts_removed"), [
+          { h: "Host", v: (r) => esc(r.host) },
+          { h: "Status", v: (r) => esc(r.status || "") },
+          { h: "CNAME", v: (r) => esc(r.cname || "") },
+        ])}
+        ${diffSection("URLs added", list("urls_added"), [
+          { h: "URI", v: (r) => `<a class="url" href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.url)}</a>` },
+          { h: "kind", v: (r) => esc(r.kind || "") },
+          { h: "status / method", v: (r) => esc(r.method || String(r.status_code || "")) },
+          { h: "source", v: (r) => esc(r.source || "") },
+        ])}
+        ${diffSection("URLs removed", list("urls_removed"), [
+          { h: "URI", v: (r) => esc(r.url) },
+          { h: "kind", v: (r) => esc(r.kind || "") },
+          { h: "source", v: (r) => esc(r.source || "") },
+        ])}
+        ${diffSection("Secrets added", list("secrets_added"), [
+          { h: "Type", v: (r) => esc(r.type) },
+          { h: "Severity", v: (r) => `<span class="sev-${esc(r.severity)}">${esc(r.severity || "")}</span>` },
+          { h: "Value", v: (r) => `<code>${esc(r.value)}</code>`, cls: "secret-value" },
+          { h: "Source", v: (r) => `<a class="url" href="${esc(r.source_url)}" target="_blank" rel="noopener">${esc(r.source_url)}</a>` },
+        ])}
+        ${diffSection("Nuclei added", list("nuclei_added"), [
+          { h: "Template", v: (r) => esc(r.template_id || r.template || "") },
+          { h: "Severity", v: (r) => esc(r.severity || "") },
+          { h: "Matched at", v: (r) => esc(r.matched_at || r.host || "") },
+        ])}
+        ${diffSection("JS content changed", jsChanges, [
+          { h: "URL", v: (r) => `<a class="url" href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.url)}</a>` },
+          { h: "Change", v: (r) => esc(r.change_type === "unknown" ? "hash missing (unknown)" : (r.change_type || "")) },
+          { h: "Similarity", v: (r) => (r.change_type === "unknown" ? "—" : (Number(r.similarity || 0) >= 1 ? "100%" : "different")) },
+          { h: "Old hash", v: (r) => `<code>${esc(String(r.old_hash || "").slice(0, 12))}…</code>` },
+          { h: "New hash", v: (r) => `<code>${esc(String(r.new_hash || "").slice(0, 12))}…</code>` },
+        ])}
+        ${diffSection("Technology hints changed", list("tech_hints_changed"), [
+          { h: "Host", v: (r) => esc(r.host) },
+          { h: "Added", v: (r) => esc((r.added || []).join(", ")) },
+          { h: "Removed", v: (r) => esc((r.removed || []).join(", ")) },
+        ])}
+      </section>`;
+    } catch (err) {
+      app.innerHTML = `<section class="panel"><h2>Scan diff</h2><p class="err">${esc(err.message)}</p>
+        <a class="btn secondary" href="#/scan/${esc(id)}">← Back to scan</a></section>`;
+    }
+  }
+
+  function renderScanTab(scan, tab) {
+    switch (tab) {
+      case "tls": return renderTLSContent(scan);
+      case "nuclei": return renderNucleiContent(scan);
+      case "params": return renderParamsContent(scan);
+      case "secrets": return renderSecretsContent(scan);
+      case "auth": return renderAuthContent(scan);
+      case "evidence": return renderEvidenceContent(scan);
+      default: return renderHostsContent(scan);
+    }
+  }
+
+  // ---- Evidence tab -------------------------------------------------------
+  // Stored OpenAPI/Wayback evidence is fetched separately from the scan payload.
+  // Collection is synchronous on the server (Wayback can take minutes) and the
+  // verifier is a separate, explicit button because it sends GETs.
+  const EVIDENCE_SOURCE_LABEL = {
+    openapi: "OpenAPI",
+    wayback: "Wayback",
+    certspotter: "CT (Cert Spotter)",
+    rapiddns: "RapidDNS",
+    urlscan: "urlscan",
+    commoncrawl: "Common Crawl",
+  };
+
+  function renderEvidenceContent(scan) {
+    return `<div id="evidence-panel" data-scan="${esc(scan.id)}"><div class="muted">Loading evidence…</div></div>`;
+  }
+
+  async function fillEvidencePanel(id, force = false) {
+    const panel = document.getElementById("evidence-panel");
+    if (!panel) return;
+    if (!force && state.evidenceData && state.evidenceData.scan_id === id) {
+      paintEvidencePanel(panel, state.evidenceData);
+      return;
+    }
+    panel.innerHTML = `<div class="muted">Loading evidence for this scan…</div>`;
+    try {
+      const data = await api(`/api/scans/${id}/evidence?limit=500`);
+      if (!document.getElementById("evidence-panel")) return;
+      state.evidenceData = data;
+      const badge = document.querySelector('#scan-tabs button[data-tab="evidence"] .badge');
+      if (badge) badge.textContent = String(data.summary?.total ?? 0);
+      paintEvidencePanel(panel, data);
+    } catch (err) {
+      if (!document.getElementById("evidence-panel")) return;
+      panel.innerHTML = `<p class="err">Evidence read failed: ${esc(err.message)}</p>`;
+    }
+  }
+
+  function paintEvidencePanel(panel, data) {
+    const rows = data.rows || [];
+    const summary = data.summary || {};
+    const bySource = summary.by_source || {};
+    const sources = Object.keys(bySource).sort();
+    const authAvailable = data.auth_configured === true;
+    if (!authAvailable) state.evidenceUseAuth = false;
+    const active = state.evidenceSource || "all";
+    const visible = active === "all" ? rows : rows.filter((r) => r.source === active);
+    const grouped = new Map();
+    for (const row of visible) {
+      const source = row.source || "(unknown)";
+      if (!grouped.has(source)) grouped.set(source, []);
+      grouped.get(source).push(row);
+    }
+    const sourceChips = ["all", ...sources].map((s) => {
+      const label = s === "all" ? "All" : (EVIDENCE_SOURCE_LABEL[s] || s);
+      const count = s === "all" ? (summary.total ?? rows.length) : (bySource[s] || 0);
+      return `<button type="button" data-evsource="${esc(s)}" class="${active === s ? "active" : ""}">${esc(label)} <span class="badge count">${count}</span></button>`;
+    }).join("");
+    const escCell = (v, cap = 220) => esc(String(v || "").slice(0, cap));
+    // An empty evidence table means two different things, and only one of
+    // them is a finding: "nothing has been collected yet" is a missing click,
+    // "collected and found nothing" is a result. Say which.
+    const neverCollected = !summary.collected_at;
+    const noHosts = summary.last_run_hosts === 0;
+    const emptyState = neverCollected
+      ? `<p class="muted">Nothing collected yet. Evidence is a separate, explicit pass — the scan does not collect it, because it reaches out to the target's spec endpoints and to public archives. Press <strong>Collect OpenAPI + targeted Wayback</strong> above.</p>`
+      : noHosts
+        ? `<p class="muted">Collected ${esc(String(summary.collected_at).slice(0, 19).replace("T", " "))} and there was nothing to work with: this scan has no responding in-scope host for the sources to query. That is an answer about the scan, not about the target.</p>`
+        : `<p class="muted">Collected ${esc(String(summary.collected_at).slice(0, 19).replace("T", " "))} (${summary.collection_runs ?? 1} run(s), ${summary.last_run_rows ?? 0} row(s) last time) and it found nothing. That is a result: the sources had no spec or archived path for this target.</p>`;
+    panel.innerHTML = `
+      <div class="muted" style="margin-bottom:.75rem">
+        Independent evidence stored verbatim. OpenAPI operations come from the host's own spec;
+        Wayback rows are historical URLs, not proof they answer today. Verification is a separate,
+        explicit GET/HEAD/OPTIONS pass under netguard and the scan's scope; non-GET operations use
+        an OPTIONS probe, never the mutating verb.
+      </div>
+      <div class="counts">
+        <span>total <strong>${summary.total ?? rows.length}</strong></span>
+        <span>OpenAPI ops <strong>${summary.paths ?? 0}</strong> · unique <strong>${summary.unique_operations ?? "—"}</strong></span>
+        <span>specs <strong>${summary.specs ?? 0}${summary.unique_specs != null ? ` (${summary.unique_specs} unique)` : ""}</strong></span>
+        <span>Wayback URLs <strong>${summary.historical ?? 0}</strong></span>
+        <span>verified <strong>${summary.verified ?? 0}</strong></span>
+        <span>not found <strong>${summary.unverified ?? 0}</strong></span>
+        <span>pending <strong>${summary.pending ?? 0}</strong></span>
+      </div>
+      <div class="actions" style="margin-bottom:.75rem">
+        <button type="button" id="evidence-collect">Collect OpenAPI + targeted Wayback</button>
+        <button type="button" class="secondary" id="evidence-verify" title="One GET/HEAD/OPTIONS per selected concrete path, sequentially at 1 req/s. Non-GET operations use OPTIONS. Templates with {...} are skipped. Only run on an authorized target.">Verify 20 unverified</button>
+        <button type="button" class="secondary" id="evidence-refresh">Refresh</button>
+        <label class="evidence-auth" title="${authAvailable ? "Use the scan's stored auth_config for OpenAPI discovery and verification. Form login runs if configured; public sources keep a clean client." : "This scan has no auth_config, so only a one-shot bearer token can authenticate the probe."}">
+          <input type="checkbox" id="evidence-use-auth"${state.evidenceUseAuth ? " checked" : ""}${authAvailable ? "" : " disabled"}>
+          use scan auth${authAvailable ? "" : " (none configured)"}
+        </label>
+        <label class="evidence-auth" title="One-shot bearer token: used for this request only and never stored. It takes precedence over the scan auth checkbox.">
+          <input type="password" id="evidence-bearer" placeholder="one-shot bearer token (optional)" value="${esc(state.evidenceBearer)}" autocomplete="off" spellcheck="false">
+        </label>
+        <a class="btn secondary" href="/api/scans/${esc(data.scan_id)}/export?format=evidence">Export evidence</a>
+      </div>
+      <p class="muted" id="evidence-status"></p>
+      <div class="filters" id="evidence-filters">${sourceChips}</div>
+      ${visible.length ? [...grouped].map(([source, sourceRows], idx) => `
+        <details class="uri-host"${idx === 0 ? " open" : ""}>
+          <summary><strong>${esc(EVIDENCE_SOURCE_LABEL[source] || source)}</strong><span class="muted">${sourceRows.length} row${sourceRows.length === 1 ? "" : "s"}</span></summary>
+          <div style="overflow:auto"><table>
+            <thead><tr><th>kind</th><th class="hide-sm">method</th><th class="hide-sm">host</th><th>path / URL</th><th class="hide-sm">status</th><th class="hide-sm">verified</th><th class="hide-sm">title / note</th></tr></thead>
+            <tbody>
+              ${sourceRows.map((row) => {
+                const target = row.url || (row.host && row.path ? `https://${row.host}${row.path}` : "");
+                const label = row.kind === "path" ? `${row.method || ""} ${row.path || ""}`.trim() : (row.path || row.url || row.host || "");
+                const link = target ? `<a class="url" href="${esc(target)}" target="_blank" rel="noopener">${escCell(label, 180)}</a>` : escCell(label, 180);
+                const verified = row.verified === true
+                  ? `<span class="badge ok">verified</span>`
+                  : row.verified === false
+                    ? `<span class="badge takeover">not found</span>`
+                    : `<span class="muted">—</span>`;
+                return `<tr>
+                  <td>${esc(row.kind || "")}</td>
+                  <td class="hide-sm">${esc(row.method || "")}</td>
+                  <td class="hide-sm">${esc(row.host || "")}</td>
+                  <td>${link}</td>
+                  <td class="hide-sm">${row.status_code || "—"}</td>
+                  <td class="hide-sm">${verified}</td>
+                  <td class="hide-sm">${escCell(row.title || row.note || "", 180)}${row.note && row.title ? `<span class="muted"> · ${escCell(row.note, 100)}</span>` : ""}</td>
+                </tr>`;
+              }).join("")}
+            </tbody>
+          </table></div>
+        </details>`).join("") : emptyState}
+    `;
+    panel.querySelector("#evidence-filters")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-evsource]");
+      if (!btn) return;
+      state.evidenceSource = btn.getAttribute("data-evsource") || "all";
+      paintEvidencePanel(panel, data);
+    });
+    panel.querySelector("#evidence-use-auth")?.addEventListener("change", (e) => {
+      state.evidenceUseAuth = e.target.checked;
+    });
+    panel.querySelector("#evidence-bearer")?.addEventListener("input", (e) => {
+      state.evidenceBearer = e.target.value;
+    });
+    panel.querySelector("#evidence-refresh")?.addEventListener("click", () => fillEvidencePanel(data.scan_id, true));
+    panel.querySelector("#evidence-collect")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const status = panel.querySelector("#evidence-status");
+      btn.disabled = true;
+      btn.textContent = "Collecting… (Wayback can take minutes)";
+      if (status) status.textContent = "Collecting OpenAPI and targeted Wayback evidence; this can take several minutes.";
+      try {
+        const res = await api(`/api/scans/${data.scan_id}/evidence/collect`, {
+          method: "POST",
+          body: JSON.stringify({
+            sources: ["openapi", "wayback"],
+            max_hosts: 25,
+            wayback_limit: 200,
+            wayback_delay_ms: 3000,
+            use_auth: state.evidenceUseAuth,
+            bearer_token: state.evidenceBearer.trim(),
+          }),
+        });
+        showToast(`Collected ${res.collected ?? 0} evidence row(s)`, "ok");
+        if (res.warnings?.length) showToast(res.warnings[0], "info");
+        await fillEvidencePanel(data.scan_id, true);
+      } catch (err) {
+        showToast(err.message, "error");
+        btn.disabled = false;
+        btn.textContent = "Collect OpenAPI + targeted Wayback";
+        if (status) status.textContent = "";
+      }
+    });
+    panel.querySelector("#evidence-verify")?.addEventListener("click", async (e) => {
+      if (!(await uiConfirm("Verify evidence with non-mutating requests?", "Sends one GET/HEAD/OPTIONS per concrete path (up to 20), sequentially at 1 request/second, under netguard and this scan's scope. POST/PUT/PATCH/DELETE operations are probed with OPTIONS, never the mutating verb. Templates with {...} are skipped. Only run this on a target you are authorised to test."))) return;
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = "Verifying…";
+      try {
+        const res = await api(`/api/scans/${data.scan_id}/evidence/verify`, {
+          method: "POST",
+          body: JSON.stringify({ limit: 20, use_auth: state.evidenceUseAuth, bearer_token: state.evidenceBearer.trim() }),
+        });
+        showToast(`Checked ${res.checked ?? 0}: ${res.verified ?? 0} present, ${res.rejected ?? 0} not found, ${res.skipped ?? 0} skipped`, res.verified ? "ok" : "info");
+        await fillEvidencePanel(data.scan_id, true);
+      } catch (err) {
+        showToast(err.message, "error");
+        btn.disabled = false;
+        btn.textContent = "Verify 20 unverified";
+      }
+    });
+  }
+
+  // §3.66: the scan payload is a shell. The two big row tables load once per
+  // scan — through /secrets and /params — and then live in state.rowsCache,
+  // keyed by scan id. Renderers ask rowsFor(); a missing set shows a loading
+  // line and fires the fetch, and the view repaints on arrival.
+  function rowsFor(scan, kind) {
+    if (state.rowsCache.id !== scan.id) {
+      ensureRows(scan, kind);
+      return { rows: [], loading: true };
+    }
+    if (state.rowsCache[kind]) return { rows: state.rowsCache[kind], loading: false };
+    if (!state.rowsCache[kind + "Loading"]) ensureRows(scan, kind);
+    return { rows: [], loading: true };
+  }
+
+  async function ensureRows(scanOrID, kind) {
+    const scanID = typeof scanOrID === "string" ? scanOrID : scanOrID.id;
+    if (state.rowsCache.id === scanID && (state.rowsCache[kind] || state.rowsCache[kind + "Loading"])) return;
+    if (state.rowsCache.id !== scanID) {
+      state.rowsCache = { id: scanID, params: null, secrets: null, paramsLoading: false, secretsLoading: false, badges: null, badgesLoading: false };
+    }
+    state.rowsCache[kind + "Loading"] = true;
+    try {
+      const res = kind === "params"
+        ? await api(`/api/scans/${encodeURIComponent(scanID)}/params?all=1`)
+        : await api(`/api/scans/${encodeURIComponent(scanID)}/secrets`);
+      if (state.rowsCache.id === scanID) {
+        state.rowsCache[kind] = (kind === "params" ? res.params : res.secrets) || [];
+      }
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      state.rowsCache[kind + "Loading"] = false;
+      if (state.currentScan?.id === scanID) paintScan(state.currentScan);
+    }
+  }
+
+  // The Parameters badge has no in-payload count — the shell dropped the rows,
+  // and crawl counts do not carry params — so it comes off the fingerprint
+  // endpoint once per scan visit. The Secrets badge reads secret_rollup.rows,
+  // which the shell always carries; no extra read there.
+  async function loadBadges(scan) {
+    if (state.rowsCache.id !== scan.id) return;
+    if (state.rowsCache.badges || state.rowsCache.badgesLoading) return;
+    state.rowsCache.badgesLoading = true;
+    try {
+      const fp = await api(`/api/scans/${encodeURIComponent(scan.id)}/fingerprint`);
+      if (state.rowsCache.id === scan.id) {
+        state.rowsCache.badges = { params: fp.params ?? 0 };
+        if (state.currentScan?.id === scan.id) paintScan(scan);
+      }
+    } catch (err) {
+      // A badge that cannot load shows the ellipsis; it never claims a number.
+    } finally {
+      state.rowsCache.badgesLoading = false;
+    }
+  }
+
+  function paramBadge(scan) {
+    if (state.rowsCache.id === scan.id) {
+      if (state.rowsCache.badges) return state.rowsCache.badges.params ?? 0;
+      if (state.rowsCache.params) return state.rowsCache.params.length;
+    }
+    return "…";
+  }
+
+  function secretBadge(scan) {
+    if (state.rowsCache.id === scan.id && state.rowsCache.secrets) return state.rowsCache.secrets.length;
+    return scan.secret_rollup?.rows ?? (scan.secrets || []).length;
+  }
+
+  function renderSecretsContent(scan) {
+    const payload = rowsFor(scan, "secrets");
+    if (payload.loading) {
+      return `<div class="muted">Loading secret rows…</div>`;
+    }
+    const secrets = payload.rows;
+    const sevOrder = ["critical", "high", "medium", "low", "info"];
+    const filter = state.secretSeverity || "all";
+    const liveCount = secrets.filter((s) => s.verified === true).length;
+    // One predicate, used by both views. The grouped-by-value view is the
+    // default, and it used to render every distinct value regardless of the
+    // selected severity — the chips repainted and the table never changed.
+    const severityMatch = (s) => {
+      if (filter === "all") return true;
+      if (filter === "live") return s.verified === true;
+      return s.severity === filter;
+    };
+    const visible = secrets.filter(severityMatch);
+    const counts = {};
+    for (const s of secrets) {
+      const key = s.severity || "unknown";
+      counts[key] = (counts[key] || 0) + 1;
+    }
+    // The value-level view: one value found in six bundles is one finding
+    // seen six times. The stored table keeps one row per value and the
+    // occurrence count records the places, so the reader gets the number that
+    // means something.
+    const rollup = scan.secret_rollup || {};
+    const distinct = rollup.distinct_values ?? secrets.length;
+    const signal = rollup.signal_values ?? 0;
+    const noise = rollup.noise_values ?? 0;
+    const places = rollup.places ?? 0;
+    const byValue = new Map();
+    for (const s of secrets) {
+      const key = s.type + " " + s.value;
+      if (!byValue.has(key)) byValue.set(key, { type: s.type, value: s.value, severity: s.severity, verified: s.verified, verify_detail: s.verify_detail, files: new Set(), sources: [], occurrences: 0 });
+      const entry = byValue.get(key);
+      if (s.source_url) entry.files.add(s.source_url);
+      if (entry.sources.length < 4) entry.sources.push(s.source_url);
+      entry.occurrences += s.occurrences || 1;
+    }
+    const distinctRows = [...byValue.values()];
+    const groupByValue = state.secretGroup === "value";
+    // The severity chips narrow the grouped view too; a distinct value carries
+    // one severity, so the filter is exact.
+    const visibleDistinct = distinctRows.filter(severityMatch);
+    const listed = groupByValue ? visibleDistinct : visible;
+    // The URL total comes from the scope summary: the URL rows are not in the
+    // payload (§3.24) and reading urls.length here reported "0 URL(s)".
+    const urlScope = scan.url_scope || {};
+    const crawledURLs = urlScope.total ?? (scan.urls || []).length;
+
+    return `
+      <div class="muted" style="margin-bottom:1rem;">
+        ${distinct} distinct value(s) extracted from crawled JavaScript and text responses, seen in
+        ${places} place(s) across ${crawledURLs} URL(s). Values are stored
+        verbatim so they can be copied and verified — the dashboard is loopback-only, but treat <code>data/</code> as sensitive.
+        ${noise ? `<br><strong>${noise}</strong> of those values are unnamed high-entropy strings — mostly bundled constants.
+        ${signal ? `<strong>${signal}</strong> ${signal === 1 ? "is" : "are"} typed provider findings worth a look.` : "None of the values is a typed provider finding."}` : ""}
+      </div>
+      ${secrets.length ? `
+        <div class="filters">
+          ${sevOrder.filter((s) => counts[s]).map((s) =>
+            `<button type="button" data-ssev="${s}" class="${filter === s ? "active" : ""}">${s} <span class="badge count">${counts[s]}</span></button>`
+          ).join("")}
+          <button type="button" data-ssev="all" class="${filter === "all" ? "active" : ""}">All <span class="badge count">${secrets.length}</span></button>
+          ${liveCount ? `<button type="button" data-ssev="live" class="${filter === "live" ? "active" : ""}" title="Only credentials the opt-in active verification confirmed live">live (verified) <span class="badge count">${liveCount}</span></button>` : ""}
+          <button type="button" data-sgroup="value" class="${groupByValue ? "active" : ""}" title="Group by the value instead of the row: one credential found in six bundles is one finding with six locations.">distinct values <span class="badge count">${distinct}</span></button>
+        </div>
+      ` : ""}
+      <div class="actions" style="margin-bottom:0.75rem">
+        <button type="button" class="secondary verify-secrets-now" data-scan="${esc(scan.id)}" title="Run the opt-in read-only live checks against this scan's stored credentials now (GitHub, Slack, Stripe, AWS pair, Google). Nothing is created, listed or deleted at the provider.">Verify Secrets Now</button>
+        <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=secrets">Export all secrets (plain text)</a>
+        <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=secrets-high">Export high-severity secrets</a>
+        <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=secrets-values">Export distinct values</a>
+      </div>
+      ${!secrets.length ? `<p class="muted">No secrets found yet. Secrets are only extracted during a URI crawl — start one from the URI crawl page.</p>`
+        : !listed.length ? `<p class="muted">${filter === "live" ? "No actively verified credentials in this scan — run a crawl with “verify secrets actively” enabled." : "No secrets with this severity."}</p>`
+        : `<div style="overflow:auto">
+        <table>
+          <thead><tr>
+            <th>Type</th><th>Severity</th><th>Value</th><th class="hide-sm">Verified</th><th class="hide-sm">Entropy</th><th class="hide-sm" title="How sure the value is that credential. An unnamed high-entropy string has no such judgement — its entropy is in the column beside this one.">Confidence</th><th>Source</th>
+          </tr></thead>
+          <tbody>
+            ${groupByValue ? visibleDistinct.map((s) => `
+              <tr>
+                <td>${esc(s.type)}</td>
+                <td class="sev-${esc(s.severity || "")}">${esc(s.severity || "")}</td>
+                <td class="secret-value"><code>${esc(s.value)}</code></td>
+                <td class="hide-sm">${s.verified === true ? `<span class="badge sev-critical">live</span>` : s.verified === false ? `<span class="badge sev-low" title="${esc(s.verify_detail || "the check did not confirm the credential")}">not confirmed</span>` : `<span class="muted">—</span>`}</td>
+                <td class="hide-sm">${s.occurrences} place(s)</td>
+                <td class="hide-sm"></td>
+                <td class="url-col">${s.sources.map((u) => `<a class="url" href="${esc(u)}" target="_blank" rel="noopener">${esc(u)}</a>`).join("<br>")}</td>
+              </tr>`).join("")
+            : visible.map((s) => `
+              <tr>
+                <td>${esc(s.type)}</td>
+                <td class="sev-${esc(s.severity)}">${esc(s.severity || "")}</td>
+                <td class="secret-value"><code>${esc(s.value)}</code></td>
+                <td class="hide-sm">${s.verified === true
+                  ? `<span class="badge sev-critical">live</span>`
+                  : s.verified === false
+                    ? `<span class="badge sev-low" title="${esc(s.verify_detail || "the check did not confirm the credential")}">not confirmed</span>${s.verify_detail ? `<span class="muted"> ${esc(s.verify_detail)}</span>` : ""}`
+                    : `<span class="muted">—</span>`}</td>
+                <td class="hide-sm">${s.entropy ? Number(s.entropy).toFixed(2) : ""}</td>
+                <td class="hide-sm">${s.type === "high_entropy_string" ? "" : esc(s.confidence || "")}</td>
+                <td class="url-col"><a class="url" href="${esc(s.source_url)}" target="_blank" rel="noopener">${esc(s.source_url)}</a>${s.line_number ? `<span class="muted"> :${s.line_number}</span>` : ""}${s.occurrences > 1 ? `<span class="muted"> · seen in ${s.occurrences} place(s)</span>` : ""}</td>
+              </tr>`).join("")}
+          </tbody>
+        </table>
+      </div>`}
+    `;
+  }
+
+  // enumDroppedNote describes the candidates the DNS check removed, and the
+  // shape of the biggest family, so a reader can judge the noise instead of
+  // taking a bare count on trust.
+  function enumDroppedNote(dropped) {
+    const n = dropped?.dropped || 0;
+    if (!n) return "";
+    let msg = `dropped ${n} candidate name(s) that carry a numeric label and do not exist in DNS`;
+    const fam = (dropped.families || [])[0];
+    if (fam) msg += ` — the largest family was ${fam.template} (${fam.dropped} names)`;
+    if (dropped.unverified) msg += `; ${dropped.unverified} left unverified because the DNS lookup budget ran out`;
+    return msg;
+  }
+
+  // renderEnumSources is the per-source view: how many records a source
+  // returned, how many final names it contributed, and how many of those no
+  // other source confirmed. Record counts alone cannot tell a source that
+  // found the estate from one that returned the same name 5,000 times.
+  function renderEnumSources(scan) {
+    const e = scan.enum || {};
+    const records = e.source_counts || {};
+    const names = e.source_name_counts || {};
+    const sole = e.source_sole_counts || {};
+    // A source that quietly stops contributing is the one failure an
+    // enumeration hides: nothing errors, the estate just gets less
+    // corroborated than it was.
+    const drops = e.source_drops || [];
+    const dropFor = new Map(drops.map((d) => [d.source, d]));
+    // How many of each source's names exist. The corroboration counts say how
+    // many sources agreed, which is not the same thing.
+    const resolves = e.source_resolves || {};
+    const totals = e.source_totals || {};
+    const durations = e.source_durations || {};
+    const sources = [...new Set([...Object.keys(records), ...Object.keys(names)])].sort();
+    if (!sources.length) return "";
+    const fmtMs = (ms) => {
+      if (!ms) return "—";
+      if (ms < 1000) return `${ms}ms`;
+      if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
+      return `${Math.floor(ms / 60000)}m${Math.round((ms % 60000) / 1000)}s`;
+    };
+    return `
+      <details class="param-section" style="margin-bottom:16px">
+        <summary><strong>Enumeration sources</strong> <span class="muted">${sources.length} source(s)</span></summary>
+        <div style="overflow:auto"><table>
+          <thead><tr><th>source</th><th>records</th><th>names</th><th>sole</th><th>resolves</th><th>vs earlier</th><th class="hide-sm">time</th></tr></thead>
+          <tbody>
+            ${sources.map((s) => {
+              const d = dropFor.get(s);
+              const got = resolves[s];
+              const want = totals[s];
+              const resolveCell = want ? (got === undefined ? `<span class="muted">—</span>` : `${got} of ${want}`) : `<span class="muted">—</span>`;
+              return `<tr${d ? ' class="row-warn"' : ""}>
+              <td>${esc(s)}</td>
+              <td>${records[s] ?? 0}</td>
+              <td>${names[s] ?? "—"}</td>
+              <td>${sole[s] ?? "—"}</td>
+              <td>${resolveCell}</td>
+              <td>${d ? `<span title="contributed ${d.current} names, against ${d.baseline} in the best of ${d.runs} earlier runs">${d.current} / ${d.baseline} ▼</span>` : "—"}</td>
+              <td class="hide-sm">${fmtMs(durations[s])}</td>
+            </tr>`;
+            }).join("")}
+          </tbody>
+        </table></div>
+        <p class="muted" style="margin:.5rem 0 0">names = final names this source contributed · sole = names no other source confirmed · resolves = of those names, how many exist in DNS · time = how long the source took</p>
+        ${drops.length ? `<div class="scan-banner" role="alert" style="margin-top:.75rem"><span aria-hidden="true">⚠</span> ${drops.map((d) => esc(`source "${d.source}" contributed ${d.current} names, against ${d.baseline} in the best of ${d.runs} earlier runs — its upstream looks degraded`)).join("<br>")}</div>` : ""}
+      </details>`;
+  }
+
+  function renderHostsContent(scan) {
+    const liveCounts = scan.live?.counts || {};
+    const enumCounts = scan.enum?.counts || {};
+    const scope = scan.scope || {};
+    const hosts = scan.hosts || [];
+    const excluded = scan.excluded || [];
+    const inScopeAlive = hosts.filter((h) => h.status === "alive" && !h.out_of_scope).length;
+    const filtered = hosts.filter((h) => {
+      if (state.filter === "all") return true;
+      if (state.filter === "in_scope") return h.status === "alive" && !h.out_of_scope;
+      if (state.filter === "out_of_scope") return h.out_of_scope;
+      if (state.filter === "takeover") return h.takeover_vulnerable;
+      return h.status === state.filter;
+    });
+
+    return `
+      ${renderEnumSources(scan)}
+      <div class="scope-box">
+        <label class="field">Out of scope hosts
+          <textarea id="exclude-text" rows="5" placeholder="Paste numbered hosts to remove from the alive list&#10;1. staging.example.com&#10;2. old.example.com">${esc(arr(excluded).join("\n"))}</textarea>
+        </label>
+        <div class="actions">
+          <button type="button" id="exclude-btn">Remove out of scope</button>
+          <button type="button" class="secondary" id="clear-exclude-btn"${excluded.length ? "" : " disabled"}>Clear exclusions</button>
+          <span class="muted">${excluded.length ? `${excluded.length} exclusion(s) saved` : "Exact hostname match after strip of 1. / bullets"}</span>
+        </div>
+      </div>
+      <div class="filters" id="filters">
+        ${["all", "alive", "in_scope", "out_of_scope", "dangling", "dns_only", "dead", "no_http", "takeover"].map((f) =>
+          `<button type="button" data-f="${f}" class="${state.filter === f ? "active" : ""}">${f === "takeover" ? "Takeover" : f}</button>`
+        ).join("")}
+      </div>
+      <div style="overflow:auto">
+        <table>
+          <thead><tr>
+            <th>host</th><th>status</th><th class="hide-sm">scope</th><th class="hide-sm">code</th><th class="hide-sm">cname</th><th class="hide-sm">takeover</th><th class="hide-sm">tech hints</th><th class="hide-sm">ips</th><th class="hide-sm">reason</th>
+          </tr></thead>
+          <tbody>
+            ${filtered.length ? filtered.map((h) => `
+              <tr class="${h.out_of_scope ? "oos" : ""}">
+                <td>${esc(h.host)}</td>
+                <td class="status-${esc(h.status)}">${esc(h.status)}</td>
+                <td class="hide-sm">${h.out_of_scope ? "out" : "in"}</td>
+                <td class="hide-sm">${h.code || ""}</td>
+                <td class="hide-sm">${esc(h.cname || "")}</td>
+                <td class="hide-sm">${h.takeover_vulnerable ? `<span class="badge takeover">${esc(h.takeover_provider)}</span>` : ""}</td>
+                <td class="hide-sm">${arr(h.tech_hints).map(t => `<span class="tag">${esc(t)}</span>`).join(" ")}</td>
+                <td class="hide-sm">${esc(arr(h.ips).join(", "))}</td>
+                <td class="hide-sm">${esc(h.reason || "")}</td>
+              </tr>`).join("") : `<tr><td colspan="9" class="muted">${hosts.length ? "No hosts in this filter" : (isTerminal(scan.status) ? "No live results" : "Waiting for results…")}</td></tr>`}
+          </tbody>
+        </table>
+      </div>`;
+  }
+  
+
+  function renderParamsContent(scan) {
+    const payload = rowsFor(scan, "params");
+    if (payload.loading) {
+      return `<div class="muted">Loading parameter rows…</div>`;
+    }
+    const params = payload.rows;
+    const urls = scan.urls || [];
+    // The scan payload does not carry the URL rows (they are paged from their
+    // own endpoint), so the count comes from the URL scope summary. Reading
+    // urls.length here reported "0 URL(s)" on a scan that crawled 4,988.
+    const urlScope = scan.url_scope || {};
+    const crawledURLs = urlScope.total ?? urls.length;
+
+    // Build a map of GraphQL endpoints from URLs
+    const graphQLEndpoints = urls.filter(u => u.source && u.source.includes("graphql")).map(u => u.url);
+    // The URL rows are not in the payload, so the GraphQL count comes from the
+    // parameters the crawl extracted rather than from a URL list that is empty.
+    const graphQLParams = params.filter(p => p.param_type === "graphql").length;
+
+    const typeOrder = ["query", "body_json", "graphql", "path"];
+    const typeLabels = {
+      "query": "Query Parameters",
+      "body_json": "Body JSON Parameters",
+      "graphql": "GraphQL Fields",
+      "path": "Path Parameters"
+    };
+
+    // Group params by type. Chip counts always describe the whole set, so switching
+    // the type filter never changes the numbers on the chips.
+    const paramsByType = {};
+    for (const p of params) {
+      if (!paramsByType[p.param_type]) {
+        paramsByType[p.param_type] = [];
+      }
+      paramsByType[p.param_type].push(p);
+    }
+
+    const typeFilter = state.paramTypeFilter || "all";
+    const visible = params.filter(p => (typeFilter === "all" || p.param_type === typeFilter) &&
+      (!state.paramVerifiedMethods || (p.http_method && p.http_method !== "?")));
+    const typeSections = typeOrder.filter(t => paramsByType[t] && (typeFilter === "all" || typeFilter === t));
+
+    // Group by the subdomain each parameter was found on, so everything belonging to
+    // one host reads as a single unit instead of one flat list.
+    const paramsByHost = new Map();
+    for (const p of visible) {
+      const host = p.host || "(unknown host)";
+      if (!paramsByHost.has(host)) paramsByHost.set(host, []);
+      paramsByHost.get(host).push(p);
+    }
+    const hostKeys = [...paramsByHost.keys()].sort();
+    const groupByHost = state.paramGroup === "host";
+
+    return `
+      <div class="muted" style="margin-bottom: 1rem;">
+        ${params.length} parameter(s) extracted from ${crawledURLs} URL(s)
+        ${graphQLParams ? ` · <strong>${graphQLParams}</strong> GraphQL field(s) extracted` : (graphQLEndpoints.length ? ` · <strong>${graphQLEndpoints.length}</strong> GraphQL endpoint(s) detected` : "")}
+      </div>
+      ${params.length ? `
+        <div class="filters" style="margin-bottom: 0.75rem;">
+          <span class="muted" style="align-self: center;">Group by</span>
+          <button type="button" data-pgroup="type" class="${groupByHost ? "" : "active"}">Type</button>
+          <button type="button" data-pgroup="host" class="${groupByHost ? "active" : ""}">Subdomain <span class="badge count">${hostKeys.length}</span></button>
+        </div>
+        <div class="filters" style="margin-bottom: 0.75rem;">
+          ${typeOrder.filter(t => paramsByType[t]).map(t =>
+            `<button type="button" data-ptype="${t}" class="param-type-filter ${typeFilter === t ? "active" : ""}">${typeLabels[t] || t} <span class="badge count">${paramsByType[t].length}</span></button>`
+          ).join("")}
+          <button type="button" data-ptype="all" class="param-type-filter ${typeFilter === "all" ? "active" : ""}">All <span class="badge count">${params.length}</span></button>
+          <button type="button" id="param-method-filter" class="param-type-filter ${state.paramVerifiedMethods ? "active" : ""}" title="Hide rows whose HTTP method was never determined (? unknown)">Verified Methods Only</button>
+        </div>
+      ` : ""}
+      <div class="actions" style="margin-bottom: 0.75rem;">
+        <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=params">Export all params</a>
+        <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=params-wordlist">Export param wordlist</a>
+        <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=secrets-high">Export high-severity secrets</a>
+      </div>
+      ${!params.length ? `<p class="muted">No parameters extracted yet. Run a URI crawl to discover parameters from JavaScript files.</p>`
+        : !visible.length ? `<p class="muted">No parameters of this type.</p>`
+        : groupByHost ? hostKeys.map(host => {
+          const rows = paramsByHost.get(host);
+          return `
+        <details class="param-section" open>
+          <summary><strong>${esc(host)}</strong> <span class="muted">(${rows.length} parameter${rows.length === 1 ? "" : "s"})</span></summary>
+          <div style="overflow:auto; margin-top: 0.5rem;">
+            <table>
+              <thead><tr><th>Parameter</th><th>Type</th><th>Method</th><th>Endpoint</th><th>Skeleton</th><th>Source URL</th><th></th></tr></thead>
+              <tbody>
+                ${rows.map(p => `
+                  <tr>
+                    <td><code>${esc(p.param_name)}</code></td>
+                    <td>${esc(typeLabels[p.param_type] || p.param_type)}</td>
+                    <td>${esc(p.http_method || "")}</td>
+                    <td class="url-col">${p.endpoint ? `<code>${esc(p.endpoint)}</code>` : '<span class="muted">—</span>'}</td>
+                    <td class="skel-col">${p.skeleton ? `<code>${esc(p.skeleton)}</code>` : '<span class="muted">—</span>'}</td>
+                    <td class="url-col"><a class="url" href="${esc(p.source_url)}" target="_blank" rel="noopener">${esc(p.source_url)}</a></td>
+                    <td class="curl-col">${paramRowActions(scan, p)}</td>
+                  </tr>`).join("")}
+              </tbody>
+            </table>
+          </div>
+        </details>`;
+        }).join("")
+        : typeSections.map(t => `
+        <details class="param-section" open>
+          <summary><strong>${typeLabels[t] || t}</strong> <span class="muted">(${paramsByType[t].length})</span></summary>
+          <div style="overflow:auto; margin-top: 0.5rem;">
+            <table>
+              <thead><tr>
+                <th>Host</th><th>Parameter</th><th>Method</th><th>Endpoint</th><th>Skeleton</th><th>Source URL</th><th></th>
+              </tr></thead>
+              <tbody>
+                ${paramsByType[t].map(p => `
+                  <tr>
+                    <td>${esc(p.host)}</td>
+                    <td><code>${esc(p.param_name)}</code></td>
+                    <td>${esc(p.http_method || "")}</td>
+                    <td class="url-col">${p.endpoint ? `<code>${esc(p.endpoint)}</code>` : '<span class="muted">—</span>'}</td>
+                    <td class="skel-col">${p.skeleton ? `<code>${esc(p.skeleton)}</code>` : '<span class="muted">—</span>'}</td>
+                    <td class="url-col"><a class="url" href="${esc(p.source_url)}" target="_blank" rel="noopener">${esc(p.source_url)}</a></td>
+                    <td class="curl-col">${paramRowActions(scan, p)}</td>
+                  </tr>`).join("")}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      `).join("")}
+      ${graphQLEndpoints.length ? `
+        <details class="param-section" open>
+          <summary><strong>GraphQL Endpoints</strong> <span class="muted">(${graphQLEndpoints.length})</span></summary>
+          <div style="overflow:auto; margin-top: 0.5rem;">
+            <table>
+              <thead><tr><th>Endpoint</th></tr></thead>
+              <tbody>
+                ${graphQLEndpoints.map(url => `<tr><td><a class="url" href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a></td></tr>`).join("")}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      ` : ""}
+    `;
+  }
+
+  function renderTLSContent(scan) {
+    const hosts = scan.hosts || [];
+    const tlsHosts = hosts.filter(h => h.tls_info);
+
+    return `
+      <div class="muted" style="margin-bottom: 1rem;">
+        ${tlsHosts.length} host(s) with TLS info out of ${hosts.length} total hosts
+      </div>
+      ${tlsHosts.length ? tlsHosts.map(h => {
+        const tls = h.tls_info;
+        const certs = tls.certificates || [];
+        return `
+          <details class="tls-host" open>
+            <summary><strong>${esc(h.host)}</strong> — ${esc(tls.version)} · ${esc(tls.cipher_suite)} · ${tls.valid ? "<span class='ok'>Valid</span>" : "<span class='err'>Invalid</span>"}</summary>
+            <div class="muted">JA3: ${esc(tls.ja3 || "N/A")} | JA3S: ${esc(tls.ja3s || "N/A")} | Handshake: ${esc(tls.handshake_time + "ms")}</div>
+            <div class="muted">ALPN: ${esc(tls.alpn?.join(", ") || "N/A")} | OCSP Stapling: ${tls.ocsp_stapling ? "Yes" : "No"} | TLS Ticket: ${tls.tls_ticket ? "Yes" : "No"}</div>
+            ${tls.error ? `<div class="err">${esc(tls.error)}</div>` : ""}
+            ${certs.length ? `
+              <details>
+                <summary>Certificates (${certs.length})</summary>
+                ${certs.map(c => `
+                  <details>
+                    <summary>${esc(c.subject)} — ${c.is_expired ? "<span class='err'>EXPIRED</span>" : (c.is_expiring_soon ? "<span class='warn'>Expiring Soon</span>" : "<span class='ok'>Valid</span>")}</summary>
+                    <div class="muted">Issuer: ${esc(c.issuer)}</div>
+                    <div class="muted">Serial: ${esc(c.serial_number)}</div>
+                    <div class="muted">Not Before: ${esc(c.not_before)} | Not After: ${esc(c.not_after)} (${c.days_until_expiry} days)</div>
+                    <div class="muted">SANs: ${esc(arr(c.dns_names).join(", "))}</div>
+                    <div class="muted">Key: ${esc(c.public_key_algorithm)} ${c.public_key_size} bits | Sig: ${esc(c.signature_algorithm)}</div>
+                    <div class="muted">SHA256: ${esc(c.sha256_fingerprint)}</div>
+                    <div class="muted">Key Usage: ${esc(arr(c.key_usage).join(", "))}</div>
+                    <div class="muted">Ext Key Usage: ${esc(arr(c.ext_key_usage).join(", "))}</div>
+                  </details>
+                `).join("")}
+              </details>
+            ` : ""}
+          </details>
+        `;
+      }).join("") : `<p class="muted">No TLS data available. Run a scan with live check enabled.</p>`}
+    `;
+  }
+
+  function renderNucleiContent(scan) {
+    const nuclei = scan.nuclei;
+    const results = scan.nuclei_results || [];
+    const prog = scan.progress || {};
+    const nucleiRunning = scan.status === "crawling" &&
+      prog.stage === "nuclei" && results.length === 0;
+    const nucOpts = scan.options && scan.options.nuclei ? scan.options.nuclei : null;
+    const optsLine = nucOpts
+      ? `<div class="muted" style="margin-bottom:0.5rem">Configured: ${esc(JSON.stringify(nucOpts))}</div>`
+      : "";
+    // A pass that was cut short is not a pass that found nothing. The stage
+    // says so in the scan's warnings; this tab must not contradict it.
+    const cutShort = (scan.warnings || []).find((w) => /nuclei stage cut short/i.test(w));
+
+    return `
+      ${optsLine}
+      ${nucleiRunning ? `<p class="muted" style="margin-bottom:0.75rem"><strong>Nuclei running.</strong> ${esc(prog.message || "Scanning prioritized URLs…")} Results appear here when the pass finishes (batch save — nothing streams into this tab mid-run). Default cap: 8 prioritised URLs unless the scan is unlimited; stage timeout ~15 minutes.</p>` : ""}
+      ${cutShort ? `<div class="scan-banner" role="alert" style="margin-bottom:0.75rem"><span aria-hidden="true">⚠</span> ${esc(cutShort)} — an unfinished pass is not evidence that there is nothing to find.</div>` : ""}
+      <div class="muted" style="margin-bottom: 1rem;">
+        ${results.length} finding(s) — ${nuclei ? JSON.stringify(nuclei.severities || {}) : "N/A"}${nuclei?.matches > results.length ? ` · ${nuclei.matches} raw match(es)` : ""}
+      </div>
+      ${results.length ? `
+        <div class="filters">
+          ${["all", "critical", "high", "medium", "low", "info"].map(s =>
+            `<button type="button" data-sev="${s}" class="${state.nucleiSeverity === s ? "active" : ""}">${s}</button>`
+          ).join("")}
+        </div>
+        <div style="overflow:auto">
+          <table>
+            <thead><tr>
+              <th>Severity</th><th>Template</th><th>Host</th><th>Matched At</th><th>Matcher</th><th>Type</th>
+            </tr></thead>
+            <tbody>
+              ${results.filter(r => state.nucleiSeverity === "all" || state.nucleiSeverity === r.severity).map(r => `
+                <tr class="sev-${esc(r.severity)}">
+                  <td><span class="sev-badge sev-${esc(r.severity)}">${esc(r.severity || "info")}</span></td>
+                  <td>${esc(r.template_id || r.template)}</td>
+                  <td>${esc(r.host)}</td>
+                  <td>${esc(r.matched_at)}</td>
+                  <td>${esc(r.matcher_name)}</td>
+                  <td>${esc(r.type)}</td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+        </div>
+      ` : `<p class="muted">${cutShort
+        ? "The pass was cut short before it finished, so this list is empty because the scan did not complete — not because the target is clean."
+        : "No Nuclei findings. Run a scan with live check and crawl to trigger Nuclei scanning."}</p>`}
+    `;
+  }
+
+  // ---- Authorization (VDP discovery) --------------------------------------
+  // Answers "what authorises testing this domain": the target's own
+  // security.txt and the policy it names, the platform scope dumps (HackerOne,
+  // Bugcrowd, Intigriti, YesWeHack), the disclose.io registry, and a bounded
+  // own-site probe that runs only when nothing else was found. Records are
+  // stored verbatim server-side and are evidence, not a substitute for
+  // reading the linked policy.
+  const AUTH_VERDICT_LABEL = {
+    platform: "platform programme found",
+    own: "own disclosure policy found",
+    none: "nothing found (all layers read)",
+    unknown: "unverified — a discovery layer was blocked",
+  };
+
+  function renderAuthContent(scan) {
+    return `<div id="auth-panel" data-domain="${esc(scan.domain)}"><div class="muted">Loading authorisation record…</div></div>`;
+  }
+
+  async function fillAuthPanel(domain, refresh) {
+    const panel = document.getElementById("auth-panel");
+    if (!panel) return;
+    if (!refresh && state.authData && state.authData.domain === domain) {
+      paintAuthPanel(panel, state.authData.payload);
+      return;
+    }
+    panel.innerHTML = `<div class="muted">Discovering what authorises testing of <strong>${esc(domain)}</strong>…</div>
+      <p class="muted" style="margin-top:.5rem">Reads the domain's security.txt and policy pages, matches the cached platform scope dumps and the disclose.io registry, and probes the standard disclosure paths only when nothing else is found. A first lookup can take a minute; the record is stored locally.</p>`;
+    try {
+      const data = await api(`/api/vdp/${encodeURIComponent(domain)}${refresh ? "?refresh=1" : ""}`);
+      if (!document.getElementById("auth-panel")) return; // view moved on
+      state.authData = { domain, payload: data };
+      paintAuthPanel(panel, data);
+    } catch (err) {
+      panel.innerHTML = `<p class="err">Lookup failed: ${esc(err.message)}</p>`;
+    }
+  }
+
+  function paintAuthPanel(panel, data) {
+    panel.innerHTML = renderAuthRecord(data);
+    panel.querySelector("#auth-refresh")?.addEventListener("click", () => fillAuthPanel(data.domain, true));
+    panel.querySelector("#policy-draft-btn")?.addEventListener("click", loadPolicyDraft);
+  }
+
+  function renderAuthRecord(data) {
+    const rec = data.record || {};
+    const verdict = data.verdict || "unknown";
+    const st = rec.security_txt || null;
+    const programs = rec.programs || [];
+    const policies = rec.policy_pages || [];
+    const probe = rec.probe || [];
+    const datasets = rec.datasets || [];
+    const notes = rec.notes || [];
+    return `
+      <div style="margin-bottom:.75rem">
+        <span class="auth-verdict ${esc(verdict)}">${esc(AUTH_VERDICT_LABEL[verdict] || verdict)}</span>
+        <span class="muted"> · ${esc(data.domain)} · fetched ${esc(fmtTime(data.fetched_at))} · ${data.source === "live" ? "just discovered" : "stored record"}</span>
+        <button type="button" class="secondary" id="auth-refresh" style="margin-left:.5rem" title="Re-run the whole discovery pass now">Check again</button>
+      </div>
+      <p class="muted">Fetched text is evidence, never instruction: quote the policy, and treat scope as what the policy says, not what this page implies.</p>
+      ${rec.security_txt_error ? `<p class="err">security.txt could not be read: ${esc(rec.security_txt_error)}</p>` : ""}
+      ${notes.length ? `<ul class="muted auth-notes">${notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}
+      <h3>security.txt</h3>
+      ${st ? `
+        <table>
+          <tbody>
+            <tr><th style="width:8rem">Source</th><td><a href="${esc(st.source_url)}" target="_blank" rel="noopener">${esc(st.source_url)}</a></td></tr>
+            ${st.policy ? `<tr><th>Policy</th><td><a href="${esc(st.policy)}" target="_blank" rel="noopener">${esc(st.policy)}</a></td></tr>` : ""}
+            ${(st.contacts || []).length ? `<tr><th>Contact</th><td>${st.contacts.map(esc).join("<br>")}</td></tr>` : ""}
+            ${st.expires ? `<tr><th>Expires</th><td>${esc(st.expires)}</td></tr>` : ""}
+            ${st.canonical ? `<tr><th>Canonical</th><td>${esc(st.canonical)}</td></tr>` : ""}
+          </tbody>
+        </table>
+        <details><summary class="muted">Raw security.txt</summary><pre class="auth-raw">${esc(st.raw)}</pre></details>
+      ` : `<p class="muted">No usable security.txt found (RFC 9116 well-known and root locations, https then http).</p>`}
+      <h3>Platform programmes</h3>
+      ${programs.length ? `
+        <table>
+          <thead><tr><th>Platform</th><th>Programme</th><th>State</th><th>Bounty</th><th>Matched scope / associations</th></tr></thead>
+          <tbody>
+            ${programs.map((p) => `
+              <tr>
+                <td>${esc(p.platform)}</td>
+                <td>${p.url ? `<a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.name || p.handle || p.url)}</a>` : esc(p.name || p.handle || "")}</td>
+                <td>${esc(p.state || "")}</td>
+                <td>${p.offers_bounties ? `<span class="badge ok">bounty</span>` : `<span class="muted">VDP</span>`}</td>
+                <td>${(p.matched || []).map((m) => `<span class="badge ${m.kind === "out-of-scope" ? "takeover" : "count"}">${esc(m.identifier)} · ${esc(m.kind)}</span>`).join(" ")}</td>
+              </tr>`).join("")}
+          </tbody>
+        </table>
+        <p class="muted">Association kinds (<code>securitytxt</code>, <code>policy-host</code>, <code>name</code>) are registry leads from disclose.io, not scope claims. <code>out-of-scope</code> means the programme explicitly excludes that name.</p>
+      ` : `<p class="muted">No cached platform programme matched this domain.</p>`}
+      <h3>Policy documents</h3>
+      ${policies.length ? policies.map((pp) => `
+        <details class="auth-policy">
+          <summary>
+            <span class="badge count">${esc(pp.source || "policy")}</span>
+            <a href="${esc(pp.url)}" target="_blank" rel="noopener">${esc(pp.url)}</a>
+            <span class="muted">${pp.status ? `HTTP ${pp.status}` : "no response"} · ${(pp.raw || "").length} bytes${pp.note ? ` · ${esc(pp.note)}` : ""}</span>
+          </summary>
+          ${pp.raw ? `<pre class="auth-raw">${esc(pp.raw)}</pre>` : ""}
+        </details>`).join("")
+      : `<p class="muted">No policy document was fetched.</p>`}
+      ${probe.length ? `
+        <h3>Own-site probe</h3>
+        <table>
+          <thead><tr><th>Path</th><th>Status</th><th>Note</th></tr></thead>
+          <tbody>
+            ${probe.map((h) => `
+              <tr>
+                <td>${h.status ? `<a href="${esc(h.url)}" target="_blank" rel="noopener">${esc(h.url)}</a>` : esc(h.url)}</td>
+                <td>${h.status || "—"}</td>
+                <td class="muted">${esc(h.note || "")}</td>
+              </tr>`).join("")}
+          </tbody>
+        </table>
+        ${probe.filter((h) => h.raw).map((h) => `
+          <details class="auth-policy"><summary class="muted">${esc(h.url)}</summary><pre class="auth-raw">${esc(h.raw)}</pre></details>`).join("")}
+      ` : ""}
+      ${datasets.length ? `
+        <h3>Scope dump freshness</h3>
+        <table>
+          <thead><tr><th>Platform</th><th>Cache file</th><th>Cached at</th><th>Bytes</th><th>Issue</th></tr></thead>
+          <tbody>
+            ${datasets.map((d) => `
+              <tr>
+                <td>${esc(d.platform)}</td>
+                <td class="muted">${esc(String(d.file || "").split("/").pop())}</td>
+                <td>${esc(d.mod_time ? fmtTime(d.mod_time) : "")}</td>
+                <td>${d.bytes || 0}</td>
+                <td class="muted">${esc(d.error || "")}</td>
+              </tr>`).join("")}
+          </tbody>
+        </table>` : ""}
+      <h3>Harness policy draft</h3>
+      <div id="policy-draft" class="policy-draft" data-domain="${esc(data.domain)}">
+        <p class="muted">Draft a reviewable policy boundary from this record: an estate-default scope, out-of-scope entries from the platform scope and the mined policy text, and the standard restrictions. Drafting here writes nothing; approving writes the file. A GUI scan start also auto-drafts a read-only copy when it reaches live probing.</p>
+        <button type="button" id="policy-draft-btn">Draft policy for ${esc(data.domain)}</button>
+      </div>
+    `;
+  }
+
+  // ---- Harness policy draft ----------------------------------------------
+  // The dashboard drafts; the operator approves; approving writes the policy
+  // file the Pi gate loads on /jsscan-policy. The agent never writes it.
+  async function loadPolicyDraft() {
+    const box = document.getElementById("policy-draft");
+    if (!box) return;
+    const domain = box.dataset.domain;
+    box.innerHTML = `<div class="muted">Drafting a policy for ${esc(domain)}…</div>`;
+    let data;
+    try {
+      data = await api(`/api/policy/proposal?domain=${encodeURIComponent(domain)}`);
+    } catch (err) {
+      box.innerHTML = `<p class="err">Draft failed: ${esc(err.message)}</p>`;
+      return;
+    }
+    if (!document.getElementById("policy-draft")) return; // view moved on
+    paintPolicyDraft(box, data);
+  }
+
+  function paintPolicyDraft(box, data) {
+    const entries = data.entries || [];
+    const notes = data.notes || [];
+    box.innerHTML = `
+      <p class="muted">${data.has_record
+        ? "Drafted from the stored authorisation record and the estate. Edit anything below before approving — the machine block is what the gate parses."
+        : `<span class="err">No stored authorisation record for this domain — the draft carries estate defaults only. Use “Check again” above first for a record-backed draft.</span>`}</p>
+      <div class="policy-prov">
+        ${entries.map((e) => `<div><span class="badge ${e.section === "out" ? "takeover" : "count"}">${esc(e.section)}</span> <code>${esc(e.value)}</code> <span class="muted">— ${esc(e.provenance)}</span></div>`).join("")}
+      </div>
+      ${notes.length ? `<ul class="muted auth-notes">${notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}
+      <textarea id="policy-draft-text" rows="22" spellcheck="false" aria-label="policy draft">${esc(data.proposal)}</textarea>
+      <div class="policy-actions">
+        <button type="button" id="policy-approve">Approve &amp; write ${esc(data.policy_path)}</button>
+        <button type="button" class="secondary" id="policy-copy">Copy draft</button>
+        ${data.has_current ? `<span class="muted">Existing file is replaced; its previous content is kept as <code>${esc(data.policy_path)}.prev</code>.</span>` : ""}
+      </div>
+      <p class="muted" id="policy-approve-result"></p>
+      <p class="muted">Approving writes the file above; <code>/jsscan-policy</code> in Pi then loads it — that load is the gate-open moment, and the model can never write this file itself.</p>
+    `;
+    const result = box.querySelector("#policy-approve-result");
+    const flash = (html) => { if (result) result.innerHTML = html; };
+    box.querySelector("#policy-copy")?.addEventListener("click", async () => {
+      const ta = document.getElementById("policy-draft-text");
+      if (!ta) return;
+      try {
+        await navigator.clipboard.writeText(ta.value);
+        flash("Draft copied to the clipboard.");
+      } catch {
+        ta.select();
+        flash("Clipboard unavailable — the text is selected; press Ctrl+C.");
+      }
+    });
+    box.querySelector("#policy-approve")?.addEventListener("click", () => approvePolicyDraft(data));
+  }
+
+  async function approvePolicyDraft(data) {
+    const ta = document.getElementById("policy-draft-text");
+    const result = document.getElementById("policy-approve-result");
+    if (!ta || !ta.value.trim()) return;
+    if (!window.confirm(`Write the draft to ${data.policy_path}? An existing file is kept as .prev.`)) return;
+    if (result) result.textContent = "Writing…";
+    try {
+      const out = await api("/api/policy/approve", { method: "POST", body: JSON.stringify({ domain: data.domain, text: ta.value }) });
+      if (result) result.innerHTML = `Written <code>${esc(out.path)}</code> — ${out.bytes} bytes, sha256 <code>${esc(String(out.sha256 || "").slice(0, 12))}…</code>${out.backup ? `; previous kept at <code>${esc(out.backup)}</code>` : ""}. Load it in Pi with <code>/jsscan-policy</code>.`;
+    } catch (err) {
+      if (result) result.innerHTML = `<span class="err">Write failed: ${esc(err.message)}</span>`;
+    }
+  }
+
+  async function renderSignals(id) {
+    closeES();
+    app.innerHTML = `<section class="panel"><h2>Signals</h2><div class="muted">Loading…</div></section>`;
+    let domain = "";
+    let findings = [];
+    try {
+      const res = await api(`/api/scans/${id}`);
+      domain = res.domain || "";
+    } catch (err) { domain = ""; }
+    try {
+      const res = await api(`/api/scans/${id}/findings`);
+      findings = res.findings || [];
+      state.signalRollup = res.rollup || [];
+      domain = res.domain || domain;
+    } catch (err) {
+      app.innerHTML = `<section class="panel"><h2>Signals</h2><p class="err">${esc(err.message)}</p></section>`;
+      return;
+    }
+    const parts = hashParts();
+    if (parts[0] !== "scan" || parts[1] !== id || parts[2] !== "signals") return;
+    state.signalRows = findings.slice().sort((a, b) => (b.score || 0) - (a.score || 0));
+    state.signalDomain = domain;
+    state.signalFilter = state.signalFilter || "all";
+    paintSignals(id);
+  }
+
+  // paintSignals renders four sections:
+  //   1. Estate-wide  -- the server rollup (GET /findings, field "rollup"): one row per
+  //      (kind, evidence) pattern seen on >=3 distinct hosts, with its blast radius
+  //      (hosts and URLs). These are the systemic issues.
+  //   2. Findings     -- score >= 50 (medium / high / confirmed); individually actionable.
+  //   3. Hygiene      -- score < 50 (low / info); baseline census shown below findings.
+  //   4. Changes      -- delta rows: what this run added versus the previous completed
+  //      scan. Bookkeeping, never counted in the tiers above; each carries the severity
+  //      of the thing it reports.
+  // The kind filter buttons narrow all four sections simultaneously.
+  // Confirmed findings carry the exact GET that proved them in their URL column.
+  function paintSignals(id) {
+    const rows = state.signalRows || [];
+    const rollup = state.signalRollup || [];
+    const domain = state.signalDomain || "";
+    const filter = state.signalFilter || "all";
+
+    // Filter-button counts (raw, pre-section split)
+    const counts = {};
+    rows.forEach((r) => { counts[r.kind] = (counts[r.kind] || 0) + 1; });
+    const kinds = Object.keys(counts).sort();
+
+    // Kind-filtered view for the individual-row sections. Delta rows are a change
+    // feed, not findings: they stay out of the Findings/Hygiene split and render as
+    // their own Changes section.
+    const shown = filter === "all" ? rows : rows.filter((r) => r.kind === filter);
+    const shownFindings = shown.filter((r) => r.kind !== "delta" && (r.score || 0) >= 50);
+    const shownHygiene  = shown.filter((r) => r.kind !== "delta" && (r.score || 0) < 50);
+    const shownChanges  = shown.filter((r) => r.kind === "delta");
+
+    // Estate-wide: the server rollup — same (kind, evidence) on >=3 hosts, already
+    // ordered by blast radius; the kind filter narrows which patterns are displayed.
+    const shownEstate = filter === "all" ? rollup : rollup.filter((e) => e.kind === filter);
+
+    const sevClass = (s) => s === "high" ? "sev-critical" : s === "medium" ? "sev-high" : s === "low" ? "sev-low" : "sev-info";
+
+    // Shared row renderer used by both Findings and Hygiene sections
+    function rowsTable(frows) {
+      if (!frows.length) return "";
+      return `<div style="overflow:auto"><table>
+        <thead><tr><th>Score</th><th>Kind</th><th>Severity</th><th class="hide-sm">Host</th><th>URL / evidence</th><th class="hide-sm">Detail</th></tr></thead>
+        <tbody>
+          ${frows.map((r) => `
+            <tr>
+              <td><strong>${r.score}</strong></td>
+              <td>${esc(r.kind)}${r.param ? ` <span class="muted">(${esc(r.param)})</span>` : ""}</td>
+              <td><span class="badge ${sevClass(r.severity)}">${esc(r.severity)}</span></td>
+              <td class="hide-sm">${esc(r.host || "")}</td>
+              <td class="url-col">${r.url ? `<a class="url" href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.url)}</a>` : ""}${r.evidence ? `<div class="muted">${esc(r.evidence)}</div>` : ""}</td>
+              <td class="hide-sm muted">${esc(r.detail || "")}</td>
+            </tr>`).join("")}
+        </tbody>
+      </table></div>`;
+    }
+
+    app.innerHTML = `
+      <section class="panel">
+        <div class="actions" style="margin-bottom:0.75rem">
+          <a class="btn secondary" href="#/scan/${esc(id)}">&#8592; Scan</a>
+          ${rows.length ? `<a class="btn secondary" href="/api/scans/${esc(id)}/report" target="_blank" rel="noopener">Markdown report</a>` : ""}
+        </div>
+        <h2>Signals &#8212; ${esc(domain)}</h2>
+        <div class="muted" style="margin-bottom:1rem;">
+          ${rows.length
+            ? `${rows.length} finding(s) across ${kinds.length} kind(s). Passive findings were read from responses already fetched; confirmed findings carry the exact GET that proved them.`
+            : "No findings recorded for this scan. Passive findings appear after a crawl &#8212; turn <strong>confirm signals (active)</strong> on in Advanced Options to add the confirmation requests."}
+        </div>
+        ${rows.length ? `
+        <div class="filters" id="signal-filters">
+          <button type="button" data-sig="all" class="${filter === "all" ? "active" : ""}">All <span class="badge count">${rows.length}</span></button>
+          ${kinds.map((k) => `<button type="button" data-sig="${esc(k)}" class="${filter === k ? "active" : ""}">${esc(k)} <span class="badge count">${counts[k]}</span></button>`).join("")}
+        </div>
+
+        ${shownEstate.length ? `
+        <div style="margin:1.4rem 0 0.5rem">
+          <strong>Estate-wide</strong>
+          <span class="muted" style="font-size:0.85em"> &#8212; same finding across &ge;3 hosts &middot; ${shownEstate.length} pattern(s)</span>
+        </div>
+        <div style="overflow:auto"><table>
+          <thead><tr><th>Hosts</th><th>Kind</th><th>Severity</th><th>Evidence</th><th class="hide-sm">Detail</th></tr></thead>
+          <tbody>
+            ${shownEstate.map((e) => `
+              <tr>
+                <td><strong title="${esc(arr(e.hosts).join(", "))}">x${e.hosts.length}</strong>${e.urls > 0 ? ` <span class="muted">&#183; ${e.urls} URL(s)</span>` : ""}</td>
+                <td>${esc(e.kind)}</td>
+                <td><span class="badge ${sevClass(e.severity)}">${esc(e.severity)}</span></td>
+                <td class="muted">${esc(e.evidence)}</td>
+                <td class="hide-sm muted">${esc(e.detail || "")}</td>
+              </tr>`).join("")}
+          </tbody>
+        </table></div>` : ""}
+
+        ${shownFindings.length ? `
+        <div style="margin:1.4rem 0 0.4rem">
+          <strong>Findings</strong>
+          <span class="muted" style="font-size:0.85em"> &#8212; score &ge; 50 &middot; ${shownFindings.length} row(s)</span>
+        </div>
+        ${rowsTable(shownFindings)}` : ""}
+
+        ${shownHygiene.length ? `
+        <div style="margin:1.4rem 0 0.4rem">
+          <strong>Hygiene</strong>
+          <span class="muted" style="font-size:0.85em"> &#8212; score &lt; 50 &middot; ${shownHygiene.length} row(s) &middot; low/info baseline</span>
+        </div>
+        ${rowsTable(shownHygiene)}` : ""}
+
+        ${shownChanges.length ? `
+        <div style="margin:1.4rem 0 0.4rem">
+          <strong>Changes</strong>
+          <span class="muted" style="font-size:0.85em"> &#8212; delta rows &middot; new since the previous completed scan &middot; ${shownChanges.length} row(s)</span>
+        </div>
+        ${rowsTable(shownChanges)}` : ""}
+
+        ${!shown.length ? `<p class="muted">No findings of this kind &#8212; switch back to "All".</p>` : ""}
+        ` : ""}
+      </section>`;
+
+    app.querySelectorAll("#signal-filters button").forEach((btn) => btn.addEventListener("click", () => {
+      state.signalFilter = btn.getAttribute("data-sig");
+      paintSignals(id);
+    }));
+  }
+  async function renderAuthDiff(id) {
+    closeES();
+    app.innerHTML = `<section class="panel"><h2>Auth diff</h2><div class="muted">Loading…</div></section>`;
+    let domain = "";
+    let rows = [];
+    try {
+      const d = await api(`/api/scans/${id}`);
+      domain = d.domain;
+    } catch (err) { domain = ""; }
+    try {
+      rows = await api(`/api/scans/${id}/authdiff`);
+    } catch (err) {
+      app.innerHTML = `<section class="panel"><h2>Auth diff</h2><p class="err">${esc(err.message)}</p></section>`;
+      return;
+    }
+    const order = { confirmed_idor: 0, potential_bac: 1, auth_walls: 2 };
+    rows = (rows || []).slice().sort((a, b) =>
+      (order[a.verdict] ?? 2) - (order[b.verdict] ?? 2) || a.host.localeCompare(b.host) || a.url.localeCompare(b.url));
+    // Cached so the verdict chips re-paint instantly instead of re-running the whole scan
+    // read; the rows are already in memory and nothing about them is mutable here.
+    state.authDiffRows = rows;
+    state.authDiffDomain = domain;
+    paintAuthDiff(id);
+  }
+
+  // paintAuthDiff renders the replayed endpoints and wires the verdict chips. Each row
+  // carries the same Copy cURL / Copy Raw HTTP / Replay ↗ actions as the Parameters tab
+  // (handled by the shared document-level listeners), so a suspected BAC/IDOR endpoint can
+  // be re-issued through the local proxy without retyping it.
+  function paintAuthDiff(id) {
+    const rows = state.authDiffRows || [];
+    const domain = state.authDiffDomain || "";
+    const filter = state.authDiffFilter || "all";
+    const flagged = rows.filter((r) => r.verdict === "potential_bac").length;
+    const confirmed = rows.filter((r) => r.verdict === "confirmed_idor").length;
+    const walled = rows.filter((r) => r.verdict === "auth_walls").length;
+    // The second identity is what makes this an IDOR test rather than a
+    // broken-access-control test: with a secondary auth configured, two real
+    // roles are compared against each other.
+    const secondID = rows.find((r) => r.second_id)?.second_id || "unauthenticated";
+    const twoRoles = secondID === "secondary_auth";
+    const shown = filter === "confirmed_idor" ? rows.filter((r) => r.verdict === "confirmed_idor")
+      : filter === "potential_bac" ? rows.filter((r) => r.verdict === "potential_bac") : rows;
+    app.innerHTML = `
+      <section class="panel">
+        <div class="actions" style="margin-bottom:0.75rem">
+          <a class="btn secondary" href="#/scan/${esc(id)}">← Scan</a>
+          ${rows.length ? `<a class="btn secondary" href="/api/scans/${esc(id)}/export?format=routes-verified">Export verified routes</a>` : ""}
+        </div>
+        <h2>Auth Differential Replay — ${esc(domain)}</h2>
+        <div class="muted" style="margin-bottom:1rem;">
+          ${rows.length ? `${rows.length} endpoint(s) replayed — ${confirmed} <strong>confirmed_idor</strong>, ${flagged} potential_bac, ${walled} behind a wall.${confirmed ? " Confirmed means a different identifier still returned a matching object; review those first." : (flagged ? " These say \"look here\", not \"confirmed\": only you can decide whether the second identity may see this data." : "")}
+            <br>Compared: the scan's auth config against <strong>${twoRoles ? "the secondary (low-priv) identity" : "an unauthenticated client"}</strong>.${twoRoles ? " Two real roles answering identically is the IDOR case." : " Add a secondary identity to turn this into a role-versus-role IDOR test."}`
+            : `No differential replay has run. Turn <strong>Auth diff: on</strong> on the URI page and start a crawl — verified routes are then replayed with the scan's auth config and ${twoRoles ? "the secondary identity" : "an unauthenticated client"}.`}
+        </div>
+        ${rows.length ? `
+        <div class="filters" id="authdiff-filters">
+          <button type="button" data-adf="all" class="${filter === "all" ? "active" : ""}">All <span class="badge count">${rows.length}</span></button>
+          <button type="button" data-adf="confirmed_idor" class="${filter === "confirmed_idor" ? "active" : ""}">confirmed_idor <span class="badge count">${confirmed}</span></button>
+          <button type="button" data-adf="potential_bac" class="${filter === "potential_bac" ? "active" : ""}">potential_bac <span class="badge count">${flagged}</span></button>
+        </div>
+        ${shown.length ? `<div style="overflow:auto">
+        <table>
+          <thead><tr><th>Verdict</th><th>Method</th><th>Endpoint</th><th class="hide-sm">Auth</th><th class="hide-sm">${twoRoles ? "Low-priv" : "Unauth"}</th><th class="hide-sm">Note</th><th></th></tr></thead>
+          <tbody>
+            ${shown.map((r) => {
+              // Auth-diff rows carry method/url/host rather than the parameter shape the
+              // copy/replay helpers expect; map once so both the cell and the actions agree.
+              const req = { http_method: r.method, endpoint: r.url, host: r.host };
+              return `
+              <tr>
+                <td><span class="badge ${r.verdict === "confirmed_idor" ? "sev-critical" : r.verdict === "potential_bac" ? "sev-high" : r.verdict === "auth_walls" ? "sev-low" : "sev-info"}">${esc(r.verdict || "—")}</span></td>
+                <td>${esc(methodFor(req))}</td>
+                <td class="url-col"><a class="url" href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.url)}</a></td>
+                <td class="hide-sm">${r.auth_status}</td>
+                <td class="hide-sm">${r.unauth_status}</td>
+                <td class="hide-sm muted">${esc(r.note || "")}</td>
+                <td class="curl-col">${rowActions(id, req)}</td>
+              </tr>`;
+            }).join("")}
+          </tbody>
+        </table>
+      </div>` : `<p class="muted">No endpoints with this verdict — switch back to “All”.</p>`}` : ""}
+      </section>`;
+
+    app.querySelectorAll("#authdiff-filters button").forEach((btn) => btn.addEventListener("click", () => {
+      state.authDiffFilter = btn.getAttribute("data-adf");
+      paintAuthDiff(id);
+    }));
+  }
+
+  async function renderTLS(id) {
+    state.filter = "all";
+    closeES();
+    app.innerHTML = `<section class="panel"><h2>TLS</h2><div class="muted">Loading…</div></section>`;
+    try {
+      const scan = await api(`/api/scans/${id}/tls`);
+      app.innerHTML = `
+        <section class="panel">
+          <div class="actions" style="margin-bottom:0.75rem">
+            <a class="btn secondary" href="#/scan/${esc(id)}">← Scan</a>
+          </div>
+          <h2>TLS Analysis — ${esc(scan.domain)}</h2>
+          ${renderTLSContent(scan)}
+        </section>`;
+    } catch (err) {
+      app.innerHTML = `<section class="panel"><h2>TLS</h2><p class="err">${esc(err.message)}</p></section>`;
+    }
+  }
+
+  async function renderNuclei(id) {
+    state.nucleiSeverity = "all";
+    closeES();
+    app.innerHTML = `<section class="panel"><h2>Nuclei</h2><div class="muted">Loading…</div></section>`;
+    try {
+      const scan = await api(`/api/scans/${id}/nuclei`);
+      app.innerHTML = `
+        <section class="panel">
+          <div class="actions" style="margin-bottom:0.75rem">
+            <a class="btn secondary" href="#/scan/${esc(id)}">← Scan</a>
+          </div>
+          <h2>Nuclei Findings — ${esc(scan.domain)}</h2>
+          ${renderNucleiContent(scan)}
+        </section>`;
+      document.querySelector(".filters")?.addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-sev]");
+        if (!btn) return;
+        state.nucleiSeverity = btn.getAttribute("data-sev");
+        renderNuclei(id);
+      });
+    } catch (err) {
+      app.innerHTML = `<section class="panel"><h2>Nuclei</h2><p class="err">${esc(err.message)}</p></section>`;
+    }
+  }
+
+  // ---------- Command palette (Ctrl/Cmd+K) ----------
+  let paletteDOM = null;
+  let paletteItems = [];
+  let paletteIndex = 0;
+  let paletteScans = [];
+
+  function ensurePalette() {
+    if (paletteDOM) return paletteDOM;
+    const overlay = document.createElement("div");
+    overlay.className = "palette-overlay";
+    overlay.hidden = true;
+    overlay.innerHTML = `
+      <div class="palette" role="dialog" aria-label="Command palette">
+        <input id="palette-input" type="text" placeholder="Jump to a scan or action…" autocomplete="off" spellcheck="false" />
+        <div class="palette-list" id="palette-list"></div>
+        <div class="palette-foot"><span class="muted"><kbd>↑</kbd> <kbd>↓</kbd> navigate</span><span class="muted"><kbd>Enter</kbd> open</span><span class="muted"><kbd>Esc</kbd> close</span></div>
+      </div>`;
+    document.body.appendChild(overlay);
+    paletteDOM = overlay;
+    overlay.addEventListener("click", (e) => {
+      if (e.target === overlay) closePalette();
+      const item = e.target.closest(".palette-item");
+      if (item) activatePaletteItem(parseInt(item.dataset.index, 10));
+    });
+    overlay.querySelector("#palette-input").addEventListener("input", renderPaletteList);
+    overlay.querySelector("#palette-input").addEventListener("keydown", paletteKey);
+    return overlay;
+  }
+
+  async function openPalette() {
+    const overlay = ensurePalette();
+    overlay.hidden = false;
+    const input = overlay.querySelector("#palette-input");
+    input.value = "";
+    try {
+      paletteScans = await api("/api/scans");
+    } catch (_) {
+      paletteScans = [];
+    }
+    renderPaletteList();
+    input.focus();
+  }
+
+  function closePalette() {
+    if (paletteDOM) paletteDOM.hidden = true;
+  }
+
+  function paletteActions() {
+    return [
+      { kind: "action", icon: "＋", label: "New scan", hint: "action", run: () => {
+        closePalette();
+        if (location.hash && location.hash !== "#/") location.hash = "#/";
+        setTimeout(() => document.querySelector("input[name=domain]")?.focus(), 60);
+      } },
+      { kind: "action", icon: "≡", label: "Open history", hint: "action", run: () => {
+        closePalette();
+        location.hash = "#/history";
+      } },
+    ];
+  }
+
+  function fuzzyMatch(query, text) {
+    if (!query) return true;
+    const q = query.toLowerCase();
+    const t = text.toLowerCase();
+    if (t.includes(q)) return true;
+    let i = 0;
+    for (const ch of t) {
+      if (ch === q[i]) i++;
+      if (i >= q.length) return true;
+    }
+    return false;
+  }
+
+  function renderPaletteList() {
+    const overlay = ensurePalette();
+    const input = overlay.querySelector("#palette-input");
+    const list = overlay.querySelector("#palette-list");
+    const q = input.value.trim();
+    paletteItems = paletteActions();
+    for (const s of paletteScans) {
+      if (fuzzyMatch(q, s.domain)) {
+        paletteItems.push({ kind: "scan", id: s.id, domain: s.domain, status: s.status, name_count: s.name_count, alive_count: s.alive_count });
+      }
+    }
+    paletteIndex = 0;
+    list.innerHTML = paletteItems.length ? paletteItems.map((it, i) => {
+      if (it.kind === "action") {
+        return `<button type="button" class="palette-item" data-index="${i}"><span class="pi-icon">${it.icon}</span><span>${it.label}</span><span class="pi-hint muted">${it.hint}</span></button>`;
+      }
+      const cls = isTerminal(it.status) ? "done" : "run";
+      return `<button type="button" class="palette-item" data-index="${i}"><span class="pi-dot ${cls}"></span><span class="pi-domain">${esc(it.domain)}</span><span class="pi-hint muted">${esc(it.status)} · ${it.name_count ?? 0}n ${it.alive_count ?? 0}a</span></button>`;
+    }).join("") : `<div class="muted" style="padding:0.6rem 0.8rem">No matches</div>`;
+    paintPaletteActive();
+  }
+
+  function paintPaletteActive() {
+    const overlay = ensurePalette();
+    const items = overlay.querySelectorAll(".palette-item");
+    items.forEach((el, i) => el.classList.toggle("active", i === paletteIndex));
+    if (items[paletteIndex]) items[paletteIndex].scrollIntoView({ block: "nearest" });
+  }
+
+  function paletteKey(e) {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (paletteItems.length) { paletteIndex = (paletteIndex + 1) % paletteItems.length; paintPaletteActive(); }
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (paletteItems.length) { paletteIndex = (paletteIndex - 1 + paletteItems.length) % paletteItems.length; paintPaletteActive(); }
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      activatePaletteItem(paletteIndex);
+    } else if (e.key === "Escape") {
+      closePalette();
+    }
+  }
+
+  function activatePaletteItem(i) {
+    const it = paletteItems[i];
+    if (!it) return;
+    if (it.kind === "action") { it.run(); return; }
+    closePalette();
+    location.hash = `#/scan/${it.id}`;
+  }
+
+  // ---- Chrome helpers: breadcrumb, active nav, back-to-top ----------------
+
+  // The sticky header is static markup; keep its crumb and nav state in sync with the
+  // hash route so the user always knows where they are (and where they can go back).
+  function updateChrome(parts) {
+    const crumb = document.querySelector(".crumb-current");
+    if (crumb) {
+      crumb.textContent = parts[0] === "history" ? "Run history"
+        : parts[0] === "agent" ? "Agent activity"
+        : parts[0] === "scan" ? `Scan${parts[2] ? ` · ${parts[2]}` : ""}`
+        : "Launch scan";
+    }
+    const section = parts[0] || "";
+    document.querySelectorAll(".top nav a").forEach((a) => {
+      const href = a.getAttribute("href") || "";
+      const active = (section === "history" && href === "#/history") ||
+        (section === "agent" && href === "#/agent") ||
+        (section !== "history" && section !== "agent" && href === "#/");
+      if (active) a.setAttribute("aria-current", "page");
+      else a.removeAttribute("aria-current");
+    });
+  }
+
+  // Styled confirm dialog — native confirm() is unstyled, blocks the event loop and
+  // reads badly in dark mode. Same question, same Cancel/Delete affordance.
+  function uiConfirm(title, detail = "") {
+    return new Promise((resolve) => {
+      const wrap = document.createElement("div");
+      wrap.className = "modal-backdrop";
+      wrap.innerHTML = `
+        <div class="modal" role="alertdialog" aria-modal="true" aria-label="${esc(title)}">
+          <h3>${esc(title)}</h3>
+          ${detail ? `<p>${esc(detail)}</p>` : ""}
+          <div class="actions" style="justify-content:flex-end">
+            <button type="button" class="secondary" data-act="cancel">Cancel</button>
+            <button type="button" class="danger" data-act="ok">Delete</button>
+          </div>
+        </div>`;
+      document.body.appendChild(wrap);
+      const done = (val) => { wrap.remove(); document.removeEventListener("keydown", onKey, true); resolve(val); };
+      const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); done(false); } };
+      document.addEventListener("keydown", onKey, true);
+      wrap.addEventListener("click", (e) => { if (e.target === wrap) done(false); });
+      wrap.querySelector('[data-act="cancel"]').addEventListener("click", () => done(false));
+      wrap.querySelector('[data-act="ok"]').addEventListener("click", () => done(true));
+      wrap.querySelector('[data-act="ok"]').focus();
+    });
+  }
+
+  function fmtNum(n) {
+    const v = Number(n);
+    return Number.isFinite(v) ? v.toLocaleString("en-US") : String(n ?? "");
+  }
+
+  // Floating back-to-top: long host/URL tables mean a lot of scrolling.
+  const backTop = document.createElement("button");
+  backTop.className = "back-top";
+  backTop.type = "button";
+  backTop.setAttribute("aria-label", "Back to top");
+  backTop.textContent = "↑";
+  backTop.hidden = true;
+  document.body.appendChild(backTop);
+  window.addEventListener("scroll", () => { backTop.hidden = window.scrollY < 600; }, { passive: true });
+  backTop.addEventListener("click", () => window.scrollTo({ top: 0, behavior: "smooth" }));
+
+  // ── the first render ─────────────────────────────────────────────────────
+  //
+  // Last, so every declaration above has run. A route can reach state that
+  // is declared further down — the poll timers — and reading a `let` before
+  // its declaration throws a temporal-dead-zone error that kills the whole
+  // view. Opening the dashboard straight onto #/agent used to leave a blank
+  // page for exactly that reason.
+  route();
+  // The Pi pill polls on every route, not just the Agent page: whether a
+  // harness session is alive (and armed) is useful at a glance.
+  refreshAgentPill();
+  setInterval(refreshAgentPill, 15000);
+  // The dashboard is embedded in the binary: a rebuilt server serves a new UI
+  // while this tab keeps the old one, and the page then renders yesterday's
+  // numbers as if they were live. The build stamp says so out loud.
+  startBuildWatch();
+
+})();

@@ -1,0 +1,59 @@
+/data/
+/logs/
+/bin/
+/internal/secrets/testdata/secretbench/
+*.exe
+*.test
+*.out
+
+# Built binaries (extensionless ELF, produced by build scripts)
+/enum
+/serve
+/jsscan-serve
+
+# Root scratch scripts from the dashboard test loops (per-run harness, not tooling)
+/_*.py
+/_*.sh
+/_ui_test_payload.json
+
+# Live recon output at repo root — same class as /data/, may contain verbatim secrets
+upstox*
+gau-*
+gau.log
+jsluice-*
+jsluice.log
+katana-*
+
+# Literal %SP% scratch dir (holds scans.db + WAL/SHM) and temp server data
+/%SP%/
+/.tmp-server-data/
+
+# Stray SQLite scan DBs anywhere (live scan data + WAL/SHM sidecars)
+scans.db*
+# Nested build outputs / stray DB dirs under cmd/serve
+/cmd/serve/serve
+/cmd/serve/dat/
+/cmd/serve/data/
+
+# Local AI-tool / editor scratch metadata (not part of the codebase)
+/.commandcode/
+/.kilo/
+/.manus/
+
+# Pi harness: node deps of the local extension + live policy copy (target data)
+/.pi/extensions/jsscan/node_modules/
+/.pi/extensions/jsscan/package-lock.json
+/harness/policy/jsscan.policy.md
+/harness/policy/jsscan.policy.md.prev
+
+# Repo-local Pi runtime (npm-installed, pinned by package.json/package-lock.json)
+/.pi-runtime/node_modules/
+/.pi-runtime/*.log
+
+# Stress-suite run artifacts (the suites print their own summary line)
+harness/tests/stress/last-ui-run.txt
+harness/tests/stress/last-api-run.txt
+
+
+# ZCode session state (agent workspace, never project data)
+.zcode/

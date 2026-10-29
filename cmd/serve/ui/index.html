@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="dark light" />
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f4f6fc" />
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0b1220" />
+  <meta name="description" content="JS Scanner — local attack-surface dashboard: subdomain enumeration, URI crawling, secret detection, TLS analysis and differential auth replay." />
+  <meta name="jsscan-build" content="{{BUILD}}" />
+  <title>JS Scanner</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/assets/styles.css" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%234f6ef7'/%3E%3Ctext x='16' y='21' font-family='Arial' font-size='11' font-weight='700' fill='white' text-anchor='middle'%3EJS%3C/text%3E%3C/svg%3E" />
+</head>
+<body>
+  <a href="#app" class="skip-link">Skip to main content</a>
+  <div class="noise" aria-hidden="true"></div>
+  <header class="top">
+    <div class="crumb-home">⌂</div>
+    <a class="brand-mini" href="#/">JS Scanner</a>
+    <span class="crumb-slash">/</span>
+    <span class="crumb-current">Launch scan</span>
+    <nav>
+      <a href="#/" aria-current="page">Launch scan</a>
+      <a href="#/history">Run history</a>
+      <a href="#/agent">Agent</a>
+    </nav>
+    <a class="top-status agent-pill" id="agent-pill" href="#/agent" title="Pi harness activity — click for the live log">
+      <span class="agent-dot" aria-hidden="true"></span><span id="agent-pill-text">Pi: —</span>
+    </a>
+    <div class="top-status"><span class="live-dot" aria-hidden="true"></span>Scanner online</div>
+    <button class="theme-toggle" id="theme-toggle" aria-label="Toggle dark/light mode" title="Toggle theme (T)">
+      <span class="theme-icon" aria-hidden="true">🌙</span>
+      <span class="theme-text">Dark</span>
+    </button>
+  </header>
+  <main id="app"></main>
+  <footer class="foot">
+    <span>JS Scanner — local security dashboard</span>
+    <span class="muted">Loopback only · Data under <code>data/</code> is sensitive</span>
+    <span class="muted" title="Build stamp — if this differs from the server, reload">build {{BUILD}}</span>
+  </footer>
+  <div class="toast-container" id="toast-container" aria-live="polite" aria-atomic="true"></div>
+  <div class="shortcut-help-overlay hidden" id="shortcut-help-overlay" role="dialog" aria-modal="true" aria-labelledby="shortcut-help-title">
+    <div class="shortcut-help">
+      <h3 id="shortcut-help-title">Keyboard Shortcuts</h3>
+      <table>
+        <thead>
+          <tr><th>Shortcut</th><th>Action</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><kbd>Ctrl</kbd>+<kbd>K</kbd></td><td>Open command palette</td></tr>
+          <tr><td><kbd>T</kbd></td><td>Toggle dark/light theme</td></tr>
+          <tr><td><kbd>N</kbd></td><td>New scan (from home)</td></tr>
+          <tr><td><kbd>H</kbd></td><td>Go to history</td></tr>
+          <tr><td><kbd>/</kbd></td><td>Focus search (on URI page)</td></tr>
+          <tr><td><kbd>?</kbd></td><td>Show this help</td></tr>
+          <tr><td><kbd>Esc</kbd></td><td>Close dialogs/palette</td></tr>
+        </tbody>
+      </table>
+      <div style="margin-top: 1rem; text-align: right;">
+        <button class="btn secondary" id="close-shortcut-help">Close</button>
+      </div>
+    </div>
+  </div>
+  <noscript>
+    <div style="max-width:640px;margin:4rem auto;padding:2rem;text-align:center;font-family:system-ui,sans-serif">
+      <h1>JS Scanner</h1>
+      <p>This dashboard is an interactive single-page app and requires JavaScript.</p>
+    </div>
+  </noscript>
+  <script src="/assets/app.js"></script>
+</body>
+</html>

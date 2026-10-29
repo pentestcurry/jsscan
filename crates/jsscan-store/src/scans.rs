@@ -1,0 +1,253 @@
+//! Scan lifecycle: create, transition, list, delete.
+//!
+//! Ported from `internal/platform/store_scans.go`. The delete path is the one
+//! with a history: it used to hold a hand-written list of eight tables, and six
+//! scan-owned tables were missing from it — `scan_params` the biggest — so
+//! deleting a scan left its parameters, secrets, findings and source names
+//! behind forever. The fix was a named list plus a test that reads the live
+//! schema and fails when a table grows a `scan_id` column that the list does
+//! not name. Both are ported.
+
+use anyhow::{anyhow, Result};
+use jsscan_core::model::{Event, Options, Scan, ScanListItem, Status};
+use jsscan_core::timeutil::now_rfc3339_nano;
+use rusqlite::{params, OptionalExtension};
+
+use crate::store::Store;
+
+/// Every table whose rows belong to exactly one scan. `DeleteScan` clears all
+/// of them before removing the scan row itself.
+///
+/// `tests/write.rs` reads the live schema and fails when a table gains a
+/// `scan_id` column that is missing here, so this list cannot silently fall
+/// behind the schema the way it did for six tables.
+pub const SCAN_SCOPED_TABLES: [&str; 14] = [
+    "scan_names",
+    "scan_hosts",
+    "scan_exclusions",
+    "scan_url_exclusions",
+    "scan_urls",
+    "scan_params",
+    "scan_secrets",
+    "scan_nuclei",
+    "scan_authdiff",
+    "scan_findings",
+    "scan_evidence",
+    "scan_module_exports",
+    "scan_source_names",
+    "scan_evidence_runs",
+];
+
+impl Store {
+    /// Insert a new scan in `queued`, stamping the creation time.
+    pub fn create_scan(&self, id: &str, options: &Options) -> Result<Scan> {
+        let created_at = now_rfc3339_nano();
+        let options_json = serde_json::to_string(options)?;
+        self.db().execute(
+            "INSERT INTO scans (id, domain, status, created_at, options_json) VALUES (?, ?, ?, ?, ?)",
+            params![
+                id,
+                options.domain,
+                Status::Queued.as_str(),
+                created_at,
+                options_json
+            ],
+        )?;
+
+        Ok(Scan {
+            id: id.to_string(),
+            domain: options.domain.clone(),
+            status: Status::Queued.as_str().to_string(),
+            created_at,
+            finished_at: None,
+            options: options.clone(),
+            warnings: Vec::new(),
+            error: String::new(),
+            stopped_stage: String::new(),
+            progress: None,
+            progress_at: String::new(),
+        })
+    }
+
+    /// Move a scan to `status`. A terminal status stamps `finished_at`; any
+    /// other status clears it, because a resumed scan is running again.
+    pub fn set_status(&self, id: &str, status: Status, error: &str) -> Result<()> {
+        let conn = self.db();
+        if status.is_terminal() {
+            conn.execute(
+                "UPDATE scans SET status=?, error=?, finished_at=? WHERE id=?",
+                params![status.as_str(), error, now_rfc3339_nano(), id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE scans SET status=?, error=?, finished_at=NULL WHERE id=?",
+                params![status.as_str(), error, id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The stage a stop interrupted, so resume knows where to continue.
+    pub fn set_stopped_stage(&self, id: &str, stage: &str) -> Result<()> {
+        self.db().execute(
+            "UPDATE scans SET stopped_stage=? WHERE id=?",
+            params![stage, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_stopped_stage(&self, id: &str) -> Result<()> {
+        self.db()
+            .execute("UPDATE scans SET stopped_stage='' WHERE id=?", [id])?;
+        Ok(())
+    }
+
+    /// Non-fatal warnings. `None` is stored as `[]`, not `null`.
+    pub fn set_warnings(&self, id: &str, warnings: Option<&[String]>) -> Result<()> {
+        let json = match warnings {
+            Some(list) => serde_json::to_string(list)?,
+            None => "[]".to_string(),
+        };
+        self.db().execute(
+            "UPDATE scans SET warnings_json=? WHERE id=?",
+            params![json, id],
+        )?;
+        Ok(())
+    }
+
+    /// Persist the latest progress frame. `progress_at` records when it was
+    /// written: a running scan whose snapshot stops moving is stalled, and the
+    /// dashboard says so instead of painting a live bar for a wedged crawl.
+    pub fn set_progress(&self, id: &str, progress: &Event) -> Result<()> {
+        let json = serde_json::to_string(progress)?;
+        self.db().execute(
+            "UPDATE scans SET progress_json=?, progress_at=? WHERE id=?",
+            params![json, now_rfc3339_nano(), id],
+        )?;
+        Ok(())
+    }
+
+    /// Recent scans, newest first, with name and alive counts.
+    pub fn list_scans(&self) -> Result<Vec<ScanListItem>> {
+        self.list_scans_filtered("")
+    }
+
+    /// Recent runs of one domain. The scan page's compare picker only ever wants
+    /// same-domain runs.
+    pub fn list_scans_by_domain(&self, domain: &str) -> Result<Vec<ScanListItem>> {
+        self.list_scans_filtered(domain)
+    }
+
+    fn list_scans_filtered(&self, domain: &str) -> Result<Vec<ScanListItem>> {
+        let where_clause = if domain.is_empty() {
+            ""
+        } else {
+            " WHERE domain = ?"
+        };
+        // The two counts are grouped once over the page rather than run as a
+        // correlated subquery per row (200 scans = 400 index walks). The CTE
+        // limits the page first, and the IN (...) lets each grouped scan seek
+        // only those ids.
+        let sql = format!(
+            r#"
+WITH recent AS (
+  SELECT id, domain, status, created_at, finished_at, error, options_json, progress_json, progress_at
+  FROM scans{where_clause}
+  ORDER BY created_at DESC
+  LIMIT 200
+)
+SELECT r.id, r.domain, r.status, r.created_at, r.finished_at, r.error,
+  COALESCE(n.c, 0), COALESCE(h.c, 0), COALESCE(r.options_json,''), COALESCE(r.progress_json,''),
+  COALESCE(r.progress_at,'')
+FROM recent r
+LEFT JOIN (SELECT scan_id, COUNT(*) c FROM scan_names
+           WHERE scan_id IN (SELECT id FROM recent) GROUP BY scan_id) n ON n.scan_id = r.id
+LEFT JOIN (SELECT scan_id, COUNT(*) c FROM scan_hosts
+           WHERE status='alive' AND scan_id IN (SELECT id FROM recent) GROUP BY scan_id) h ON h.scan_id = r.id
+ORDER BY r.created_at DESC"#
+        );
+
+        let conn = self.read_db();
+        let mut stmt = conn.prepare(&sql)?;
+        let args: Vec<&str> = if domain.is_empty() {
+            Vec::new()
+        } else {
+            vec![domain]
+        };
+        let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
+
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let status: String = row.get(2)?;
+            let options_json: String = row.get(8)?;
+            let progress_json: String = row.get(9)?;
+
+            let (schedule_interval_min, schedule_paused) =
+                match serde_json::from_str::<Options>(&options_json) {
+                    Ok(options) => (options.schedule_interval_min, options.schedule_paused),
+                    // Go ignores a parse failure and leaves the zero values; a
+                    // scan whose options cannot be parsed still belongs in the
+                    // history list.
+                    Err(_) => (0, false),
+                };
+            let progress = if progress_json.is_empty() {
+                None
+            } else {
+                serde_json::from_str::<Event>(&progress_json).ok()
+            };
+
+            out.push(ScanListItem {
+                id: row.get(0)?,
+                domain: row.get(1)?,
+                status,
+                created_at: row.get(3)?,
+                finished_at: row.get(4)?,
+                name_count: row.get(6)?,
+                alive_count: row.get(7)?,
+                error: row.get(5)?,
+                schedule_interval_min,
+                schedule_paused,
+                progress,
+                progress_at: row.get(10)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Whether the store knows this scan. The cheap existence check: the read
+    /// paths that call it must not pay for a scan load just to answer 404.
+    pub fn scan_exists(&self, id: &str) -> Result<bool> {
+        let found: Option<i64> = self
+            .read_db()
+            .query_row("SELECT 1 FROM scans WHERE id=? LIMIT 1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        Ok(found.is_some())
+    }
+}
+
+/// Remove a scan and every row keyed to it.
+///
+/// A missing scan is an error, not a silent success: the caller is a delete
+/// request, and answering `ok` for an id that was already gone hides a wrong id
+/// from the person who typed it.
+pub fn delete_scan(store: &Store, id: &str) -> Result<()> {
+    let mut conn = store.db();
+
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM scans WHERE id=?", [id], |row| {
+        row.get(0)
+    })?;
+    if count == 0 {
+        return Err(anyhow!("scan not found"));
+    }
+
+    let tx = conn.transaction()?;
+    // Table names are compile-time constants, not user input.
+    for table in SCAN_SCOPED_TABLES {
+        tx.execute(&format!("DELETE FROM {table} WHERE scan_id=?"), [id])?;
+    }
+    tx.execute("DELETE FROM scans WHERE id=?", [id])?;
+    tx.commit()?;
+    Ok(())
+}

@@ -1,0 +1,21 @@
+[package]
+name = "jsscan-parity"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "jsscan-parity"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+rusqlite.workspace = true
+
+[dev-dependencies]
+jsscan-core = { path = "../jsscan-core" }

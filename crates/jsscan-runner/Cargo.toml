@@ -1,0 +1,17 @@
+[package]
+name = "jsscan-runner"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+jsscan-core = { path = "../jsscan-core" }
+jsscan-enum = { path = "../jsscan-enum" }
+jsscan-evidence = { path = "../jsscan-evidence" }
+jsscan-crawl = { path = "../jsscan-crawl" }
+jsscan-store = { path = "../jsscan-store" }
+serde_json = "1"
+url = "2"
+jsscan-secrets = { path = "../jsscan-secrets" }
+jsscan-net = { path = "../jsscan-net" }
+jsscan-nuclei = { path = "../jsscan-nuclei" }
+regex.workspace = true

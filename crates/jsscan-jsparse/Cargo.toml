@@ -1,0 +1,16 @@
+[package]
+name = "jsscan-jsparse"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+oxc_allocator = "0.145"
+oxc_ast = "0.145"
+oxc_parser = "0.145"
+oxc_span = "0.145"
+oxc_ast_visit = "0.145"

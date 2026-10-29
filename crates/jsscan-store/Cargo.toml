@@ -1,0 +1,19 @@
+[package]
+name = "jsscan-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+jsscan-core = { path = "../jsscan-core" }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+jsscan-core = { path = "../jsscan-core" }

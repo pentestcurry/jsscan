@@ -1,0 +1,39 @@
+// Package evidence collects independent, read-only evidence about a scan's
+// hosts: OpenAPI/Swagger documents, historical URLs from the Wayback CDX API,
+// and optional public host lists. It deliberately does not crawl a target or
+// replay requests; verification is a separate, explicit step.
+package evidence
+
+import "time"
+
+const (
+	SourceOpenAPI     = "openapi"
+	SourceWayback     = "wayback"
+	SourceCertSpotter = "certspotter"
+	SourceRapidDNS    = "rapiddns"
+	SourceURLScan     = "urlscan"
+)
+
+// Row is one piece of evidence. Detail is stored verbatim — for an OpenAPI
+// document that is the raw spec, for a path it is the operation JSON. Values
+// are never masked or truncated here.
+type Row struct {
+	Source     string
+	Host       string
+	Kind       string
+	URL        string
+	Path       string
+	Method     string
+	StatusCode int
+	Title      string
+	Detail     string
+	FetchedAt  time.Time
+}
+
+// Result carries rows plus non-fatal source warnings (rate limits, an
+// unreachable archive, no spec found). A warning never discards rows that
+// another source did return.
+type Result struct {
+	Rows     []Row
+	Warnings []string
+}

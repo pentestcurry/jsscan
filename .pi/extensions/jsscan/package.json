@@ -1,0 +1,8 @@
+{
+  "name": "jsscan-pi-extension",
+  "private": true,
+  "description": "JS Scanner triage harness extension for Pi (M1) — local dependency pin",
+  "dependencies": {
+    "typebox": "1.4.2"
+  }
+}

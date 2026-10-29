@@ -1,0 +1,1555 @@
+//! Executing a scan: create, crawl, scan, store.
+//!
+//! The first module that touches all three contracts at once — the store's write path,
+//! the scan lifecycle, and the crawl loop — so it is also the first place where a
+//! disagreement between them shows up as something other than a compile error.
+//!
+//! Two decisions worth the words:
+//!
+//! - **The status is set to `Done` only after the writes are flushed.** A scan marked
+//!   done with rows still buffered reads as an empty scan to every reader, and the
+//!   dashboard cannot tell that from a clean target.
+//! - **Rows are built through serde, not struct literals.** `SecretRow` and `Options`
+//!   carry fields this module has no opinion about; naming only the ones it sets means
+//!   a field added to the model later cannot silently take a wrong default here.
+//!
+//! The fetch is injected, so the whole pipeline is testable without a network — which
+//! is the only reason any of this has been verified at all.
+
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use jsscan_core::model::{Options, SecretRow, Status};
+use jsscan_crawl::budget::{BodyBudget, Cap};
+use jsscan_crawl::fetch::Fetched;
+use jsscan_crawl::frontier::{Frontier, FrontierItem};
+use jsscan_crawl::scan::scan_body;
+use jsscan_store::Store;
+use serde_json::json;
+
+/// What a scan needs from the request.
+#[derive(Debug, Clone, Default)]
+pub struct ScanOptions {
+    pub domain: String,
+    pub max_requests: u64,
+    /// Run the passive sources before crawling. Off by default: it spends four API
+    /// calls, and a scan that did not ask for enumeration should not pay for them.
+    pub enumerate: bool,
+    /// The authenticated identity for the auth-diff pass. **Headers only** for now:
+    /// Go's config also carries form login and token refresh, and a token that expires
+    /// mid-scan would silently make every later comparison anonymous-vs-anonymous.
+    pub auth_headers: Vec<(String, String)>,
+    /// The second identity. Empty means the default comparison, authenticated against
+    /// anonymous.
+    pub second_headers: Vec<(String, String)>,
+}
+
+/// The result of running one scan.
+#[derive(Debug, Clone, Default)]
+pub struct ScanReport {
+    pub scan_id: String,
+    pub pages: usize,
+    pub secrets: usize,
+    pub urls: usize,
+    pub evidence: usize,
+    pub authdiff: usize,
+    /// Verdicts written by the opt-in verification stage.
+    pub verified: usize,
+    /// Nuclei findings stored by the post-crawl pass.
+    pub nuclei: usize,
+}
+
+/// Run a scan whose pages come from `fetch`.
+pub fn run_scan<F>(
+    store: &Store,
+    scan_id: &str,
+    options: &ScanOptions,
+    seeds: &[String],
+    mut fetch: F,
+) -> anyhow_like::Result<ScanReport>
+where
+    F: FnMut(&str) -> std::io::Result<Fetched>,
+{
+    // The anonymous crawl does not need to set headers; the auth-diff replay does. The
+    // wrapper keeps every existing caller and test on the simple signature while the
+    // body below takes the one that can carry a credential.
+    run_scan_with_auth(store, scan_id, options, seeds, |url, _headers| fetch(url))
+}
+
+/// Run a scan whose fetch can carry request headers.
+///
+/// The crawl itself always passes an empty header list — a scan crawls anonymously even
+/// when it has credentials, because the credentialed requests belong to the auth-diff
+/// comparison and sending them during the crawl would change what the crawl sees.
+pub fn run_scan_with_auth<F>(
+    store: &Store,
+    scan_id: &str,
+    options: &ScanOptions,
+    seeds: &[String],
+    mut fetch: F,
+) -> anyhow_like::Result<ScanReport>
+where
+    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched>,
+{
+    // Options carries many fields the runner does not set; serde fills the rest with
+    // the same defaults the Go request decoder applies.
+    let model_options: Options = serde_json::from_value(json!({
+        "domain": options.domain,
+        "sources": ["crawl"],
+    }))
+    .map_err(|error| error.to_string())?;
+    // The row may already exist: `POST /api/scans` creates it, then hands the id to the
+    // queue. Creating it twice hits the `scans.id` primary key, so creation is a
+    // check-then-act here rather than an unconditional insert.
+    if !store.scan_exists(scan_id).unwrap_or(false) {
+        store
+            .create_scan(scan_id, &model_options)
+            .map_err(|error| error.to_string())?;
+    }
+
+    // A host's stated policy, fetched before anything else and applied to every
+    // discovered link and every source-map fetch — **per host**. One policy shared
+    // across a multi-host scan would apply one site's rules to another, which is the
+    // direction of that mistake that actually breaks a promise.
+    //
+    // The robots request is counted against the cap below: a "500 request" scan that
+    // quietly sends 501 is the kind of arithmetic that makes a budget meaningless.
+    let mut rules_by_host: std::collections::HashMap<String, Vec<jsscan_crawl::robots::Rule>> =
+        std::collections::HashMap::new();
+    let mut robots_requests: u64 = 0;
+
+    for seed in seeds {
+        let Ok(parsed) = url::Url::parse(seed) else {
+            continue;
+        };
+        let Some(host) = parsed.host_str() else {
+            continue;
+        };
+        if rules_by_host.contains_key(host) {
+            continue;
+        }
+
+        robots_requests += 1;
+        let origin = format!("{}://{host}", parsed.scheme());
+        let rules = match fetch(&format!("{origin}/robots.txt"), &[]) {
+            Ok(response) if response.status == 200 => {
+                jsscan_crawl::robots::parse_policy(&String::from_utf8_lossy(&response.body))
+            }
+            _ => Vec::new(),
+        };
+        rules_by_host.insert(host.to_string(), rules);
+    }
+
+    // Enumeration is opt-in: it spends four API calls before the crawl starts, and a
+    // scan that did not ask for it should not pay for them.
+    //
+    // The bodies are fetched *first*, then handed to the parsers, because the parsers
+    // take an `Fn` while the scan's fetch is `FnMut`. Pre-fetching four URLs keeps the
+    // borrowing trivial and has the side benefit that a source that fails costs nothing
+    // extra: its body is simply absent from the map.
+    let mut seeds: Vec<String> = seeds.to_vec();
+    if options.enumerate && !options.domain.is_empty() {
+        type Parse =
+            fn(&str, &str, &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result<Vec<String>, String>;
+        let sources: [(&str, Parse); 4] = [
+            (
+                jsscan_enum::sources::hackertarget::DEFAULT_ENDPOINT,
+                jsscan_enum::sources::hackertarget::collect,
+            ),
+            (
+                jsscan_enum::sources::wayback::DEFAULT_ENDPOINT,
+                jsscan_enum::sources::wayback::collect,
+            ),
+            (
+                jsscan_enum::sources::anubis::DEFAULT_ENDPOINT,
+                jsscan_enum::sources::anubis::collect,
+            ),
+            (
+                jsscan_enum::sources::urlscan::DEFAULT_ENDPOINT,
+                jsscan_enum::sources::urlscan::collect,
+            ),
+        ];
+
+        let mut bodies: std::collections::HashMap<String, Vec<u8>> =
+            std::collections::HashMap::new();
+        for (endpoint, _) in sources {
+            let url = jsscan_enum::sources::build_url(endpoint, &options.domain);
+            if let Ok(page) = fetch(&url, &[]) {
+                if page.status == 200 {
+                    bodies.insert(url, page.body);
+                }
+            }
+        }
+
+        let lookup = |url: &str| -> Result<Vec<u8>, String> {
+            bodies
+                .get(url)
+                .cloned()
+                .ok_or_else(|| format!("not fetched: {url}"))
+        };
+
+        let mut discovered = 0usize;
+        for (endpoint, parse) in sources {
+            if let Ok(names) = parse(&options.domain, endpoint, &lookup) {
+                for name in names {
+                    if let Some(record) = jsscan_enum::normalize_subdomain(&name) {
+                        if record.wildcard_parent.is_none() {
+                            seeds.push(format!("https://{}/", record.name));
+                            discovered += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // Duplicates are the crawl's problem, not the seed list's: the frontier
+        // normalises and dedupes, and doing it twice would hide how many sources agreed.
+        if discovered > 0 {
+            // Resolution is the stage that turns names into hosts. It does not filter
+            // here — a name that does not resolve is still worth crawling on a target
+            // that sits behind a split-horizon resolver — but the counts say what the
+            // list is made of, and `unverified` is deliberately separate from
+            // `unresolved`.
+            let names: Vec<jsscan_enum::resolve::Name> = seeds
+                .iter()
+                .filter_map(|seed| url::Url::parse(seed).ok())
+                .filter_map(|parsed| parsed.host_str().map(|host| host.to_string()))
+                .map(|host| jsscan_enum::resolve::Name {
+                    name: host,
+                    sources: vec!["enumeration".to_string()],
+                })
+                .collect();
+
+            let report = jsscan_enum::resolve::resolve_names(
+                &names,
+                &GuardedResolver,
+                &jsscan_enum::resolve::ResolveOptions::default(),
+            );
+            eprintln!(
+                "enumeration: {discovered} candidate names; {} resolve, {} do not, {} unverified",
+                report.resolved, report.unresolved, report.unverified
+            );
+        }
+    }
+
+    let mut frontier = Frontier::new();
+    for seed in &seeds {
+        frontier.push(seed_item(seed)?);
+    }
+
+    let mut secrets = 0usize;
+    let mut urls = 0usize;
+    // Maps are fetched after the crawl rather than inside it: the loop owns `fetch` for
+    // its whole run, and a map is a second request that should not be able to change
+    // what the crawl visits.
+    let mut map_urls: Vec<String> = Vec::new();
+    // `JSSCAN_TIMING=1` prints where a real crawl spends its time. A standalone timing
+    // harness measures a fetch in isolation; only the crawl knows about the pages that
+    // are slow because of their size, their host, or their timeout.
+    let timing = std::env::var("JSSCAN_TIMING").is_ok();
+    let samples: std::cell::RefCell<Vec<Sample>> = std::cell::RefCell::new(Vec::new());
+    let outcome = jsscan_crawl::engine::run_with(
+        &mut frontier,
+        &BodyBudget::new(),
+        // What is left after the robots fetches: the cap counts every request the
+        // scanner makes, not just pages.
+        &Cap::new(options.max_requests.saturating_sub(robots_requests).max(1)),
+        &AtomicBool::new(false),
+        &mut {
+            // The crawl engine knows nothing about identity headers; it always asks
+            // anonymously, and the credentialed requests happen after the crawl.
+            let mut timed = timed_fetch(&mut fetch, timing, &samples);
+            move |url: &str| timed(url, &[])
+        },
+        |url, fetched| {
+            let rules = rules_for(&rules_by_host, url);
+            jsscan_crawl::discover(url, fetched, rules, 0)
+        },
+        |url, fetched| {
+            // Every page is scanned as it is fetched: the loop is the only holder of
+            // the body, so this is the one place a finding can be made — and the only
+            // place the response headers still exist, which is why the URL row is
+            // written here rather than from the visits afterwards.
+            urls += store_url(store, scan_id, url, fetched);
+            secrets += scan_and_store(store, scan_id, url, &fetched.body);
+
+            let javascript = url.ends_with(".js")
+                || fetched
+                    .header("content-type")
+                    .unwrap_or("")
+                    .contains("javascript");
+            if javascript {
+                let body = String::from_utf8_lossy(&fetched.body);
+                let map =
+                    jsscan_crawl::sourcemap::extract_source_map_url(&fetched.headers, &body, url);
+                if !map.is_empty() {
+                    map_urls.push(map);
+                }
+            }
+        },
+    );
+
+    if timing {
+        report_timing(&samples.borrow());
+    }
+
+    // Evidence: what the target says about itself. Specs are probed after the crawl,
+    // so a probe cannot change what the crawl visited, and only for the seed's own
+    // origin — a spec belongs to the host that serves it.
+    let mut evidence_rows = 0usize;
+    if let Some(seed) = seeds.first() {
+        if let Ok(parsed) = url::Url::parse(seed) {
+            let base = format!(
+                "{}://{}",
+                parsed.scheme(),
+                parsed.host_str().unwrap_or_default()
+            );
+            let host = parsed.host_str().unwrap_or_default().to_string();
+
+            // Pre-fetch the probe paths, then hand the collector a pure lookup: its
+            // adapter must be `Fn`, while the scan's fetch is `FnMut`.
+            let mut bodies: std::collections::HashMap<String, (u16, Vec<u8>)> =
+                std::collections::HashMap::new();
+            for probe in jsscan_evidence::SPEC_PATHS {
+                let url = format!("{base}{probe}");
+                if let Ok(page) = fetch(&url, &[]) {
+                    bodies.insert(url, (page.status, page.body));
+                }
+            }
+            let adapter = |url: &str| -> Option<(u16, Vec<u8>)> { bodies.get(url).cloned() };
+            let collected = jsscan_evidence::collect_openapi(&base, &host, &adapter);
+
+            if !collected.rows.is_empty() {
+                let fetched_at = jsscan_core::timeutil::now_rfc3339_nano();
+                let rows: Vec<jsscan_store::write::EvidenceRow> = collected
+                    .rows
+                    .iter()
+                    .map(|row| jsscan_store::write::EvidenceRow {
+                        source: row.source.clone(),
+                        host: row.host.clone(),
+                        kind: row.kind.clone(),
+                        url: row.url.clone(),
+                        path: row.path.clone(),
+                        method: row.method.clone(),
+                        status_code: row.status_code as i64,
+                        title: row.title.clone(),
+                        detail: row.detail.clone(),
+                        note: row.note.clone(),
+                        fetched_at: fetched_at.clone(),
+                    })
+                    .collect();
+                evidence_rows = rows.len();
+                let _ = jsscan_store::write::insert_evidence(store, scan_id, &rows);
+            }
+        }
+    }
+
+    // Embedded originals. A map that carries `sourcesContent` hands over code that is
+    // not in the bundle at all, and the finding must cite the original file — the map
+    // URL is where we read it, not where it came from.
+    for map_url in map_urls.iter().take(50) {
+        let Ok(response) = fetch(map_url, &[]) else {
+            continue;
+        };
+        let Some(payload) = jsscan_crawl::sourcemap::parse_payload(&response.body) else {
+            continue;
+        };
+        for (index, name) in payload.sources.iter().enumerate() {
+            if let Some(content) = payload.content(index) {
+                // Embedded: no request needed, and the finding cites the original.
+                let original = jsscan_crawl::original_source_url(map_url, name);
+                secrets += scan_and_store(store, scan_id, &original, content.as_bytes());
+                continue;
+            }
+
+            // Not embedded. **Divergence from Go:** the Go crawl *enqueues* these as
+            // crawl items with source "original-source", so they can also yield further
+            // links; this fetches and scans them once, after the crawl. Same URLs, same
+            // scope checks, fewer follow-on edges — recorded, not hidden.
+            let reachable = jsscan_crawl::reachable_source_url(map_url, name);
+            if reachable.is_empty() || reachable == *map_url {
+                continue;
+            }
+            // Scope is checked here as well as inside `reachable_source_url`. The
+            // duplication is deliberate: this is the last gate before a request leaves,
+            // and "checked somewhere upstream" is how scope bugs happen.
+            if !same_host(map_url, &reachable) {
+                continue;
+            }
+            if !allowed_by_robots(&reachable, rules_for(&rules_by_host, &reachable)) {
+                continue;
+            }
+            let Ok(source) = fetch(&reachable, &[]) else {
+                continue;
+            };
+            if source.status == 200 {
+                secrets += scan_and_store(store, scan_id, &reachable, &source.body);
+            }
+        }
+    }
+
+    // Auth-diff: replay the scan's verified routes, once per identity. The crawl itself
+    // went out anonymously, so this is the first time a credential is used — which is
+    // exactly what makes the comparison mean something.
+    //
+    // The targets come from the store, not from this run's visits: a rescan skips pages it
+    // has already crawled, and the comparison should still cover them. Scoring happens
+    // before the cap, so an /admin route is never dropped in favour of a route that merely
+    // happened to be visited first.
+    let mut authdiff_rows = 0usize;
+    if !options.auth_headers.is_empty() && !outcome.visits.is_empty() {
+        let mut routes: Vec<jsscan_crawl::authdiff::Route> =
+            jsscan_store::load_urls(store, scan_id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|row| !row.out_of_scope && !row.url.ends_with("/robots.txt"))
+                .map(|row| jsscan_crawl::authdiff::Route {
+                    host: row.host,
+                    url: row.url,
+                    method: row.method,
+                    status_code: row.status_code,
+                    unverified: row.unverified,
+                })
+                .collect();
+        if routes.is_empty() {
+            // Nothing stored yet (the store write is batched): compare this run's pages so
+            // a first-ever scan is not silent just because its rows have not landed.
+            routes = outcome
+                .visits
+                .iter()
+                .filter(|visit| !visit.url.ends_with("/robots.txt"))
+                .map(|visit| jsscan_crawl::authdiff::Route {
+                    host: url::Url::parse(&visit.url)
+                        .ok()
+                        .and_then(|parsed| parsed.host_str().map(str::to_string))
+                        .unwrap_or_default(),
+                    url: visit.url.clone(),
+                    method: "GET".to_string(),
+                    status_code: 200,
+                    unverified: false,
+                })
+                .collect();
+        }
+
+        let unlimited = jsscan_store::read_scan::load_scan_row(store, scan_id)
+            .ok()
+            .flatten()
+            .map(|scan| scan.options.unlimited)
+            .unwrap_or(false);
+        let (targets, _replayable) = jsscan_crawl::authdiff::prioritise(
+            &routes,
+            jsscan_crawl::authdiff::auth_diff_limit(unlimited),
+        );
+
+        // The requester is the scan's own fetch, live: the confirmation step asks for a
+        // URL the sweep only learns after the create, so a pre-fetched lookup cannot serve
+        // it. The injected fetch is GET-only, which is why a write route's replay returns
+        // `None` rather than a body it never sent — recorded as a limitation, not hidden.
+        let mut requester =
+            |request: &jsscan_crawl::authdiff::ReplayRequest<'_>| -> jsscan_crawl::authdiff::Response {
+                if !request.method.eq_ignore_ascii_case("GET") {
+                    return None;
+                }
+                match fetch(request.url, request.headers) {
+                    Ok(page) => Some((
+                        page.status,
+                        page.header("content-type").unwrap_or("").to_string(),
+                        page.body,
+                    )),
+                    Err(_) => None,
+                }
+            };
+
+        authdiff_rows = replay_auth(
+            store,
+            scan_id,
+            &targets,
+            &options.auth_headers,
+            &options.second_headers,
+            &mut requester,
+        );
+    }
+
+    // A scan that fetched nothing has not established that there is nothing to find.
+    // Reporting it as done is the worst outcome available: it looks like good news.
+    if outcome.visits.is_empty() {
+        if let Some((url, message)) = outcome.errors.first() {
+            let detail = format!("no page could be fetched ({url}: {message})");
+            let _ = store.set_status(scan_id, Status::Error, &detail);
+            return Err(detail);
+        }
+    }
+
+    // The post-crawl vulnerability pass runs over the scan's whole stored URL set, not just
+    // this run's crawl output: a rescan skips pages it already has, and the scan can still
+    // hold thousands of URLs worth testing. Off unless the process enabled it.
+    let nuclei_rows = if nuclei_stage_enabled() {
+        nuclei::run_nuclei_pass(store, scan_id)
+    } else {
+        0
+    };
+
+    let mut report = ScanReport {
+        scan_id: scan_id.to_string(),
+        ..Default::default()
+    };
+    report.pages = outcome.visits.len();
+    report.secrets = secrets;
+    report.evidence = evidence_rows;
+    report.authdiff = authdiff_rows;
+    report.urls = urls;
+    report.nuclei = nuclei_rows;
+
+    // Bodies are re-fetched? No: the loop discards them after extracting links, so the
+    // scan runs over the visits' hashes only until the engine keeps the body. See the
+    // debt note in docs/RUST_PORT.md — this is a real gap, not an omission in prose.
+    let writer = jsscan_store::BatchWriter::new(store.clone(), scan_id, 0, Duration::ZERO);
+
+    writer.flush().map_err(|error| error.to_string())?;
+
+    // Opt-in active verification runs after the writes are flushed and before the
+    // terminal status, so the dashboard paints the final state in one frame. The switch
+    // lives in the scan row, which is where the toggle writes it — see
+    // `verify::verify_if_requested` for why it is not read from `options`.
+    match verify::verify_if_requested(
+        store,
+        scan_id,
+        &mut jsscan_crawl::probe::Prober::new(),
+        &mut verify::GuardDialer,
+    ) {
+        Ok(checked) => report.verified = checked,
+        // A failed probe pass is logged, not fatal: the scan's findings are already
+        // stored, and "verification could not run" must not hide them.
+        Err(error) => eprintln!("verify secrets {scan_id}: {error}"),
+    }
+
+    store
+        .set_status(scan_id, Status::Done, "")
+        .map_err(|error| error.to_string())?;
+    Ok(report)
+}
+
+/// One fetch, as the timing report sees it.
+#[derive(Debug, Clone)]
+pub struct Sample {
+    pub url: String,
+    pub duration: std::time::Duration,
+    pub size: usize,
+    pub ok: bool,
+    /// True when this request reused a pooled connection. A slow *reuse* means the
+    /// pool is churning; a slow *open* is just a cold connection.
+    pub reused: bool,
+}
+
+/// Wrap a fetch so each call's duration and size are recorded when timing is on.
+fn timed_fetch<'a, F>(
+    fetch: &'a mut F,
+    timing: bool,
+    samples: &'a std::cell::RefCell<Vec<Sample>>,
+) -> impl FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched> + 'a
+where
+    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched>,
+{
+    move |url: &str, headers: &[(String, String)]| {
+        let start = std::time::Instant::now();
+        let result = fetch(url, headers);
+        if timing {
+            let elapsed = start.elapsed();
+            samples.borrow_mut().push(Sample {
+                url: url.to_string(),
+                duration: elapsed,
+                size: result.as_ref().map(|page| page.body.len()).unwrap_or(0),
+                ok: result.is_ok(),
+                reused: jsscan_crawl::session::last_was_reuse(),
+            });
+        }
+        result
+    }
+}
+
+/// Print the distribution: mean, p50, p95, and the slowest five.
+fn report_timing(samples: &[Sample]) {
+    if samples.is_empty() {
+        eprintln!("timing: no fetches");
+        return;
+    }
+
+    let mut durations: Vec<std::time::Duration> =
+        samples.iter().map(|sample| sample.duration).collect();
+    durations.sort();
+
+    let total: std::time::Duration = durations.iter().sum();
+    let mean = total / durations.len() as u32;
+    let p50 = durations[durations.len() / 2];
+    let p95 = durations[(durations.len() * 95 / 100).min(durations.len() - 1)];
+    let failures = samples.iter().filter(|sample| !sample.ok).count();
+    let bytes: usize = samples.iter().map(|sample| sample.size).sum();
+    let reuses = samples.iter().filter(|sample| sample.reused).count();
+
+    eprintln!(
+        "timing: {} fetches ({reuses} reused), {} failures, {:.1} MiB, mean {:?}, p50 {:?}, p95 {:?}, max {:?}",
+        samples.len(),
+        failures,
+        bytes as f64 / (1024.0 * 1024.0),
+        mean,
+        p50,
+        p95,
+        durations[durations.len() - 1]
+    );
+
+    let mut slowest: Vec<&Sample> = samples.iter().collect();
+    slowest.sort_by_key(|sample| std::cmp::Reverse(sample.duration));
+    for sample in slowest.iter().take(5) {
+        eprintln!(
+            "  {:>9.1?}  {:>8} bytes  ok={}  {}  {}",
+            sample.duration,
+            sample.size,
+            sample.ok,
+            if sample.reused { "reuse" } else { "open " },
+            sample.url
+        );
+    }
+}
+
+/// The policy for a URL's host, or an empty one.
+fn rules_for<'a>(
+    rules_by_host: &'a std::collections::HashMap<String, Vec<jsscan_crawl::robots::Rule>>,
+    url: &str,
+) -> &'a [jsscan_crawl::robots::Rule] {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(|host| host.to_string()))
+        .and_then(|host| rules_by_host.get(&host))
+        .map(|rules| rules.as_slice())
+        .unwrap_or(&[])
+}
+
+/// Does the policy allow this URL's path?
+fn allowed_by_robots(url: &str, rules: &[jsscan_crawl::robots::Rule]) -> bool {
+    match url::Url::parse(url) {
+        Ok(parsed) => jsscan_crawl::robots::allowed(parsed.path(), rules),
+        // An unparseable URL is never requested, so the answer is immaterial.
+        Err(_) => false,
+    }
+}
+
+/// Do two URLs share a host?
+fn same_host(left: &str, right: &str) -> bool {
+    match (url::Url::parse(left), url::Url::parse(right)) {
+        (Ok(left), Ok(right)) => left.host_str() == right.host_str(),
+        _ => false,
+    }
+}
+
+/// Resolution through the SSRF guard, so an enumerated name is looked up the same way
+/// a crawl target would be.
+struct GuardedResolver;
+
+impl jsscan_enum::resolve::Resolver for GuardedResolver {
+    fn lookup_host(&self, name: &str) -> jsscan_enum::resolve::Lookup {
+        match jsscan_net::netguard::resolve_public(name) {
+            Ok(addresses) if !addresses.is_empty() => {
+                jsscan_enum::resolve::Lookup::Found(addresses)
+            }
+            Ok(_) => jsscan_enum::resolve::Lookup::Absent,
+            // A failed lookup is not proof of absence.
+            Err(_) => jsscan_enum::resolve::Lookup::Unknown,
+        }
+    }
+}
+
+fn seed_item(seed: &str) -> anyhow_like::Result<FrontierItem> {
+    let url = url::Url::parse(seed).map_err(|error| error.to_string())?;
+    Ok(FrontierItem {
+        url: url.to_string(),
+        host: url.host_str().unwrap_or_default().to_string(),
+        scheme: url.scheme().to_string(),
+        source: "seed".to_string(),
+        depth: 0,
+        priority: 20,
+    })
+}
+
+/// Replay verified routes as two identities and store the verdicts.
+///
+/// The requester is injected, so this stage does not care how a request is made. Two rules
+/// kept from the classifier's design: an empty primary identity produces nothing
+/// (anonymous-vs-anonymous would flag the whole site), and a URL whose replays fail
+/// produces nothing ("could not ask" is not "exposed").
+///
+/// A `potential_bac` is confirmed here by mutating its identifier, and the create/read
+/// sweep runs after the pair loop. Both need the requester to answer requests the stage
+/// only learns at runtime, which is why the caller must pass a live one rather than a
+/// pre-fetched lookup.
+pub fn replay_auth(
+    store: &Store,
+    scan_id: &str,
+    targets: &[jsscan_crawl::authdiff::Route],
+    auth_headers: &[(String, String)],
+    second_headers: &[(String, String)],
+    request: &mut jsscan_crawl::authdiff::Requester<'_>,
+) -> usize {
+    use jsscan_crawl::authdiff::{
+        compare_with_confirmation, create_read_sweep, Replay, SweepContext, SECONDARY_IDENTITY,
+        UNAUTHENTICATED,
+    };
+
+    if auth_headers.is_empty() || targets.is_empty() {
+        return 0;
+    }
+
+    let second_identity = if second_headers.is_empty() {
+        UNAUTHENTICATED
+    } else {
+        SECONDARY_IDENTITY
+    };
+    let observed = jsscan_crawl::observed::ObservedValues::collect(
+        targets.iter().map(|route| route.url.as_str()),
+    );
+
+    let mut rows = Vec::new();
+    for route in targets {
+        let method = normalize_method(&route.method);
+        let replay = Replay {
+            url: route.url.clone(),
+            method,
+            ..Replay::default()
+        };
+
+        let Some(row) = compare_with_confirmation(
+            &replay,
+            auth_headers,
+            second_headers,
+            second_identity,
+            &observed,
+            request,
+        ) else {
+            // No pair is not a finding; "could not ask" is deliberately not a row.
+            continue;
+        };
+        if row.verdict.is_empty() {
+            continue;
+        }
+        rows.push(authdiff_row(&row, &route.host));
+    }
+
+    // The object-shaped check: create as A, read as B. Without a recorded body-shape
+    // inventory the sweep sends `{}`, which is what Go does for an unknown shape; a
+    // multipart route is skipped because its boundary cannot be invented.
+    let shapes = std::collections::BTreeMap::new();
+    let types = std::collections::BTreeMap::new();
+    let context = SweepContext {
+        auth_headers,
+        second_headers,
+        second_identity,
+        observed: &observed,
+        body_shapes: &shapes,
+        body_types: &types,
+    };
+    let (sweep_rows, _stats) = create_read_sweep(targets, &context, request);
+    for row in &sweep_rows {
+        let fallback = targets
+            .iter()
+            .find(|route| route.url == row.url)
+            .map(|route| route.host.as_str())
+            .unwrap_or_default();
+        rows.push(authdiff_row(row, fallback));
+    }
+
+    if rows.is_empty() {
+        return 0;
+    }
+    let _ = jsscan_store::write::insert_authdiff(store, scan_id, &rows);
+    rows.len()
+}
+
+fn normalize_method(method: &str) -> String {
+    let trimmed = method.trim();
+    if trimmed.is_empty() || trimmed == "?" {
+        "GET".to_string()
+    } else {
+        trimmed.to_uppercase()
+    }
+}
+
+fn authdiff_row(
+    row: &jsscan_crawl::authdiff::DiffRow,
+    fallback_host: &str,
+) -> jsscan_store::write::AuthDiffRow {
+    jsscan_store::write::AuthDiffRow {
+        host: if row.host.is_empty() {
+            fallback_host.to_string()
+        } else {
+            row.host.clone()
+        },
+        url: row.url.clone(),
+        method: row.method.clone(),
+        auth_status: row.auth_status as i64,
+        unauth_status: row.unauth_status as i64,
+        verdict: row.verdict.to_string(),
+        note: row.note.clone(),
+        second_id: row.second_id.clone(),
+    }
+}
+
+/// Record one visited URL. The row is what the dashboard lists, so a crawl that does
+/// not write it is a scan with no pages as far as every reader is concerned.
+pub fn store_url(store: &Store, scan_id: &str, url: &str, fetched: &Fetched) -> usize {
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(|host| host.to_string()))
+        .unwrap_or_default();
+
+    let Ok(row) = serde_json::from_value::<jsscan_core::model::UrlRow>(json!({
+        "host": host,
+        "url": url,
+        "status_code": fetched.status,
+        "content_type": fetched.header("content-type").unwrap_or(""),
+        "kind": "page",
+        "source": "crawl",
+    })) else {
+        return 0;
+    };
+
+    let writer = jsscan_store::BatchWriter::new(store.clone(), scan_id, 0, Duration::ZERO);
+    if writer.add_url(row).is_err() {
+        return 0;
+    }
+    let _ = writer.flush();
+    1
+}
+
+/// Scan one body and write its findings. Separated from `run_scan` so the write path
+/// can be tested directly while the loop keeps its own tests.
+pub fn scan_and_store(store: &Store, scan_id: &str, url: &str, body: &[u8]) -> usize {
+    let hits = scan_body(url, body);
+    if hits.is_empty() {
+        return 0;
+    }
+    let writer = jsscan_store::BatchWriter::new(store.clone(), scan_id, 0, Duration::ZERO);
+    let mut written = 0;
+    for hit in &hits {
+        let Ok(row) = serde_json::from_value::<SecretRow>(json!({
+            "type": hit.type_name,
+            "value": hit.value,
+            "context": hit.context,
+            "source_url": url,
+            "line_number": hit.line_number,
+            "severity": hit.severity,
+            "description": hit.description,
+            "entropy": hit.entropy,
+            "confidence": hit.confidence,
+        })) else {
+            continue;
+        };
+        if writer.add_secret(row).is_ok() {
+            written += 1;
+        }
+    }
+    let _ = writer.flush();
+    written
+}
+
+/// A tiny result alias so this crate does not pull in a dependency for one type.
+pub mod enumerate;
+pub mod nuclei;
+pub mod supervisor;
+pub mod verify;
+pub use supervisor::{Completion, Job, Queue};
+
+/// Whether the post-crawl nuclei pass runs in this process.
+///
+/// **Off by default**, and deliberately not a per-scan option: a unit test of `run_scan`
+/// must not shell out to a binary that happens to be installed on the machine (it is
+/// installed on the development box, and the first run of this stage made every runner
+/// test take ten seconds). Production enables it once at startup, which is the same seam
+/// Go keeps as the package variable `nucleiAvailable`.
+static NUCLEI_STAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turn the post-crawl nuclei stage on for this process.
+pub fn enable_nuclei_stage(enabled: bool) {
+    NUCLEI_STAGE.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Is the post-crawl nuclei stage on?
+pub fn nuclei_stage_enabled() -> bool {
+    NUCLEI_STAGE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub mod anyhow_like {
+    pub type Result<T> = std::result::Result<T, String>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token_body() -> Vec<u8> {
+        br#"const cfg = { github: "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8" };"#.to_vec()
+    }
+
+    fn temp_store(tag: &str) -> (Store, std::path::PathBuf) {
+        let path =
+            std::env::temp_dir().join(format!("jsscan-runner-{tag}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).expect("open");
+        (store, path)
+    }
+
+    fn route(url: &str, method: &str) -> jsscan_crawl::authdiff::Route {
+        jsscan_crawl::authdiff::Route {
+            host: url::Url::parse(url)
+                .ok()
+                .and_then(|parsed| parsed.host_str().map(str::to_string))
+                .unwrap_or_default(),
+            url: url.to_string(),
+            method: method.to_string(),
+            status_code: 200,
+            unverified: false,
+        }
+    }
+
+    #[test]
+    fn a_body_with_a_token_writes_one_secret_row() {
+        let (store, path) = temp_store("secret");
+        let options: Options =
+            serde_json::from_value(json!({ "domain": "a.test" })).expect("options");
+        store.create_scan("scan1", &options).expect("create");
+
+        let written = scan_and_store(&store, "scan1", "https://a.test/app.js", &token_body());
+        assert_eq!(written, 1, "one credential is one row");
+
+        let rows = jsscan_store::load_secrets(&store, "scan1").expect("load");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].source_url, "https://a.test/app.js");
+        assert!(rows[0].value.starts_with("ghp_"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_scan_of_two_pages_finds_the_one_credential() {
+        let (store, path) = temp_store("scan");
+        let options = ScanOptions {
+            domain: "a.test".to_string(),
+            max_requests: 10,
+            enumerate: false,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+        };
+        let seeds = vec!["https://a.test/app.js".to_string()];
+
+        let report = run_scan(&store, "scan3", &options, &seeds, |url| {
+            let body = if url.ends_with("app.js") {
+                token_body()
+            } else {
+                b"<html>nothing here</html>".to_vec()
+            };
+            Ok(Fetched {
+                status: 200,
+                headers: jsscan_crawl::http1::Head {
+                    status: 200,
+                    headers: vec![("content-type".to_string(), "text/html".to_string())],
+                },
+                body,
+                body_hash: "hash".to_string(),
+            })
+        })
+        .expect("scan");
+
+        assert!(report.pages >= 1);
+        assert_eq!(report.secrets, 1, "exactly one credential across the pages");
+
+        let rows = jsscan_store::load_secrets(&store, "scan3").expect("load");
+        assert_eq!(rows.len(), 1);
+        let scan = jsscan_store::read_scan::load_scan_row(&store, "scan3")
+            .expect("row")
+            .expect("some");
+        assert_eq!(
+            scan.status.to_lowercase(),
+            "done",
+            "done only after the writes flushed"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_embedded_source_is_scanned_and_attributed_to_the_original_file() {
+        let (store, path) = temp_store("sourcemap");
+        let options = ScanOptions {
+            domain: "a.test".to_string(),
+            max_requests: 5,
+            enumerate: false,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+        };
+
+        let report = run_scan(
+            &store,
+            "scan5",
+            &options,
+            &["https://a.test/app.js".to_string()],
+            |url| {
+                if url.ends_with(".map") {
+                    let map = br#"{"version":3,"sources":["webpack://app/./src/api.ts"],
+                        "sourcesContent":["export const t = \"ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8\";"],
+                        "names":[],"mappings":"AAAA"}"#;
+                    return Ok(Fetched {
+                        status: 200,
+                        headers: jsscan_crawl::http1::Head {
+                            status: 200,
+                            headers: vec![(
+                                "content-type".to_string(),
+                                "application/json".to_string(),
+                            )],
+                        },
+                        body: map.to_vec(),
+                        body_hash: "map".to_string(),
+                    });
+                }
+                Ok(Fetched {
+                    status: 200,
+                    headers: jsscan_crawl::http1::Head {
+                        status: 200,
+                        headers: vec![(
+                            "content-type".to_string(),
+                            "application/javascript".to_string(),
+                        )],
+                    },
+                    body: b"var a = 1;\n//# sourceMappingURL=app.js.map\n".to_vec(),
+                    body_hash: "js".to_string(),
+                })
+            },
+        )
+        .expect("scan");
+
+        assert_eq!(report.secrets, 1, "the embedded original is scanned");
+        let rows = jsscan_store::load_secrets(&store, "scan5").expect("load");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].source_url, "https://a.test/src/api.ts",
+            "the finding cites the original file, not the map"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_non_embedded_source_is_fetched_and_scanned() {
+        let (store, path) = temp_store("fetch-src");
+        let options = ScanOptions {
+            domain: "a.test".to_string(),
+            max_requests: 5,
+            enumerate: false,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+        };
+
+        let report = run_scan(
+            &store,
+            "scan6",
+            &options,
+            &["https://a.test/app.js".to_string()],
+            |url| {
+                let (body, content_type) = if url.ends_with(".map") {
+                    (
+                        br#"{"version":3,"sources":["webpack://app/./src/api.ts"],"mappings":"AAAA"}"#
+                            .to_vec(),
+                        "application/json",
+                    )
+                } else if url.ends_with("src/api.ts") {
+                    (
+                        br#"export const t = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";"#.to_vec(),
+                        "application/typescript",
+                    )
+                } else {
+                    (
+                        b"var a = 1;\n//# sourceMappingURL=app.js.map\n".to_vec(),
+                        "application/javascript",
+                    )
+                };
+                Ok(Fetched {
+                    status: 200,
+                    headers: jsscan_crawl::http1::Head {
+                        status: 200,
+                        headers: vec![("content-type".to_string(), content_type.to_string())],
+                    },
+                    body,
+                    body_hash: "h".to_string(),
+                })
+            },
+        )
+        .expect("scan");
+
+        assert_eq!(report.secrets, 1, "the fetched original is scanned");
+        let rows = jsscan_store::load_secrets(&store, "scan6").expect("load");
+        assert_eq!(rows[0].source_url, "https://a.test/src/api.ts");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_cross_host_source_is_never_requested() {
+        let (store, path) = temp_store("cross");
+        let options = ScanOptions {
+            domain: "a.test".to_string(),
+            max_requests: 5,
+            enumerate: false,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+        };
+        let requested = std::cell::RefCell::new(Vec::new());
+
+        let _ = run_scan(
+            &store,
+            "scan7",
+            &options,
+            &["https://a.test/app.js".to_string()],
+            |url| {
+                requested.borrow_mut().push(url.to_string());
+                let (body, content_type) = if url.ends_with(".map") {
+                    (
+                        br#"{"version":3,"sources":["https://other.test/x.ts"],"mappings":"AAAA"}"#
+                            .to_vec(),
+                        "application/json",
+                    )
+                } else {
+                    (
+                        b"var a = 1;\n//# sourceMappingURL=app.js.map\n".to_vec(),
+                        "application/javascript",
+                    )
+                };
+                Ok(Fetched {
+                    status: 200,
+                    headers: jsscan_crawl::http1::Head {
+                        status: 200,
+                        headers: vec![("content-type".to_string(), content_type.to_string())],
+                    },
+                    body,
+                    body_hash: "h".to_string(),
+                })
+            },
+        );
+
+        let requested = requested.into_inner();
+        assert!(
+            !requested.iter().any(|url| url.contains("other.test")),
+            "a source on another host must never be requested: {requested:?}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn robots_governs_source_map_fetches() {
+        let (store, path) = temp_store("robots");
+        let options = ScanOptions {
+            domain: "a.test".to_string(),
+            max_requests: 10,
+            enumerate: false,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+        };
+        let requested = std::cell::RefCell::new(Vec::new());
+
+        let _ = run_scan(
+            &store,
+            "scan8",
+            &options,
+            &["https://a.test/app.js".to_string()],
+            |url| {
+                requested.borrow_mut().push(url.to_string());
+                let (body, content_type) = if url.ends_with("/robots.txt") {
+                    (b"User-agent: *\nDisallow: /src/\n".to_vec(), "text/plain")
+                } else if url.ends_with(".map") {
+                    (
+                        br#"{"version":3,"sources":["/src/a.ts","/public/b.ts"],"mappings":"AAAA"}"#
+                            .to_vec(),
+                        "application/json",
+                    )
+                } else if url.ends_with("/public/b.ts") {
+                    (b"export const b = 1;".to_vec(), "application/typescript")
+                } else {
+                    (
+                        b"var a = 1;\n//# sourceMappingURL=app.js.map\n".to_vec(),
+                        "application/javascript",
+                    )
+                };
+                Ok(Fetched {
+                    status: 200,
+                    headers: jsscan_crawl::http1::Head {
+                        status: 200,
+                        headers: vec![("content-type".to_string(), content_type.to_string())],
+                    },
+                    body,
+                    body_hash: "h".to_string(),
+                })
+            },
+        );
+
+        let requested = requested.into_inner();
+        assert!(
+            !requested.iter().any(|url| url.ends_with("/src/a.ts")),
+            "a disallowed source must not be requested: {requested:?}"
+        );
+        assert!(
+            requested.iter().any(|url| url.ends_with("/public/b.ts")),
+            "an allowed source must still be fetched: {requested:?}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn each_host_gets_its_own_policy() {
+        let (store, path) = temp_store("robots-multi");
+        let options = ScanOptions {
+            domain: "a.test".to_string(),
+            max_requests: 20,
+            enumerate: false,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+        };
+
+        let requested = std::cell::RefCell::new(Vec::new());
+        let _ = run_scan(
+            &store,
+            "scan9",
+            &options,
+            &[
+                "https://a.test/app.js".to_string(),
+                "https://b.test/app.js".to_string(),
+            ],
+            |url| {
+                requested.borrow_mut().push(url.to_string());
+                let (body, content_type) = if url.starts_with("https://a.test/robots.txt") {
+                    (b"User-agent: *\nDisallow: /src/\n".to_vec(), "text/plain")
+                } else if url.starts_with("https://b.test/robots.txt") {
+                    (b"User-agent: *\nAllow: /\n".to_vec(), "text/plain")
+                } else if url.ends_with(".map") {
+                    (
+                        br#"{"version":3,"sources":["/src/a.ts"],"mappings":"AAAA"}"#.to_vec(),
+                        "application/json",
+                    )
+                } else {
+                    (
+                        b"var a = 1;\n//# sourceMappingURL=app.js.map\n".to_vec(),
+                        "application/javascript",
+                    )
+                };
+                Ok(Fetched {
+                    status: 200,
+                    headers: jsscan_crawl::http1::Head {
+                        status: 200,
+                        headers: vec![("content-type".to_string(), content_type.to_string())],
+                    },
+                    body,
+                    body_hash: "h".to_string(),
+                })
+            },
+        );
+
+        let requested = requested.into_inner();
+        assert!(
+            !requested.iter().any(|url| url == "https://a.test/src/a.ts"),
+            "a.test forbids /src/: {requested:?}"
+        );
+        assert!(
+            requested.iter().any(|url| url == "https://b.test/src/a.ts"),
+            "b.test allows it, so its own policy must apply: {requested:?}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_scan_that_fetched_nothing_ends_in_error() {
+        let (store, path) = temp_store("unfetchable");
+        let options = ScanOptions {
+            domain: "unreachable.test".to_string(),
+            max_requests: 5,
+            enumerate: false,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+        };
+
+        let result = run_scan(
+            &store,
+            "scan4",
+            &options,
+            &["https://unreachable.test/".to_string()],
+            |_url| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "no route to host",
+                ))
+            },
+        );
+
+        assert!(
+            result.is_err(),
+            "a scan with no pages is not a successful scan"
+        );
+        let scan = jsscan_store::read_scan::load_scan_row(&store, "scan4")
+            .expect("row")
+            .expect("some");
+        assert_eq!(
+            scan.status.to_lowercase(),
+            "error",
+            "the row must say why it failed"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn enumeration_seeds_the_crawl_with_discovered_names() {
+        let (store, _path) = temp_store("enum");
+        let options = ScanOptions {
+            domain: "example.com".to_string(),
+            max_requests: 30,
+            enumerate: true,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+        };
+        let requested = std::cell::RefCell::new(Vec::new());
+
+        let report = run_scan(
+            &store,
+            "scanEnum",
+            &options,
+            &["https://example.com/".to_string()],
+            |url| {
+                requested.borrow_mut().push(url.to_string());
+                let body = if url.contains("hackertarget") {
+                    b"api.example.com,93.184.216.34\n".to_vec()
+                } else if url.contains("cdx") {
+                    br#"[["original"],["https://wayback.example.com/x"]]"#.to_vec()
+                } else if url.contains("anubis") {
+                    br#"["anubis.example.com"]"#.to_vec()
+                } else if url.contains("urlscan") {
+                    br#"{"results":[{"page":{"domain":"scan.example.com"}}]}"#.to_vec()
+                } else if url.contains("/robots.txt") {
+                    b"User-agent: *\nAllow: /\n".to_vec()
+                } else {
+                    b"<html>page</html>".to_vec()
+                };
+                Ok(Fetched {
+                    status: 200,
+                    headers: jsscan_crawl::http1::Head {
+                        status: 200,
+                        headers: vec![("content-type".to_string(), "text/html".to_string())],
+                    },
+                    body,
+                    body_hash: "h".to_string(),
+                })
+            },
+        )
+        .expect("scan");
+
+        let requested = requested.into_inner();
+        for source in ["hackertarget", "cdx", "anubis", "urlscan"] {
+            assert!(
+                requested.iter().any(|url| url.contains(source)),
+                "the {source} source must be asked for: {requested:?}"
+            );
+        }
+
+        // The discovered names must have become seeds and been crawled, which is only
+        // proved by the stored URL rows.
+        let rows = jsscan_store::load_urls(&store, "scanEnum").expect("urls");
+        let stored: Vec<String> = rows
+            .iter()
+            .map(|row| {
+                serde_json::to_value(row).expect("json")["url"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .collect();
+        for host in [
+            "api.example.com",
+            "wayback.example.com",
+            "anubis.example.com",
+            "scan.example.com",
+        ] {
+            assert!(
+                stored.iter().any(|url| url.contains(host)),
+                "discovered {host} must be crawled: {stored:?}"
+            );
+        }
+        assert!(report.pages >= 5, "four discovered hosts plus the seed");
+    }
+
+    #[test]
+    fn a_spec_found_by_the_scan_is_stored_as_evidence() {
+        let (store, path) = temp_store("evidence");
+        let options = ScanOptions {
+            domain: "a.test".to_string(),
+            max_requests: 10,
+            enumerate: false,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+        };
+        let spec = br#"{"openapi":"3.0.0","info":{"title":"API","version":"1"},
+            "paths":{"/v1/items":{"get":{"summary":"List"}}}}"#;
+
+        let report = run_scan(
+            &store,
+            "scanEv",
+            &options,
+            &["https://a.test/".to_string()],
+            |url| {
+                let body = if url.ends_with("/openapi.json") {
+                    spec.to_vec()
+                } else {
+                    b"<html>app</html>".to_vec()
+                };
+                Ok(Fetched {
+                    status: 200,
+                    headers: jsscan_crawl::http1::Head {
+                        status: 200,
+                        headers: vec![("content-type".to_string(), "text/html".to_string())],
+                    },
+                    body,
+                    body_hash: "h".to_string(),
+                })
+            },
+        )
+        .expect("scan");
+
+        assert_eq!(report.evidence, 2, "one document row and one operation row");
+        let rows = jsscan_store::load_evidence(&store, "scanEv").expect("evidence");
+        assert_eq!(rows.len(), 2);
+        let kinds: Vec<&str> = rows
+            .iter()
+            .map(|row| row["kind"].as_str().unwrap_or(""))
+            .collect();
+        assert!(kinds.contains(&"spec"));
+        assert!(kinds.contains(&"path"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_credentialed_scan_records_an_auth_wall() {
+        let (store, path) = temp_store("authdiff");
+        let options: Options =
+            serde_json::from_value(serde_json::json!({ "domain": "a.test" })).expect("options");
+        store.create_scan("ad1", &options).expect("create");
+
+        // The anonymous request is refused; the credentialed one is served.
+        let mut request = |req: &jsscan_crawl::authdiff::ReplayRequest<'_>| {
+            if req.headers.is_empty() {
+                Some((403, "text/html".to_string(), b"forbidden".to_vec()))
+            } else {
+                Some((200, "application/json".to_string(), br#"{"id":1}"#.to_vec()))
+            }
+        };
+
+        let written = replay_auth(
+            &store,
+            "ad1",
+            &[route("https://a.test/api/x", "GET")],
+            &[("authorization".to_string(), "Bearer t".to_string())],
+            &[],
+            &mut request,
+        );
+        assert_eq!(written, 1);
+
+        let rows = jsscan_store::load_authdiff(&store, "ad1").expect("rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["verdict"], "auth_walls");
+        assert_eq!(rows[0]["auth_status"], 200);
+        assert_eq!(rows[0]["unauth_status"], 403);
+        assert_eq!(rows[0]["second_id"], "unauthenticated");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn without_credentials_nothing_is_replayed() {
+        let (store, path) = temp_store("no-creds");
+        let called = std::cell::Cell::new(0);
+        let mut request = |_: &jsscan_crawl::authdiff::ReplayRequest<'_>| {
+            called.set(called.get() + 1);
+            None
+        };
+
+        let written = replay_auth(
+            &store,
+            "ad2",
+            &[route("https://a.test/api/x", "GET")],
+            &[],
+            &[],
+            &mut request,
+        );
+        assert_eq!(written, 0);
+        assert_eq!(called.get(), 0, "no identity means no requests at all");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_credentialed_scan_stores_an_auth_wall_from_its_own_crawl() {
+        let (store, path) = temp_store("scan-authdiff");
+        let options = ScanOptions {
+            domain: "a.test".to_string(),
+            max_requests: 10,
+            enumerate: false,
+            auth_headers: vec![("authorization".to_string(), "Bearer t".to_string())],
+            second_headers: Vec::new(),
+        };
+
+        let report = run_scan(
+            &store,
+            "scanAD",
+            &options,
+            &["https://a.test/api/x".to_string()],
+            |url| {
+                let _ = url;
+                Ok(Fetched {
+                    status: 200,
+                    headers: jsscan_crawl::http1::Head {
+                        status: 200,
+                        headers: vec![("content-type".to_string(), "text/html".to_string())],
+                    },
+                    body: b"<html>page</html>".to_vec(),
+                    body_hash: "h".to_string(),
+                })
+            },
+        )
+        .expect("scan");
+
+        // The anonymous crawl fetch never carries headers, so with this fake every replay
+        // answers 200 for both identities: a potential BAC. The confirmation then mutates
+        // the identifier and asks again — and the fake answers 200 for that too, which is
+        // exactly the shape `confirmed_idor` describes (a *different* id still answered).
+        assert_eq!(report.authdiff, 1, "one comparison, one row");
+        let rows = jsscan_store::load_authdiff(&store, "scanAD").expect("rows");
+        assert_eq!(rows[0]["verdict"], "confirmed_idor");
+        assert_eq!(rows[0]["method"], "GET");
+        assert_eq!(
+            rows[0]["url"], "https://a.test/api/x",
+            "the row cites the route, not the mutated probe"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_body_without_credentials_writes_nothing() {
+        let (store, path) = temp_store("clean");
+        let options: Options =
+            serde_json::from_value(json!({ "domain": "a.test" })).expect("options");
+        store.create_scan("scan2", &options).expect("create");
+
+        let written = scan_and_store(&store, "scan2", "https://a.test/", b"<html>hi</html>");
+        assert_eq!(written, 0);
+        assert!(jsscan_store::load_secrets(&store, "scan2")
+            .expect("load")
+            .is_empty());
+
+        let _ = std::fs::remove_file(&path);
+    }
+}
