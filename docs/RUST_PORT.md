@@ -1963,6 +1963,29 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 9 — vdp, the scope layer (2026-10-29)
+
+`jsscan-vdp` carries the record model with Go's JSON shape and the machine-readable host
+scope: operator link first, then structured platform assets, then host tokens mined from
+scope-shaped lines of the stored policy documents. The safety property is the whole point —
+every derived pattern can only remove hosts; an over-broad in-scope pattern merely fails to
+exclude, and nothing a record says can widen traffic. `classify_hosts` keeps the scan target
+itself and hosts outside the domain, and excludes by out-pattern, environment label, or
+absence from a non-empty in-scope set. The miner takes tokens only from code spans and line
+heads under a scope heading, and an out-of-scope environment category adds the standard
+non-production labels.
+
+The ported tests pin the properties that matter: the target is never excluded, out-of-scope
+wins over in-scope, environment labels match whole tokens (`devops` is not `dev`), prose
+outside a scope section is not scope, an operator link that derives nothing falls back to
+nothing rather than to another document, and a served probe page is mined like a policy.
+
+`htmlToText` uses the `html-escape` crate for entity decoding where Go uses its full table;
+an obscure numeric entity could differ, and a value comparison on a live record is the check
+that would show it. `Lookup`, the dump loaders, the probe and the fetchers are not ported:
+they take a client whose caps and robots handling the caller owns, and they land with the
+VDP route. The ledger is down to four missing packages: auth, harnesspolicy, live, netvapt.
+
 ## Wave 8 — render (2026-10-29)
 
 `jsscan-render` ports the browser pass and the canary search. `find` honours

@@ -4489,7 +4489,23 @@ a ±100-byte snippet and a structural context, never an execution claim.
 The Go kill signals the process group with `syscall.Kill`; the workspace forbids `unsafe`, so
 the group is signalled through `kill -KILL -<pid>` instead, and the timeout test proves a
 hanging stub browser is preempted. All canary tests and the portable render tests are
-transcribed. The ledger is down to five missing packages: auth, harnesspolicy, live, netvapt
-and vdp.
+transcribed.
+
+### 3.123 Rust cutover, wave 9: vdp and the derived host scope (2026-10-29)
+
+`jsscan-vdp` brings the disclosure-programme record model and the machine-readable host
+scope across. Derivation is ordered — operator link, structured platform assets, mined
+policy text — and monotonic by construction: every pattern it produces can only remove hosts
+from a scan, while a missed out-of-scope entry can only add exclusions. The miner reads host
+tokens from code spans and line heads under scope headings, flips polarity on label lines,
+never on prose, and turns an out-of-scope environment category into the standard
+non-production label set.
+
+The tests pin the safety properties: the target is never excluded, out-of-scope beats
+in-scope, environment labels are whole-token (`devops` is not `dev`), prose outside a scope
+section is not scope, and an operator link that derives nothing falls back to nothing rather
+than to another document. `htmlToText` uses the `html-escape` crate for entities where Go
+uses its full table. The fetchers and `Lookup` land with the VDP route, where a client with
+the crawl's caps exists. The ledger is down to four missing packages.
 
 
