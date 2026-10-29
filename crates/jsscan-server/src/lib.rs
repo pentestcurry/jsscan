@@ -180,7 +180,10 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/api/scans/{}/verify-secrets", &["POST"]),
     ("/api/vdp", &["GET"]),
     ("/api/vdp/{}", &["GET"]),
-    ("/api/agent/events", &["GET"]),
+    ("/api/agent/model", &["GET", "POST"]),
+    ("/api/agent/state", &["GET"]),
+    ("/api/agent/heartbeat", &["POST"]),
+    ("/api/agent/events", &["GET", "POST", "DELETE"]),
 ];
 
 /// Route a request without a store. The stateful entry point is `App::handle`; this is
@@ -331,6 +334,7 @@ mod tests {
     }
 }
 
+pub mod agent;
 pub mod app;
 pub mod export;
 pub mod modules;

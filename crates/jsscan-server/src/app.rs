@@ -24,6 +24,8 @@ pub struct App {
     /// The harness policy file the approve route writes. Go's default path, settable so
     /// a test or a deployment with a different tree does not write into the repo.
     policy_path: String,
+    /// The latest agent heartbeat and when it arrived.
+    agent: crate::agent::SharedAgentState,
 }
 
 impl App {
@@ -34,6 +36,7 @@ impl App {
             modules: crate::modules::registry(),
             hub: jsscan_runner::Hub::new(),
             policy_path: default_policy_path(),
+            agent: crate::agent::shared(),
         }
     }
 
@@ -45,6 +48,7 @@ impl App {
             modules: crate::modules::registry(),
             hub: jsscan_runner::Hub::new(),
             policy_path: default_policy_path(),
+            agent: crate::agent::shared(),
         }
     }
 
@@ -155,7 +159,20 @@ impl App {
             "/api/scans/{}/verify-secrets" => self.verify_secrets(request, &params[0]),
             "/api/vdp" => self.vdp_list(),
             "/api/vdp/{}" => self.vdp_get(request, &params[0]),
-            "/api/agent/events" => self.agent_events(request),
+            "/api/agent/events" => match method.as_str() {
+                "POST" => self.agent_event_post(request),
+                "DELETE" => self.agent_events_clear(request),
+                _ => self.agent_events(request),
+            },
+            "/api/agent/state" => self.agent_snapshot(),
+            "/api/agent/heartbeat" => self.agent_heartbeat(request),
+            "/api/agent/model" => {
+                if method == "POST" {
+                    self.agent_model_set(request)
+                } else {
+                    self.agent_model_get(request)
+                }
+            }
             _ => Response::text(404, "404 page not found\n"),
         }
     }
@@ -1123,6 +1140,132 @@ impl App {
         }
     }
 
+    /// `GET /api/agent/state` — the supervision snapshot, clock-derived.
+    fn agent_snapshot(&self) -> Response {
+        let state = self
+            .agent
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Response::json(200, state.snapshot(std::time::Instant::now()))
+    }
+
+    /// `POST /api/agent/heartbeat` — the extension's ten-second report.
+    fn agent_heartbeat(&self, request: &Request) -> Response {
+        let heartbeat: crate::agent::AgentHeartbeat = match serde_json::from_slice(&request.body) {
+            Ok(heartbeat) => heartbeat,
+            Err(_) => return Response::json(400, json!({ "error": "invalid JSON body" })),
+        };
+        let heartbeat = crate::agent::sanitise(heartbeat);
+        let mut state = self
+            .agent
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.record(heartbeat, std::time::Instant::now());
+        Response::json(200, json!({ "ok": true }))
+    }
+
+    /// `GET /api/agent/model` — the stored selection. A model list is a live provider call
+    /// and is not ported; asking for one says so instead of pretending it is empty.
+    fn agent_model_get(&self, request: &Request) -> Response {
+        let dir = match jsscan_pimodel::dir() {
+            Ok(dir) => dir,
+            Err(error) => return internal(error),
+        };
+        let selection = match jsscan_pimodel::current(&dir) {
+            Ok(selection) => selection,
+            Err(error) => return internal(error),
+        };
+        let mut payload = json!({ "scan_id": "", "selection": selection });
+        if query_text(request, "models").as_deref() == Some("1") {
+            payload["models_error"] = json!("model listing is not ported yet (agent wave)");
+        }
+        Response::json(200, payload)
+    }
+
+    /// `POST /api/agent/model` — write the choice and answer the stored selection.
+    fn agent_model_set(&self, request: &Request) -> Response {
+        let body: Value = match serde_json::from_slice(&request.body) {
+            Ok(value) => value,
+            Err(_) => return Response::json(400, json!({ "error": "invalid JSON body" })),
+        };
+        let provider = body["provider"].as_str().unwrap_or("").trim();
+        let model = body["model"].as_str().unwrap_or("").trim();
+        let api_key = body["api_key"].as_str().unwrap_or("").trim();
+        let dir = match jsscan_pimodel::dir() {
+            Ok(dir) => dir,
+            Err(error) => return internal(error),
+        };
+        if let Err(error) = jsscan_pimodel::apply(&dir, provider, model, api_key) {
+            return Response::json(400, json!({ "error": error.to_string() }));
+        }
+        let selection = match jsscan_pimodel::current(&dir) {
+            Ok(selection) => selection,
+            Err(error) => return internal(error),
+        };
+        let message = selection.message.unwrap_or_default();
+        let local = selection.local;
+        Response::json(
+            200,
+            json!({
+                "selection": selection,
+                // No supervisor is ported, so there is no session to restart.
+                "restarted": false,
+                "message": message,
+                "local": local,
+            }),
+        )
+    }
+
+    /// `POST /api/agent/events` — one activity record, validated then bounded.
+    fn agent_event_post(&self, request: &Request) -> Response {
+        let Some(store) = &self.store else {
+            return Response::json(500, json!({ "error": "no store configured" }));
+        };
+        let body: Value = match serde_json::from_slice(&request.body) {
+            Ok(value) => value,
+            Err(_) => return Response::json(400, json!({ "error": "invalid JSON body" })),
+        };
+        let kind = body["kind"].as_str().unwrap_or("").trim().to_lowercase();
+        if !valid_agent_kind(&kind) {
+            return Response::json(400, json!({ "error": "kind must match [a-z0-9_-]{1,40}" }));
+        }
+        let data = body.get("data").cloned().filter(|value| !value.is_null());
+        if let Some(value) = &data {
+            if value.to_string().len() > 16 * 1024 {
+                return Response::json(
+                    400,
+                    json!({ "error": "event data too large (16 KiB max)" }),
+                );
+            }
+        }
+        let session_id = crate::agent::trim_chars(body["session_id"].as_str().unwrap_or(""), 64);
+        let msg = crate::agent::trim_chars(body["msg"].as_str().unwrap_or(""), 4000);
+        let event = jsscan_store::AgentEvent {
+            id: 0,
+            ts: String::new(),
+            session_id,
+            kind,
+            msg,
+            data,
+        };
+        match store.insert_agent_event(&event) {
+            Ok(id) => Response::json(200, json!({ "id": id })),
+            Err(error) => internal(error),
+        }
+    }
+
+    /// `DELETE /api/agent/events` — the whole log, or one session's rows.
+    fn agent_events_clear(&self, request: &Request) -> Response {
+        let Some(store) = &self.store else {
+            return Response::json(200, json!({ "deleted": 0 }));
+        };
+        let session_id = query_text(request, "session_id").unwrap_or_default();
+        match store.clear_agent_events(session_id.trim()) {
+            Ok(deleted) => Response::json(200, json!({ "deleted": deleted })),
+            Err(error) => internal(error),
+        }
+    }
+
     /// `GET /api/agent/events` — the bounded log, oldest first.
     fn agent_events(&self, request: &Request) -> Response {
         let Some(store) = &self.store else {
@@ -1301,6 +1444,15 @@ fn optional_string(body: &Value, key: &str) -> Result<Option<String>, ()> {
         Some(Value::String(value)) => Ok(Some(value.clone())),
         Some(_) => Err(()),
     }
+}
+
+/// Go's `^[a-z0-9_-]{1,40}$` for an event kind.
+fn valid_agent_kind(kind: &str) -> bool {
+    !kind.is_empty()
+        && kind.len() <= 40
+        && kind.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'
+        })
 }
 
 fn default_policy_path() -> String {
@@ -1959,5 +2111,124 @@ mod tests {
                 .status,
             404
         );
+    }
+
+    #[test]
+    fn a_heartbeat_makes_the_agent_connected_and_visible() {
+        let app = App::new(None);
+        let before: Value =
+            serde_json::from_slice(&app.handle(&Request::new("GET", "/api/agent/state")).body)
+                .expect("json");
+        assert_eq!(before["connected"], false);
+
+        let response = app.handle(
+            &Request::new("POST", "/api/agent/heartbeat").with_body(
+                json!({
+                    "session_id": "  live-session  ",
+                    "policy_loaded": true,
+                    "policy_hash": "abc",
+                    "scope_in": ["*.a.test"],
+                    "manual_only": true,
+                    "armed_until": "garbage"
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+        );
+        assert_eq!(response.status, 200);
+
+        let after: Value =
+            serde_json::from_slice(&app.handle(&Request::new("GET", "/api/agent/state")).body)
+                .expect("json");
+        assert_eq!(after["connected"], true);
+        assert_eq!(after["session_id"], "live-session");
+        assert_eq!(after["policy_loaded"], true);
+        assert_eq!(after["scope_in"], json!(["*.a.test"]));
+        assert_eq!(
+            after["armed_until"], "",
+            "an unparsable armed time reads as disarmed"
+        );
+    }
+
+    #[test]
+    fn agent_events_are_validated_stored_and_cleared() {
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let app = App::new(Some(store));
+
+        let invalid = app.handle(
+            &Request::new("POST", "/api/agent/events")
+                .with_body(br#"{"kind":"Bad Kind","msg":"x"}"#.to_vec()),
+        );
+        assert_eq!(invalid.status, 400);
+        assert!(String::from_utf8_lossy(&invalid.body).contains("kind must match"));
+
+        let posted = app.handle(
+            &Request::new("POST", "/api/agent/events").with_body(
+                json!({"session_id": "s1", "kind": "tool_ok", "msg": "done", "data": {"ms": 3}})
+                    .to_string()
+                    .into_bytes(),
+            ),
+        );
+        assert_eq!(posted.status, 200);
+        let body: Value = serde_json::from_slice(&posted.body).expect("json");
+        assert!(body["id"].as_i64().expect("id") >= 1);
+
+        let listed: Value =
+            serde_json::from_slice(&app.handle(&Request::new("GET", "/api/agent/events")).body)
+                .expect("json");
+        assert_eq!(listed.as_array().expect("array").len(), 1);
+        assert_eq!(listed[0]["kind"], "tool_ok");
+
+        let cleared: Value = serde_json::from_slice(
+            &app.handle(&Request::new("DELETE", "/api/agent/events?session_id=s1"))
+                .body,
+        )
+        .expect("json");
+        assert_eq!(cleared["deleted"], 1);
+    }
+
+    #[test]
+    fn the_agent_model_routes_read_and_write_the_selection() {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let _guard = LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let dir = jsscan_core::testtemp::TestDir::new();
+        std::env::set_var("PI_AGENT_DIR", dir.path());
+        let app = App::new(None);
+
+        let initial: Value =
+            serde_json::from_slice(&app.handle(&Request::new("GET", "/api/agent/model")).body)
+                .expect("json");
+        assert_eq!(initial["scan_id"], "");
+
+        let set = app.handle(
+            &Request::new("POST", "/api/agent/model").with_body(
+                json!({
+                    "provider": "ollama",
+                    "model": "qwen3.5-4b",
+                    "api_key": ""
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+        );
+        assert_eq!(set.status, 200);
+        let body: Value = serde_json::from_slice(&set.body).expect("json");
+        assert_eq!(body["selection"]["provider"], "ollama");
+        assert_eq!(body["selection"]["model"], "qwen3.5-4b");
+        assert_eq!(body["local"], true);
+        assert_eq!(body["restarted"], false);
+
+        let unknown = app.handle(
+            &Request::new("POST", "/api/agent/model")
+                .with_body(br#"{"provider":"nope","model":"m"}"#.to_vec()),
+        );
+        assert_eq!(unknown.status, 400);
+
+        std::env::remove_var("PI_AGENT_DIR");
     }
 }
