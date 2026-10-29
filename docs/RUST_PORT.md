@@ -1963,6 +1963,30 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 13 — live, the decision layer (2026-10-29)
+
+`jsscan-live` carries the liveness vocabulary and the takeover check: the eight statuses, the
+host and result shapes, host normalisation that refuses a wildcard pattern or a bracketed
+IPv6 address, the wildcard-clone rules (every address inside the profile; a response
+matching on hash or within two percent of the profile's length at the same status), typed
+failure classes with the exact reason strings, and the takeover set.
+
+The 32 provider signatures are generated from the Go literal by a script rather than
+retyped — `defaults.rs` says so at the top and carries a "regenerate, do not edit" note.
+Claimability is derived from the non-claimable list, never read from a fingerprint file, and
+a reload replaces the set atomically with a sha256 revision when the file names none. A
+failed reload leaves the previous set armed.
+
+`check_takeover` takes the target's state from the caller instead of resolving: the DNS
+opinion, including the quorum, belongs to the caller, and the Go suite's central case — a
+transient failure is not NXDOMAIN — becomes a property of the caller's answer. The global
+set is locked in the tests as well as the code, because the first run showed a reload test
+replacing signatures under a check running beside it.
+
+`Check` and the probe pipeline are not ported: they need a client whose caps and dialer the
+runner owns. The ledger now reports **zero missing packages**; what remains is integration —
+the runner lifecycle, the mutating routes and streams, and the cutover.
+
 ## Wave 12 — netvapt, scope and decoding (2026-10-29)
 
 `jsscan-netvapt` carries the LAN tool's two boundaries and its protocol. Scope is narrower

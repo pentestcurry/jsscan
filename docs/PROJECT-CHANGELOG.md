@@ -4549,4 +4549,21 @@ Every pure Go test is transcribed. The process spawn, interface enumeration and 
 wait for the routes: `std` cannot enumerate interfaces without `unsafe`, and those are the
 run lifecycle the routes own. The ledger is down to one missing package: live.
 
+### 3.127 Rust cutover, wave 13: liveness and takeover decisions (2026-10-29)
+
+`jsscan-live` brings the liveness vocabulary across — the eight statuses, the host and
+result shapes, host normalisation that refuses a wildcard pattern, the wildcard-clone rules
+and the typed failure classes with their exact reason strings — plus the takeover check.
+
+The 32 provider signatures are generated from the Go literal by a script rather than
+retyped, and the file says so. Claimability is derived from the non-claimable list, never
+read from a fingerprint file; a reload is atomic, and a failed reload leaves the previous
+set armed. `check_takeover` takes the target's state from the caller instead of resolving,
+so the DNS opinion and its quorum stay where the client lives. The test run itself caught a
+flake worth fixing: a reload test was replacing signatures under a check running beside it,
+so the global set is now locked in the tests too.
+
+With that, the port ledger reports zero missing packages. What remains is integration: the
+runner lifecycle, the twenty-three mutating routes and two streams, and the cutover.
+
 

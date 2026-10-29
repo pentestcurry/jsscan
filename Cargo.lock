@@ -840,6 +840,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "jsscan-live"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "jsscan-module"
 version = "0.1.0"
 dependencies = [
