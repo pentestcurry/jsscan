@@ -86,6 +86,36 @@ pub fn run_scan_with_auth<F>(
     scan_id: &str,
     options: &ScanOptions,
     seeds: &[String],
+    fetch: F,
+) -> anyhow_like::Result<ScanReport>
+where
+    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched>,
+{
+    run_pipeline(store, scan_id, options, seeds, None, fetch)
+}
+
+/// The same pipeline, reporting progress to a hub so an SSE or JSONL subscriber sees the
+/// scan move instead of waiting for the terminal frame.
+pub fn run_scan_with_hub<F>(
+    store: &Store,
+    scan_id: &str,
+    options: &ScanOptions,
+    seeds: &[String],
+    hub: &hub::Hub,
+    fetch: F,
+) -> anyhow_like::Result<ScanReport>
+where
+    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched>,
+{
+    run_pipeline(store, scan_id, options, seeds, Some(hub), fetch)
+}
+
+fn run_pipeline<F>(
+    store: &Store,
+    scan_id: &str,
+    options: &ScanOptions,
+    seeds: &[String],
+    hub: Option<&hub::Hub>,
     mut fetch: F,
 ) -> anyhow_like::Result<ScanReport>
 where
@@ -106,6 +136,16 @@ where
             .create_scan(scan_id, &model_options)
             .map_err(|error| error.to_string())?;
     }
+
+    // Progress is persisted at most once a second and fanned out to any subscriber. The
+    // first frame is emitted before the crawl so a dashboard that connected while the row
+    // was queued paints movement immediately.
+    let publisher = hub::Publisher::new(store, hub, scan_id);
+    publisher.emit(
+        "crawling",
+        5,
+        &format!("crawling {} in-scope host(s)", seeds.len()),
+    );
 
     // A host's stated policy, fetched before anything else and applied to every
     // discovered link and every source-map fetch — **per host**. One policy shared
@@ -475,6 +515,9 @@ where
         if let Some((url, message)) = outcome.errors.first() {
             let detail = format!("no page could be fetched ({url}: {message})");
             let _ = store.set_status(scan_id, Status::Error, &detail);
+            // The terminal frame is the queue's to publish: it is the layer that knows
+            // whether this run was one of its jobs, and a second terminal frame would
+            // close a subscriber that is about to be told the same thing again.
             return Err(detail);
         }
     }
@@ -522,9 +565,19 @@ where
         Err(error) => eprintln!("verify secrets {scan_id}: {error}"),
     }
 
+    publisher.emit(
+        "crawling",
+        95,
+        &format!(
+            "urls={} js={} pages={} secrets={}",
+            report.urls, report.pages, report.pages, report.secrets
+        ),
+    );
+
     store
         .set_status(scan_id, Status::Done, "")
         .map_err(|error| error.to_string())?;
+    publisher.done("");
     Ok(report)
 }
 
@@ -851,9 +904,11 @@ pub fn scan_and_store(store: &Store, scan_id: &str, url: &str, body: &[u8]) -> u
 
 /// A tiny result alias so this crate does not pull in a dependency for one type.
 pub mod enumerate;
+pub mod hub;
 pub mod nuclei;
 pub mod supervisor;
 pub mod verify;
+pub use hub::{Hub, Publisher, StreamEvent, Subscription};
 pub use supervisor::{Completion, Job, Queue};
 
 /// Whether the post-crawl nuclei pass runs in this process.

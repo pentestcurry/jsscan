@@ -19,6 +19,7 @@ pub struct App {
     store: Option<Store>,
     queue: Option<std::sync::Arc<Queue>>,
     modules: jsscan_module::Registry,
+    hub: jsscan_runner::Hub,
 }
 
 impl App {
@@ -27,6 +28,7 @@ impl App {
             store,
             queue: None,
             modules: crate::modules::registry(),
+            hub: jsscan_runner::Hub::new(),
         }
     }
 
@@ -36,7 +38,19 @@ impl App {
             store: Some(store),
             queue: Some(queue),
             modules: crate::modules::registry(),
+            hub: jsscan_runner::Hub::new(),
         }
+    }
+
+    /// Share the hub the queue publishes to, so a live subscriber sees the same frames
+    /// the store persists.
+    pub fn with_hub(mut self, hub: jsscan_runner::Hub) -> Self {
+        self.hub = hub;
+        self
+    }
+
+    pub fn hub(&self) -> &jsscan_runner::Hub {
+        &self.hub
     }
 
     pub fn handle(&self, request: &Request) -> Response {

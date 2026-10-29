@@ -1963,6 +1963,27 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 14 — the progress hub (2026-10-29)
+
+`jsscan-runner::hub` ports the platform hub: per-scan SSE and JSONL subscriber lists behind
+one lock, subscriptions that unsubscribe on drop, and publish that prunes dead receivers.
+Its `Publisher` writes a non-terminal frame at most once a second — the store has one writer,
+and a progress UPDATE competes with the crawl's batch writer — while a terminal frame always
+writes and clears the throttle. The pipeline emits an opening frame before the crawl and a
+summary frame before the terminal one, and the queue publishes the terminal frame on failure
+because it is the layer that knows the run was a job.
+
+Two differences are deliberate. Go bounds each subscriber's channel and evicts the oldest
+frame; the Rust channel is unbounded, because losing the newest progress frame is the worse
+failure for a dashboard and a closed socket prunes its subscription on the next publish. And
+only one layer publishes the terminal frame: the pipeline's failure paths do not, so a
+subscriber is not closed twice.
+
+The server owns the hub the queue publishes into, so a scan started through the API is the
+same scan a reader is watching. The SSE and JSONL routes still need a streaming response —
+the current listener writes a complete body with a length — and that listener change is the
+next unit.
+
 ## Wave 13 — live, the decision layer (2026-10-29)
 
 `jsscan-live` carries the liveness vocabulary and the takeover check: the eight statuses, the

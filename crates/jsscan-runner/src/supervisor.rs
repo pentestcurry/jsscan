@@ -22,7 +22,7 @@ use jsscan_core::model::Status;
 use jsscan_crawl::fetch::Fetched;
 use jsscan_store::Store;
 
-use crate::{run_scan, ScanOptions};
+use crate::{hub::Hub, run_scan, run_scan_with_hub, ScanOptions};
 
 /// One scan to run.
 #[derive(Debug, Clone)]
@@ -54,6 +54,12 @@ pub struct Queue {
 impl Queue {
     /// Start the worker.
     pub fn start(store: Store, fetch: Fetch) -> Self {
+        Self::start_with_hub(store, fetch, None)
+    }
+
+    /// Start the worker with a hub, so a scan started here reports progress to live
+    /// subscribers as well as to the store.
+    pub fn start_with_hub(store: Store, fetch: Fetch, hub: Option<Hub>) -> Self {
         let (sender, receiver) = channel::<Job>();
         let stop = Arc::new(AtomicBool::new(false));
         let events: Arc<Mutex<VecDeque<(String, Completion)>>> =
@@ -62,7 +68,7 @@ impl Queue {
         let worker_stop = Arc::clone(&stop);
         let worker_events = Arc::clone(&events);
         let handle = std::thread::spawn(move || {
-            worker(store, fetch, receiver, worker_stop, worker_events);
+            worker(store, fetch, receiver, worker_stop, worker_events, hub);
         });
 
         Self {
@@ -113,6 +119,7 @@ fn worker(
     receiver: Receiver<Job>,
     stop: Arc<AtomicBool>,
     events: Arc<Mutex<VecDeque<(String, Completion)>>>,
+    hub: Option<Hub>,
 ) {
     while !stop.load(Ordering::Relaxed) {
         let job = match receiver.recv_timeout(Duration::from_millis(50)) {
@@ -122,16 +129,31 @@ fn worker(
         };
 
         let _ = store.set_status(&job.scan_id, Status::Crawling, "");
-        let outcome = run_scan(&store, &job.scan_id, &job.options, &job.seeds, |url| {
-            fetch(url)
-        });
+        let outcome = match &hub {
+            Some(hub) => run_scan_with_hub(
+                &store,
+                &job.scan_id,
+                &job.options,
+                &job.seeds,
+                hub,
+                |url, _headers| fetch(url),
+            ),
+            None => run_scan(&store, &job.scan_id, &job.options, &job.seeds, |url| {
+                fetch(url)
+            }),
+        };
 
         let completion = match outcome {
             Ok(_) => Completion::Done,
             Err(error) => {
                 // The row says what went wrong; a scan that failed silently is a scan
-                // the operator will retry without knowing why it never finished.
+                // the operator will retry without knowing why it never finished. The
+                // terminal frame is published here because the pipeline's failure paths
+                // deliberately do not publish one.
                 let _ = store.set_status(&job.scan_id, Status::Error, &error);
+                if let Some(hub) = &hub {
+                    crate::hub::Publisher::new(&store, Some(hub), &job.scan_id).done(&error);
+                }
                 Completion::Failed(error)
             }
         };

@@ -4566,4 +4566,19 @@ so the global set is now locked in the tests too.
 With that, the port ledger reports zero missing packages. What remains is integration: the
 runner lifecycle, the twenty-three mutating routes and two streams, and the cutover.
 
+### 3.128 Rust cutover, wave 14: the progress hub (2026-10-29)
+
+`jsscan-runner::hub` ports the platform hub: per-scan SSE and JSONL subscribers, drop guards
+that unsubscribe, and a publisher that writes a non-terminal frame at most once a second
+while always writing the terminal one. The pipeline emits an opening frame before the crawl
+and a summary before the terminal; the queue publishes the terminal on failure, because only
+it knows the run was a job.
+
+Two differences are deliberate and recorded: Go evicts the oldest frame for a slow
+subscriber, while the Rust channel is unbounded because losing the newest frame is the worse
+failure for a dashboard; and exactly one layer publishes the terminal frame so a subscriber
+is not closed twice. The server now shares its hub with the queue, so a scan started through
+the API is the one a reader is watching. The SSE and JSONL routes need a streaming listener,
+which is the next unit.
+
 

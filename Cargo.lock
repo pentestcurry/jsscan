@@ -933,6 +933,7 @@ dependencies = [
  "jsscan-secrets",
  "jsscan-store",
  "regex",
+ "serde",
  "serde_json",
  "url",
 ]
