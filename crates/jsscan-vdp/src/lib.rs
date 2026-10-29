@@ -13,7 +13,10 @@ pub mod scope;
 
 use serde::{Deserialize, Serialize};
 
-pub use scope::{derive_host_scope, HostScope, OperatorSource, OPERATOR_SOURCE};
+pub use scope::{
+    derive_host_scope, has_operator_policy, is_operator_source, HostScope, OperatorSource,
+    OPERATOR_SOURCE,
+};
 
 /// One scope entry inside a programme.
 ///

@@ -4508,4 +4508,18 @@ than to another document. `htmlToText` uses the `html-escape` crate for entities
 uses its full table. The fetchers and `Lookup` land with the VDP route, where a client with
 the crawl's caps exists. The ledger is down to four missing packages.
 
+### 3.124 Rust cutover, wave 10: the harness policy draft (2026-10-29)
+
+`jsscan-harnesspolicy` drafts the file the Pi gate loads: the same four standing
+restrictions, the 25-line cap with its omission note, and the same scope derivation the
+runner applies. The draft keeps the scanned domain out of `scope.out`, because an out entry
+covering the target would make the gate refuse the very scan the policy describes, and it
+names the provenance of every line it adds.
+
+Twelve Go tests are transcribed, including the upstox probe-page case: a served bug-bounty
+page yields exactly seven out-of-scope domains, which is the vdp miner and the draft
+agreeing end to end. `validate` mirrors the extension's field checks and `write` keeps one
+`.prev` generation without ever clobbering a file on a failed validation. The ledger is down
+to three missing packages: auth, live, netvapt.
+
 

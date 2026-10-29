@@ -1963,6 +1963,25 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 10 — the policy draft (2026-10-29)
+
+`jsscan-harnesspolicy` drafts the file the Pi gate loads. The draft is not authorisation —
+`build` renders a reviewable text, and only the operator's approve action writes it. It uses
+the same `derive_host_scope` the runner applies, keeps the scanned domain out of `scope.out`
+(an out entry covering the target would make every tool refuse the scan the policy
+describes), and names the provenance of every line: platform scope, derived scope, or the
+estate default. The note list records every decision the reader cannot see — entries outside
+the domain, entries that cover the target, a programme that only covers a parent, and the
+cap.
+
+`parse` defaults absent scope arrays to empty, `validate` mirrors the extension's field
+checks, and `write` is atomic with one `.prev` generation; a failed validation never
+clobbers the file. Twelve Go tests are transcribed, including the upstox probe-page case,
+which exercises the vdp miner through the draft and expects exactly the seven out-of-scope
+domains the live stage derived — the draft and the scan agreeing is the point.
+
+The ledger is down to three missing packages: auth, live, netvapt.
+
 ## Wave 9 — vdp, the scope layer (2026-10-29)
 
 `jsscan-vdp` carries the record model with Go's JSON shape and the machine-readable host

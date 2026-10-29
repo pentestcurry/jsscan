@@ -807,6 +807,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "jsscan-harnesspolicy"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "jsscan-core",
+ "jsscan-vdp",
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "jsscan-jsparse"
 version = "0.1.0"
 dependencies = [
