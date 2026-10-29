@@ -1963,6 +1963,23 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 7 — the agent's model choice (2026-10-29)
+
+`jsscan-pimodel` reads and writes the Pi agent's three files: `settings.json` (provider and
+model), `models.json` (provider entries) and `auth.json` (keys, mode 0600). It carries the
+provider table with Go's notes — including the one that matters, that a remote provider
+sends verbatim credentials off the machine — plus `current`, `key`, `apply`, `env_var_for`
+and `dir`. Writes are a temporary sibling plus a rename, and the key never enters the
+world-readable file.
+
+All six Go tests are transcribed, including the one that asserts a local provider's existing
+`models.json` entry survives an apply: Pi's built-in ollama points at localhost, which inside
+WSL is WSL, so replacing it would silently break local models.
+
+`ListModels` and the ollama discovery are not ported: they need an HTTP client and a live
+endpoint, and their only consumer is the agent model route. The ledger is down to six
+missing packages.
+
 ## Wave 6 — signals, passive half (2026-10-29)
 
 `jsscan-signals` ports the analyzers that turn bytes the pipeline already holds into

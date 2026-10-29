@@ -849,6 +849,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "jsscan-pimodel"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "jsscan-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "jsscan-policy"
 version = "0.1.0"
 dependencies = [

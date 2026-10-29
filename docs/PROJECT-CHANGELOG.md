@@ -4465,4 +4465,17 @@ the same. The active confirmers and browser transport stay out until the runner 
 because they need a client whose caps and redirect policy the caller owns. The ledger's
 missing-package count drops from eight to seven.
 
+### 3.121 Rust cutover, wave 7: the agent's model choice (2026-10-29)
+
+`jsscan-pimodel` reads and writes the Pi agent's settings, models and auth files with the
+same atomic temporary-and-rename discipline and the same split of secrets: the key lives in
+`auth.json` at 0600 and never in the world-readable `models.json`. It carries Go's provider
+table and notes — remote providers send verbatim credentials off the machine — and all six
+Go tests, including the one that keeps a local provider's existing `models.json` entry,
+because Pi's built-in ollama points at localhost and inside WSL that is WSL.
+
+`ListModels` and the ollama discovery wait for the agent model route: they need an HTTP
+client and a live endpoint, and nothing calls them yet. The ledger is down to six missing
+packages.
+
 
