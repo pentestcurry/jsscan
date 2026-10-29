@@ -4665,5 +4665,21 @@ and nuclei rows are compared, with TLS reported as valid/invalid/unknown.
 
 Route gate 30/30 with 5 deferred; mutation gate eleven requests, identical.
 
+### 3.135 Rust cutover, wave 23: the liveness stage (2026-10-29)
+
+The runner now probes names before crawling and writes the host rows. Alive means it resolves
+and either scheme answers; a name that resolves but never answers is `no_http` with the
+transport reason rather than `dead`; a name that does not resolve is `dead`. One random
+subdomain probe builds the catch-all fingerprint first, and a matching response is a
+`wildcard_clone` — without it every name behind a catch-all vhost looks live.
+
+Probes are charged to the request cap, the crawl is seeded from the alive names with a
+fallback to the given seeds, and the resolver is injectable so a test never depends on the
+machine's DNS. TTL, CNAME chains, the port sweep, TLS validity and tech hints are omitted
+rather than guessed: they need a DNS client that reports record data and a certificate
+verifier.
+
+
+
 
 

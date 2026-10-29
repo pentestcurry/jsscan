@@ -1963,6 +1963,25 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 23 — the liveness stage (2026-10-29)
+
+The runner probes the discovered names before it crawls and writes the host rows — the table
+nothing wrote before, so a Rust scan had URLs, secrets and parameters but an empty Hosts tab.
+The decisions are the Go stage's: resolves and answers either scheme is `alive`; resolves but
+never answers is `no_http` with the transport reason rather than `dead`; does not resolve is
+`dead`. A catch-all vhost is detected with one random subdomain probe before the estate, and a
+matching response is `wildcard_clone` — without that rule every name looks live and the crawl
+fetches hundreds of copies of one page.
+
+The probes are charged against the scan's request cap, and the crawl is seeded from the alive
+names, falling back to the given seeds when nothing resolves so a split-horizon target is not
+silently skipped. The resolver is a parameter: a test cannot use the machine's DNS for a
+`.test` name, and the first run of the suite proving that was the one that found it.
+
+Not ported, and omitted rather than guessed: TTL, CNAME chains, the port sweep, TLS validity
+and the tech-hint extractor. Those need a DNS client that reports record data and a
+certificate verifier; an absent field is honest, a wrong one is not.
+
 ## Wave 22 — the diff (2026-10-29)
 
 `GET /api/scans/{id}/diff?other=…` compares summaries the way Go does. That sentence
