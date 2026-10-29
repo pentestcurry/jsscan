@@ -1963,6 +1963,20 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 18 — the policy pen (2026-10-29)
+
+`GET /api/policy/proposal` drafts from the stored authorisation record through
+`jsscan-harnesspolicy`, with the estate scan count as context, and reports the policy path,
+whether a record exists and whether a file is already there. The domain is normalised
+through `jsscan-vdp`, so the spelling the operator typed matches the key the record was
+stored under.
+
+`POST /api/policy/approve` validates the (possibly edited) draft, refuses a domain that does
+not match the request, writes atomically with one `.prev` generation, and answers the byte
+count and the full sha256. A failed validation never clobbers the file. The policy path
+defaults to Go's and is settable, which is what keeps a test from writing into the
+repository. The route gate is 25/25 with 10 deferred.
+
 ## Wave 17 — delete and bulk delete (2026-10-29)
 
 `DELETE /api/scans/{id}` removes the row through the existing fourteen-table cascade, and a

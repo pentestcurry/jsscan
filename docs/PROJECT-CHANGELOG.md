@@ -4622,4 +4622,16 @@ one missing scan cannot fail the batch.
 The mutation gate is up to seven requests and stays value-identical; the GET gate is
 unchanged at 24/24 with 11 deferred.
 
+### 3.132 Rust cutover, wave 18: the policy pen (2026-10-29)
+
+`GET /api/policy/proposal` drafts from the stored authorisation record through the
+harnesspolicy crate, with the estate scan count as context and the domain normalised through
+vdp so the queried spelling matches the stored key. `POST /api/policy/approve` validates the
+edited draft, refuses a domain that does not match, writes atomically with one `.prev`
+generation, and answers the byte count and full sha256; a failed validation never clobbers
+the file. The policy path defaults to Go's and is settable, so a test cannot write into the
+repository.
+
+The route gate is 25/25 with 10 deferred.
+
 
