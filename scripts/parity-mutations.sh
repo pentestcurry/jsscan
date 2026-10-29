@@ -123,6 +123,9 @@ compare "PATCH schedule" PATCH "/api/scans/m1/schedule" \
   '{"schedule_interval_min":90,"webhook_url":"https://hooks.example/x"}'
 compare "DELETE exclude" DELETE "/api/scans/m1/exclude"
 compare "DELETE exclude-urls" DELETE "/api/scans/m1/exclude-urls"
+compare "POST scope" POST "/api/scans/m1/scope" '*.example.test
+!legacy.example.test
+out of scope: https://example.test/private'
 compare "DELETE scan" DELETE "/api/scans/m2"
 compare "POST scans/delete" POST "/api/scans/delete" '{"ids":["m3","missing"]}' 
 

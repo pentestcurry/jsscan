@@ -127,6 +127,8 @@ impl App {
             "/api/scans/{}/authdiff" => self.authdiff(&params[0]),
             "/api/scans/{}/tls" => self.tls(&params[0]),
             "/api/scans/{}/fingerprint" => self.fingerprint(&params[0]),
+            "/api/scans/{}/report" => self.report(&params[0]),
+            "/api/scans/{}/scope" => self.scope_import(&params[0], &request.body),
             "/api/scans/{}/export" => match &self.store {
                 Some(store) => crate::export::export(store, request, &params[0]),
                 None => scan_not_found(),
@@ -666,6 +668,40 @@ impl App {
             Ok(None) => scan_not_found(),
             Err(error) => internal(error),
         }
+    }
+
+    /// `GET /api/scans/{id}/report` — the findings as markdown.
+    fn report(&self, id: &str) -> Response {
+        let Some(store) = &self.store else {
+            return scan_not_found();
+        };
+        let domain = match jsscan_store::scan_domain(store, id) {
+            Ok(Some(domain)) => domain,
+            Ok(None) => return scan_not_found(),
+            Err(error) => return internal(error),
+        };
+        let (findings, rollup) = match jsscan_store::load_findings_with_rollup(store, id) {
+            Ok(rows) => rows,
+            Err(error) => return internal(error),
+        };
+        let body = crate::report::render(&domain, id, &findings, &rollup);
+        Response {
+            status: 200,
+            content_type: "text/markdown; charset=utf-8",
+            headers: Vec::new(),
+            body: body.into_bytes(),
+        }
+    }
+
+    /// `POST /api/scans/{id}/scope` — merge a published scope file into the exclusions.
+    fn scope_import(&self, id: &str, body: &[u8]) -> Response {
+        let Some(store) = &self.store else {
+            return scan_not_found();
+        };
+        if !exists(store, id) {
+            return scan_not_found();
+        }
+        crate::scope_import::import(store, id, body)
     }
 
     /// `DELETE /api/scans/{id}` — remove the row and every scan-scoped table with it.
