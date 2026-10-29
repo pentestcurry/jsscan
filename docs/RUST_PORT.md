@@ -1963,6 +1963,25 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 12 — netvapt, scope and decoding (2026-10-29)
+
+`jsscan-netvapt` carries the LAN tool's two boundaries and its protocol. Scope is narrower
+than netguard's and in the opposite direction: RFC1918 only, /22../32, masked, with /31 and
+/32 allowed because "check this one device" is a legitimate question. A coarse interface
+prefix narrows to the /24 containing the address, so a container network's /16 still offers
+a usable target. Decoding folds the helper's JSONL into one record per device, merging by
+IP, sorting ports and hosts numerically; unknown event types are skipped, a truncated final
+line is a cancelled run's tail, and a permission refusal becomes a typed error the route can
+turn into a setup instruction.
+
+Every pure Go test is transcribed: the merge/order fixture, the truncated tail, the
+wrong-version refusal, the permission mapping, the CIDR table, the host-count edges and the
+scannable-prefix table with its public and loopback refusals.
+
+`Probe` (process spawn and group kill), interface enumeration and reverse DNS are not
+ported: `std` cannot enumerate interfaces without `unsafe` or shelling out, and those three
+are the run lifecycle the routes own. The ledger is down to one missing package: live.
+
 ## Wave 11 — auth, the stateful half (2026-10-29)
 
 `jsscan-auth` carries the operator's session config and cookie state: the four config types

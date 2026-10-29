@@ -4536,4 +4536,17 @@ transport half — `ApplyToClient`, the 401 round-tripper, form login and the re
 waits for the runner, which owns the client's caps and redirect policy. The ledger is down
 to two missing packages: live and netvapt.
 
+### 3.126 Rust cutover, wave 12: the LAN scope and event protocol (2026-10-29)
+
+`jsscan-netvapt` brings the LAN tool's bounds and its protocol: RFC1918 only, /22../32,
+masked, with /31 and /32 allowed and counted truthfully; a coarse interface prefix narrows
+to the /24 that contains the address. Decoding folds the helper's JSONL into one record per
+device — merged by IP, ports and hosts sorted numerically, unknown events skipped, a
+truncated final line treated as a cancelled run's tail, and a raw-socket refusal surfaced
+as a typed permission error the route can explain.
+
+Every pure Go test is transcribed. The process spawn, interface enumeration and reverse DNS
+wait for the routes: `std` cannot enumerate interfaces without `unsafe`, and those are the
+run lifecycle the routes own. The ledger is down to one missing package: live.
+
 
