@@ -4650,4 +4650,20 @@ import cannot erase what an operator typed.
 
 Route gate 27/27 with 8 deferred; mutation gate eight requests, identical.
 
+### 3.134 Rust cutover, waves 21–22: agent routes and the diff (2026-10-29)
+
+The supervision surface answers: the state snapshot derives freshness and the armed countdown
+on the server clock; a heartbeat is trimmed like Go trims it and an unparsable armed time
+reads as disarmed; the model routes read and write the pimodel files; the event log validates
+the kind, the 16 KiB data bound and the 4000-rune message cap. Two gaps are stated in the
+response instead of faked: asking for a model list answers `models_error`, and `restarted` is
+always false because no supervisor exists.
+
+`GET /diff` compares summaries as Go does — which is why its URL, parameter and secret arrays
+are `null`, not invented lists: the summary read never loads those tables. Hosts, tech hints
+and nuclei rows are compared, with TLS reported as valid/invalid/unknown.
+
+Route gate 30/30 with 5 deferred; mutation gate eleven requests, identical.
+
+
 

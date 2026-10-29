@@ -132,6 +132,10 @@ impl App {
             "/api/scans/{}/tls" => self.tls(&params[0]),
             "/api/scans/{}/fingerprint" => self.fingerprint(&params[0]),
             "/api/scans/{}/report" => self.report(&params[0]),
+            "/api/scans/{}/diff" => match &self.store {
+                Some(store) => crate::diff::handler(store, request, &params[0]),
+                None => scan_not_found(),
+            },
             "/api/scans/{}/scope" => self.scope_import(&params[0], &request.body),
             "/api/scans/{}/export" => match &self.store {
                 Some(store) => crate::export::export(store, request, &params[0]),

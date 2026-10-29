@@ -1963,6 +1963,19 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 22 — the diff (2026-10-29)
+
+`GET /api/scans/{id}/diff?other=…` compares summaries the way Go does. That sentence
+matters: the summary read does not load the URL, parameter or secret tables, so those arrays
+are empty on this route by construction and Go marshals them as `null` — the port returns
+`null` rather than an invented list. Hosts (with exclusions applied), tech hints and nuclei
+rows are what the summary does carry.
+
+Host changes report the TLS state as `valid`/`invalid`/`unknown`, because a nil pointer and a
+false one are different facts. A host whose tech hints differ gets the added and removed
+sets, not just the two lists. The route gate is 30/30 with 5 deferred — tools, the netvapt
+module routes and the Go-only goroutine dump.
+
 ## Wave 20 — report and scope import (2026-10-29)
 
 `GET /api/scans/{id}/report` renders the findings as markdown: estate-wide patterns first,
