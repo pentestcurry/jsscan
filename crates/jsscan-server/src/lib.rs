@@ -152,6 +152,7 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/history", &["GET"]),
     ("/api/health", &["GET"]),
     ("/api/build", &["GET"]),
+    ("/api/modules", &["GET"]),
     ("/api/scans", &["GET", "POST"]),
     ("/api/scans/{}", &["GET"]),
     ("/api/scans/{}/urls", &["GET"]),
@@ -320,6 +321,7 @@ mod tests {
 }
 
 pub mod app;
+pub mod modules;
 pub mod serve;
 pub mod ui;
 pub use app::App;

@@ -788,6 +788,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "jsscan-module"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "jsscan-net"
 version = "0.1.0"
 dependencies = [
@@ -860,6 +868,7 @@ version = "0.1.0"
 dependencies = [
  "jsscan-core",
  "jsscan-crawl",
+ "jsscan-module",
  "jsscan-net",
  "jsscan-runner",
  "jsscan-store",

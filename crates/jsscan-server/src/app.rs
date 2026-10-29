@@ -18,11 +18,16 @@ use crate::{match_route, ui, Request, Response, ROUTES};
 pub struct App {
     store: Option<Store>,
     queue: Option<std::sync::Arc<Queue>>,
+    modules: jsscan_module::Registry,
 }
 
 impl App {
     pub fn new(store: Option<Store>) -> Self {
-        Self { store, queue: None }
+        Self {
+            store,
+            queue: None,
+            modules: crate::modules::registry(),
+        }
     }
 
     /// An app that can start scans, not just read them.
@@ -30,6 +35,7 @@ impl App {
         Self {
             store: Some(store),
             queue: Some(queue),
+            modules: crate::modules::registry(),
         }
     }
 
@@ -59,6 +65,7 @@ impl App {
             "/" | "/scan/{}" | "/history" => ui::index(),
             "/api/health" => Response::json(200, json!({ "status": "ok" })),
             "/api/build" => Response::json(200, json!({ "build": ui::build_stamp() })),
+            "/api/modules" => self.module_list(),
             "/api/scans" => {
                 if method == "POST" {
                     self.create_scan(request)
@@ -84,6 +91,17 @@ impl App {
             "/api/agent/events" => self.agent_events(request),
             _ => Response::text(404, "404 page not found\n"),
         }
+    }
+
+    /// `GET /api/modules` — the tool switcher's list.
+    fn module_list(&self) -> Response {
+        Response::json(
+            200,
+            json!({
+                "brand": crate::modules::DEFAULT_BRAND,
+                "modules": self.modules.descriptors(),
+            }),
+        )
     }
 
     /// `GET /api/scans` — the history list, a bare array as Go writes the slice.

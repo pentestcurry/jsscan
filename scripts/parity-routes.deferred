@@ -6,7 +6,6 @@
 #
 # pattern                                    owner
 /api/tools                                   wave 6 (enum tool registry)
-/api/modules                                 wave 4 (module registry)
 /api/m/netvapt/*                             wave 12 (netvapt module)
 /api/policy/proposal                         wave 10 (harnesspolicy + vdp record)
 /api/agent/state                             wave 11 (agent supervision)
