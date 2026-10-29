@@ -4416,4 +4416,23 @@ and folds the legacy `ja3`/`ja3s` keys, a nil nuclei slice marshals as `null`, a
 `/params` sends a lean nine-field row rather than the stored one. All three are fixed;
 the value comparison across the shell and the tab reads is clean.
 
+### 3.118 Rust cutover, wave 4: the tool registry and three leaf crates (2026-10-29)
+
+`jsscan-module` brings the platform's registry across — descriptor with Go's wire field
+names, id/category/default validation, and the `/api/m/<id>` base — and the server now
+serves `/api/modules` with a response that is value-identical to the Go server's, listing
+jsscan and netvapt in Go's order. The route gate is 22/22 with 13 deferred.
+
+Three leaf crates follow: `jsscan-astsink` (the five sink buckets, keeping an object
+property's original case), `jsscan-correlate` (the layer-1B joins: funnel, bound
+endpoints, blast radius, orphans, sink distribution) and `jsscan-brute` (permutator,
+wordlist combiner, hostname validity, default list). The missing-package count falls from
+twelve to eight.
+
+Three crates did not move, for dependency reasons recorded rather than glossed:
+`harnesspolicy` needs `vdp.Record` and its scope derivation, `pimodel` is consumed only by
+the agent model route, and `brute`'s DNS collector needs a resolver client the Rust tree
+does not have yet. Each moves with its dependency; the permutation behaviour, which is the
+part with the logic, is pinned now.
+
 

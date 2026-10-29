@@ -1,0 +1,16 @@
+[package]
+name = "jsscan-correlate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+jsscan-store = { path = "../jsscan-store" }
+
+[dev-dependencies]
+jsscan-core = { path = "../jsscan-core" }

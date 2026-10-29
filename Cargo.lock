@@ -729,11 +729,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "jsscan-astsink"
+version = "0.1.0"
+dependencies = [
+ "regex",
+]
+
+[[package]]
+name = "jsscan-brute"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "jsscan-core",
+]
+
+[[package]]
 name = "jsscan-core"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "jsscan-correlate"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "jsscan-core",
+ "jsscan-store",
 ]
 
 [[package]]

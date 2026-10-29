@@ -1963,6 +1963,31 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 4 — the registry and the leaf crates (2026-10-29)
+
+`jsscan-module` ports `internal/module`: the descriptor (wire field `home_href`), the
+registry with Go's validation — URL-safe unique ids, a required category, at most one
+default — and `base()` for the `/api/m/<id>` prefix. The server registers jsscan and
+netvapt in Go's order and serves `/api/modules`; the response is value-identical to Go's,
+not merely key-identical. The route gate is 22/22 with 13 deferred.
+
+Three leaf crates landed with their behaviour pinned. `jsscan-astsink` classifies the five
+sink buckets over a byte-offset window and keeps an object property's original case (the
+Go code lowercases its context for matching but passes the original slice to the path
+extractor; a first port that passed the lowercased text produced `apikey` where Go says
+`apiKey`, which its own test caught). `jsscan-correlate` is the layer-1B join engine — the
+funnel, bound endpoints, blast radius, unbound orphans and sink distribution — reading
+through the store's read handle so it never sits on a summary path. `jsscan-brute` ports
+the permutator, the wordlist combiner, hostname validity and the default list.
+
+Three items did not move, and the reason is a dependency rather than an omission.
+`harnesspolicy` takes `vdp.Record` and calls `DeriveHostScope`, `HasOperatorPolicy` and
+`IsOperatorSource`, so it belongs with the vdp crate. `pimodel` is self-contained but only
+consumed by the agent model route, so it moves with the agent wave. `brute`'s DNS
+collector needs a resolver client, and `jsscan-net` carries the wire codec, not a
+`Resolver` — the collector lands with enum, where the DNS client does. The ledger's
+missing-package count drops from twelve to eight.
+
 ## Wave 3 — the shell and the read surface (2026-10-29)
 
 The Rust server now serves the dashboard Go embeds, from the same three files
