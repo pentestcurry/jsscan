@@ -10,6 +10,5 @@
 /api/agent/state                             wave 11 (agent supervision)
 /api/agent/model                             wave 11 (agent supervision)
 /api/debug/goroutines                        n/a (Go runtime dump; no Rust equivalent)
-/api/scans/*/export                            wave 9 (full-scan composite)
 /api/scans/*/report                            wave 9 (render)
 /api/scans/*/diff                              wave 10 (platform diff)

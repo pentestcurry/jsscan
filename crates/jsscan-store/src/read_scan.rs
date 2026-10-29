@@ -703,6 +703,61 @@ pub fn get_scan_shell_json(store: &Store, scan_id: &str) -> Result<Option<Value>
     Ok(Some(Value::Object(out)))
 }
 
+/// The full scan, as Go's `GetScan` serialises it: the shell's header fields plus every
+/// row array (names, hosts, urls, secrets, params) and the scope stats.
+///
+/// This is the export read. It is deliberately not what a scan page opens with — the shell
+/// exists because 44k parameter rows and 22k secret rows are not a page header — but an
+/// export is exactly the caller that wants them all.
+pub fn get_scan_full_json(store: &Store, scan_id: &str) -> Result<Option<Value>> {
+    let Some(mut shell) = get_scan_shell_json(store, scan_id)? else {
+        return Ok(None);
+    };
+
+    let excluded = load_exclusions(store, scan_id)?;
+    let marked_hosts = crate::scope::apply_host_exclusions(load_hosts(store, scan_id)?, &excluded);
+    let scope = scope_stats(&marked_hosts, excluded.len());
+
+    let url_excluded = load_url_exclusions(store, scan_id)?;
+    let urls = crate::read_url_page::apply_url_exclusions(
+        crate::read_urls::load_urls(store, scan_id)?,
+        &url_excluded,
+        &excluded,
+    );
+
+    let names = load_names(store, scan_id)?;
+    let secrets = crate::read_secrets::load_secrets(store, scan_id)?;
+    let params = load_params(store, scan_id)?;
+
+    let object = shell
+        .as_object_mut()
+        .expect("the shell builder returns an object");
+    // The shell carries a summary and a name count because it has no row arrays; the full
+    // read carries the arrays and the scope instead.
+    object.remove("host_summary");
+    object.remove("name_count");
+    object.insert("scope".into(), scope);
+    // The TLS records are stored verbatim, and Go normalises them on every read: a nil
+    // slice becomes [] and the legacy ja3 keys fold away. The tab routes do this too; an
+    // export that skipped it would hand a reader the stored nulls.
+    let hosts_json: Vec<Value> = marked_hosts
+        .iter()
+        .map(|host| {
+            let mut value = serde_json::to_value(host).unwrap_or(Value::Null);
+            if let Some(tls) = value.get_mut("tls_info") {
+                *tls = jsscan_core::tlsinfo::normalise(tls.take());
+            }
+            value
+        })
+        .collect();
+    object.insert("hosts".into(), Value::Array(hosts_json));
+    object.insert("names".into(), serde_json::to_value(&names)?);
+    object.insert("urls".into(), serde_json::to_value(&urls)?);
+    object.insert("secrets".into(), serde_json::to_value(&secrets)?);
+    object.insert("params".into(), serde_json::to_value(&params)?);
+    Ok(Some(shell))
+}
+
 /// The row counts a caching reader validates against.
 ///
 /// A crawl or a verify-secrets pass on a *finished* scan leaves the status alone, so the

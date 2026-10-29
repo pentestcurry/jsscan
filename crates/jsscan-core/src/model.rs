@@ -315,7 +315,7 @@ pub struct HostRow {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NucleiResultRow {
     pub template_id: String,
-    #[serde(default)]
+    #[serde(default, rename = "template")]
     pub template_name: String,
     #[serde(default)]
     pub r#type: String,

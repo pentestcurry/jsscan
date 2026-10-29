@@ -127,6 +127,10 @@ impl App {
             "/api/scans/{}/authdiff" => self.authdiff(&params[0]),
             "/api/scans/{}/tls" => self.tls(&params[0]),
             "/api/scans/{}/fingerprint" => self.fingerprint(&params[0]),
+            "/api/scans/{}/export" => match &self.store {
+                Some(store) => crate::export::export(store, request, &params[0]),
+                None => scan_not_found(),
+            },
             "/api/scans/{}/exclude" => {
                 if method == "POST" {
                     self.exclude(request, &params[0], false)
@@ -1844,5 +1848,80 @@ mod tests {
         );
         assert_eq!(mismatch.status, 400);
         assert!(std::fs::read_to_string(&path).expect("read") == text);
+    }
+
+    #[test]
+    fn export_answers_the_requested_format_and_hides_empty_arrays() {
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let options: jsscan_core::model::Options =
+            serde_json::from_value(json!({"domain": "a.test"})).expect("options");
+        store.create_scan("x1", &options).expect("create");
+        store
+            .db()
+            .execute(
+                "INSERT INTO scan_names (scan_id, name, sources_json) VALUES ('x1','a.a.test','[]'), ('x1','b.a.test','[]')",
+                [],
+            )
+            .expect("names");
+        store
+            .db()
+            .execute(
+                "INSERT INTO scan_urls (scan_id, host, url, kind, method) VALUES
+                   ('x1','a.a.test','https://a.a.test/app.js','js',''),
+                   ('x1','a.a.test','https://a.a.test/api/users/:id','route','get')",
+                [],
+            )
+            .expect("urls");
+        let app = App::new(Some(store));
+
+        let json_export = app.handle(&Request::new("GET", "/api/scans/x1/export?format=json"));
+        assert_eq!(json_export.status, 200);
+        let body: Value = serde_json::from_slice(&json_export.body).expect("json");
+        assert_eq!(body["domain"], "a.test");
+        assert_eq!(body["names"].as_array().expect("names").len(), 2);
+        assert!(
+            body.get("secrets").is_none(),
+            "an empty row array is omitted"
+        );
+        assert!(json_export
+            .headers
+            .iter()
+            .any(|(name, value)| *name == "content-disposition" && value.contains("a.test.json")));
+
+        let names = app.handle(&Request::new("GET", "/api/scans/x1/export?format=names"));
+        assert_eq!(names.content_type, "text/plain; charset=utf-8");
+        assert_eq!(String::from_utf8_lossy(&names.body), "a.a.test\nb.a.test\n");
+
+        let routes = app.handle(&Request::new(
+            "GET",
+            "/api/scans/x1/export?format=routes-verified",
+        ));
+        assert_eq!(
+            String::from_utf8_lossy(&routes.body),
+            "https://a.a.test/api/users/:id\tGET\t\n"
+        );
+
+        let openapi = app.handle(&Request::new("GET", "/api/scans/x1/export?format=openapi"));
+        let body: Value = serde_json::from_slice(&openapi.body).expect("json");
+        assert_eq!(body["openapi"], "3.0.3");
+        assert!(body["paths"]["/api/users/{id}"]["get"].is_object());
+
+        let postman = app.handle(&Request::new("GET", "/api/scans/x1/export?format=postman"));
+        let body: Value = serde_json::from_slice(&postman.body).expect("json");
+        assert_eq!(body["item"][0]["name"], "a.a.test");
+
+        let bad = app.handle(&Request::new("GET", "/api/scans/x1/export?format=nope"));
+        assert_eq!(bad.status, 400);
+    }
+
+    #[test]
+    fn export_of_an_unknown_scan_is_404() {
+        let app = App::new(None);
+        assert_eq!(
+            app.handle(&Request::new("GET", "/api/scans/missing/export"))
+                .status,
+            404
+        );
     }
 }
