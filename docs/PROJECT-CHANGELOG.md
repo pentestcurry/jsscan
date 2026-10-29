@@ -4581,4 +4581,19 @@ is not closed twice. The server now shares its hub with the queue, so a scan sta
 the API is the one a reader is watching. The SSE and JSONL routes need a streaming listener,
 which is the next unit.
 
+### 3.129 Rust cutover, wave 15: the streaming routes (2026-10-29)
+
+The Rust listener writes streams: a chunked head, frames chunk-encoded as they are produced,
+and the terminating chunk even when the body errored, so a client can tell a finished stream
+from a truncated one. `/events` subscribes before reading the snapshot — the reverse order
+loses the frame in between, and a lost terminal frame looks like a hung scan — replays the
+persisted progress or a synthetic terminal frame, pings every ten seconds, and stops if the
+scan row is deleted. `/stream` replays the start, names and alive hosts, then follows the
+hub and stays open after the terminal frame, as Go does.
+
+Three socket tests pin it: terminal SSE with its terminating chunk, 404 instead of an opened
+stream for an unknown scan, and the JSONL replay. The route gate still excludes the two
+streams because it compares complete bodies. Twenty-three mutating routes remain, then the
+cutover.
+
 

@@ -12,7 +12,8 @@ use serde_json::{json, Value};
 use jsscan_runner::{Job, Queue, ScanOptions};
 use jsscan_store::{Store, UrlPageArgs};
 
-use crate::{match_route, ui, Request, Response, ROUTES};
+use crate::stream::StreamPlan;
+use crate::{match_route, scan_not_found, ui, Request, Response, ROUTES};
 
 /// The server's state.
 pub struct App {
@@ -51,6 +52,15 @@ impl App {
 
     pub fn hub(&self) -> &jsscan_runner::Hub {
         &self.hub
+    }
+
+    pub(crate) fn store_ref(&self) -> Option<&Store> {
+        self.store.as_ref()
+    }
+
+    /// Route a live request (SSE or JSONL), or say it is not one.
+    pub fn stream(&self, request: &Request) -> Option<Result<StreamPlan, Response>> {
+        crate::stream::plan(self, request)
     }
 
     pub fn handle(&self, request: &Request) -> Response {
@@ -874,10 +884,6 @@ impl App {
 
 fn exists(store: &Store, id: &str) -> bool {
     store.scan_exists(id).unwrap_or(false)
-}
-
-fn scan_not_found() -> Response {
-    Response::json(404, json!({ "error": "scan not found" }))
 }
 
 fn internal(error: impl std::fmt::Display) -> Response {

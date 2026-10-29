@@ -1963,6 +1963,25 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 15 — the streaming routes (2026-10-29)
+
+The listener writes streams now: a chunked head, each frame chunk-encoded as it is
+produced, and the terminating chunk even when the body errored — a client that never sees it
+cannot tell a truncated stream from a finished one. `/events` subscribes before reading the
+snapshot, because the reverse order loses the frame that lands between the two and a lost
+terminal frame looks like a hung scan; it replays the persisted progress or a synthetic
+terminal frame and closes on `done`. `/stream` replays the start, the stored names and the
+alive hosts, then follows the hub and stays open after the terminal frame, matching Go.
+
+Three socket-level tests pin the behaviour: terminal SSE with its terminating chunk, a 404
+for an unknown scan instead of an opened stream, and the JSONL replay. The route-parity gate
+still excludes these two, because it compares complete bodies and a stream does not have
+one.
+
+What remains is the mutating routes — twenty-three of them, from create/cancel/stop/resume
+through exclude, crawl, render, replay, evidence, policy approve and the netvapt five — each
+with Go's body shape and status codes. Then the cutover.
+
 ## Wave 14 — the progress hub (2026-10-29)
 
 `jsscan-runner::hub` ports the platform hub: per-scan SSE and JSONL subscriber lists behind

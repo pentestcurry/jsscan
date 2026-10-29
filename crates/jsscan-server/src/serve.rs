@@ -106,12 +106,74 @@ fn serve_connection(mut stream: TcpStream, app: &App) -> io::Result<()> {
     };
 
     let response = match parse_request_line(&head) {
-        Some(request) => app.handle(&request.with_body(body)),
+        Some(request) => {
+            let request = request.with_body(body);
+            // The live routes keep the socket open and write frames as they arrive, so
+            // they cannot go through the buffered response path.
+            match app.stream(&request) {
+                Some(Ok(plan)) => {
+                    return write_stream(&mut stream, plan);
+                }
+                Some(Err(response)) => response,
+                None => app.handle(&request),
+            }
+        }
         None => api::Response::json(400, serde_json::json!({ "error": "bad request line" })),
     };
 
     stream.write_all(&api::to_bytes(&response))?;
     stream.flush()
+}
+
+/// Write a streaming response: a chunked head, then each frame as the plan produces it.
+fn write_stream(stream: &mut TcpStream, plan: api::StreamPlan) -> io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\ncontent-type: {}\r\ntransfer-encoding: chunked\r\nconnection: close\r\n",
+        plan.status,
+        if plan.status == 200 { "OK" } else { "Error" },
+        plan.content_type
+    );
+    for (name, value) in &plan.headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+
+    let mut writer = ChunkWriter { inner: stream };
+    let result = (plan.body)(&mut writer);
+    // The terminating chunk is written even when the body failed: a client that does not
+    // see it cannot tell a truncated stream from a finished one.
+    writer.finish()?;
+    result
+}
+
+/// HTTP/1.1 chunked framing over the connection.
+struct ChunkWriter<'a> {
+    inner: &'a mut TcpStream,
+}
+
+impl ChunkWriter<'_> {
+    fn finish(&mut self) -> io::Result<()> {
+        self.inner.write_all(b"0\r\n\r\n")?;
+        self.inner.flush()
+    }
+}
+
+impl Write for ChunkWriter<'_> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        write!(self.inner, "{:x}\r\n", buffer.len())?;
+        self.inner.write_all(buffer)?;
+        self.inner.write_all(b"\r\n")?;
+        self.inner.flush()?;
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// Read the head and, per `Content-Length`, the body.
@@ -179,6 +241,7 @@ fn content_length(head: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jsscan_store::Store;
     use std::io::Write;
 
     fn start() -> (SocketAddr, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
@@ -247,6 +310,123 @@ mod tests {
         let mut response = String::new();
         stream.read_to_string(&mut response).expect("read");
         assert!(response.contains("\"build\""), "{response}");
+
+        stop.store(true, Ordering::Relaxed);
+        handle.join().expect("join");
+    }
+
+    fn start_with_app(app: App) -> (SocketAddr, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let server = Server::bind("127.0.0.1:0", 8, app).expect("bind");
+        let address = server.local_addr().expect("addr");
+        let stop = server.stop_handle();
+        let control = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || server.run().expect("run"));
+        (address, control, handle)
+    }
+
+    fn scan_app(status: jsscan_core::model::Status) -> (App, jsscan_core::testtemp::TestDir) {
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let options: jsscan_core::model::Options =
+            serde_json::from_value(serde_json::json!({"domain": "example.test"})).expect("options");
+        store.create_scan("s1", &options).expect("create");
+        store.set_status("s1", status, "").expect("status");
+        (App::new(Some(store)), dir)
+    }
+
+    #[test]
+    fn a_finished_scan_answers_sse_with_its_terminal_frame_and_closes() {
+        let (app, _dir) = scan_app(jsscan_core::model::Status::Done);
+        let (address, stop, handle) = start_with_app(app);
+
+        let mut stream = TcpStream::connect(address).expect("connect");
+        stream
+            .write_all(b"GET /api/scans/s1/events HTTP/1.1\r\nhost: localhost\r\n\r\n")
+            .expect("write");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("read");
+
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(
+            response.contains("content-type: text/event-stream"),
+            "{response}"
+        );
+        assert!(
+            response.contains("transfer-encoding: chunked"),
+            "{response}"
+        );
+        assert!(response.contains("data: "), "{response}");
+        assert!(response.contains("\"stage\":\"done\""), "{response}");
+        assert!(response.contains("\"done\":true"), "{response}");
+        assert!(
+            response.trim_end().ends_with("0"),
+            "the terminating chunk must be written: {response}"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        handle.join().expect("join");
+    }
+
+    #[test]
+    fn an_unknown_scan_does_not_open_a_stream() {
+        let (address, stop, handle) = start_with_app(App::new(None));
+        let response = request(address, "GET /api/scans/missing/events HTTP/1.1");
+
+        assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+        assert!(
+            response.contains("\"error\":\"scan not found\""),
+            "{response}"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        handle.join().expect("join");
+    }
+
+    #[test]
+    fn the_jsonl_stream_replays_the_start_and_names_before_following_the_hub() {
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let options: jsscan_core::model::Options =
+            serde_json::from_value(serde_json::json!({"domain": "example.test"})).expect("options");
+        store.create_scan("s1", &options).expect("create");
+        store
+            .db()
+            .execute(
+                "INSERT INTO scan_names (scan_id, name, sources_json) VALUES ('s1','a.example.test','[\"ct\"]')",
+                [],
+            )
+            .expect("name");
+        let (address, stop, handle) = start_with_app(App::new(Some(store)));
+
+        // The JSONL route deliberately stays open after the replay (Go does the same), so
+        // this reads until the replay has been seen and then closes the socket.
+        let mut stream = TcpStream::connect(address).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        stream
+            .write_all(b"GET /api/scans/s1/stream HTTP/1.1\r\nhost: localhost\r\n\r\n")
+            .expect("write");
+        let mut response = String::new();
+        let mut buffer = [0u8; 4096];
+        for _ in 0..8 {
+            match stream.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    response.push_str(&String::from_utf8_lossy(&buffer[..read]));
+                    if response.contains("enum_name") {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(response.contains("application/jsonl"), "{response}");
+        assert!(response.contains("\"type\":\"scan_start\""), "{response}");
+        assert!(response.contains("\"type\":\"enum_name\""), "{response}");
+        assert!(response.contains("a.example.test"), "{response}");
 
         stop.store(true, Ordering::Relaxed);
         handle.join().expect("join");

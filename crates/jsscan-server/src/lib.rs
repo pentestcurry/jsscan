@@ -325,9 +325,16 @@ mod tests {
 pub mod app;
 pub mod modules;
 pub mod serve;
+pub mod stream;
 pub mod ui;
 pub use app::App;
 pub use serve::Server;
+pub use stream::StreamPlan;
+
+/// The one JSON 404 body every scan-scoped handler uses.
+pub(crate) fn scan_not_found() -> Response {
+    Response::json(404, serde_json::json!({ "error": "scan not found" }))
+}
 
 /// Decode a query string into key/value pairs, percent-decoding the values.
 fn parse_query(query: &str) -> Vec<(String, String)> {
