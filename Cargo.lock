@@ -742,6 +742,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "jsscan-auth"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "jsscan-brute"
 version = "0.1.0"
 dependencies = [

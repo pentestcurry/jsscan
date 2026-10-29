@@ -4522,4 +4522,18 @@ agreeing end to end. `validate` mirrors the extension's field checks and `write`
 `.prev` generation without ever clobbering a file on a failed validation. The ledger is down
 to three missing packages: auth, live, netvapt.
 
+### 3.125 Rust cutover, wave 11: the session config and cookie state (2026-10-29)
+
+`jsscan-auth` brings the operator's session credentials across: the config types with Go's
+wire names, and a cookie jar that upserts on (name, domain, path), matches domains with the
+leading dot stripped, honours path prefixes, and never sends a Secure cookie over plain
+HTTP. It also carries `header_pairs`, `cookie_header`, CSRF resolution (jar first, regex
+second, unquoted) and JSON-path token extraction.
+
+Go keeps a `cookiejar.Jar` and a flat configured-cookie list side by side; the port keeps
+one store with the same matching rules, which is exactly what the flat list was for. The
+transport half — `ApplyToClient`, the 401 round-tripper, form login and the refresher —
+waits for the runner, which owns the client's caps and redirect policy. The ledger is down
+to two missing packages: live and netvapt.
+
 

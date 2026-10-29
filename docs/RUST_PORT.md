@@ -1963,6 +1963,24 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 11 — auth, the stateful half (2026-10-29)
+
+`jsscan-auth` carries the operator's session config and cookie state: the four config types
+with Go's JSON names and omitempty behaviour (`interval` stays nanoseconds and defaults to
+fifteen minutes, as `time.Duration` does), the cookie jar with upsert on (name, domain,
+path), domain matching with the leading dot stripped, path-prefix matching and Secure only
+over https, plus `header_pairs`, `cookie_header`, `extract_csrf` and `lookup_json_path`.
+
+Go keeps a `cookiejar.Jar` and a flat list beside it; the port keeps one store and applies
+the same matching rules to both, which is what the flat list existed for. The tests pin the
+security-relevant rules — a configured cookie is only sent to a matching host, a Secure
+cookie never travels over plain HTTP, and the jar is authoritative over a body regex when
+both carry a CSRF token.
+
+`ApplyToClient`, the 401 round-tripper, `Login`/`Perform` and the token refresher are not
+ported: they need a client whose caps, redirect policy and dialer the runner owns. The
+ledger is down to two missing packages: live and netvapt.
+
 ## Wave 10 — the policy draft (2026-10-29)
 
 `jsscan-harnesspolicy` drafts the file the Pi gate loads. The draft is not authorisation —
