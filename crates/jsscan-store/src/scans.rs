@@ -229,6 +229,21 @@ ORDER BY r.created_at DESC"#
 
 /// Remove a scan and every row keyed to it.
 ///
+/// Remove everything the crawl produced for a scan, plus the crawl summary.
+///
+/// Ported from `ClearCrawl`. The URI exclusions and the secret rows go with the URLs: they
+/// are derived from the crawl and would otherwise describe pages the scan no longer holds.
+pub fn clear_crawl(store: &Store, scan_id: &str) -> Result<()> {
+    let mut conn = store.db();
+    let transaction = conn.transaction()?;
+    for table in ["scan_urls", "scan_url_exclusions", "scan_secrets"] {
+        transaction.execute(&format!("DELETE FROM {table} WHERE scan_id=?1"), [scan_id])?;
+    }
+    transaction.execute("UPDATE scans SET crawl_json='' WHERE id=?1", [scan_id])?;
+    transaction.commit()?;
+    Ok(())
+}
+
 /// A missing scan is an error, not a silent success: the caller is a delete
 /// request, and answering `ok` for an id that was already gone hides a wrong id
 /// from the person who typed it.

@@ -52,7 +52,7 @@ pub use read_urls::{
     count_route_endpoints, load_url_exclusions, load_urls, out_of_scope_expression, summarize_urls,
     url_exclusion_parts,
 };
-pub use scans::{delete_scan, SCAN_SCOPED_TABLES};
+pub use scans::{clear_crawl, delete_scan, SCAN_SCOPED_TABLES};
 pub use schedule::MAX_CRAWL_FRONTIER_ITEMS;
 pub use scope::{apply_host_exclusions, host_summary};
 pub use store::{Db, ReadPool, Store};

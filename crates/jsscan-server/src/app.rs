@@ -160,7 +160,11 @@ impl App {
             "/api/scans/{}/resume" => self.submit_existing(&params[0], "resuming", None),
             "/api/scans/{}/rescan" => self.submit_existing(&params[0], "rescanning", None),
             "/api/scans/{}/crawl" => {
-                self.submit_existing(&params[0], "crawling", Some("unlimited"))
+                if method == "DELETE" {
+                    self.clear_crawl(&params[0])
+                } else {
+                    self.submit_existing(&params[0], "crawling", Some("unlimited"))
+                }
             }
             "/api/scans/{}/findings" => self.findings(&params[0]),
             "/api/scans/{}/evidence" => self.evidence(request, &params[0]),
@@ -804,6 +808,42 @@ impl App {
             response["skipped"] = Value::Object(skipped);
         }
         Response::json(200, response)
+    }
+
+    /// `DELETE /api/scans/{id}/crawl` — drop the crawl output so a fresh one can start.
+    ///
+    /// A running crawl is a conflict: clearing rows under a live crawl would make the run
+    /// write into a half-deleted set. A scan stopped mid-crawl returns to `done`, because a
+    /// cleared scan with no crawl is a finished scan, not a stopped one.
+    fn clear_crawl(&self, id: &str) -> Response {
+        let Some(store) = &self.store else {
+            return scan_not_found();
+        };
+        if self
+            .queue
+            .as_ref()
+            .is_some_and(|queue| queue.is_running(id))
+        {
+            return Response::json(409, json!({ "error": "stop the crawl before clearing" }));
+        }
+        if !exists(store, id) {
+            return scan_not_found();
+        }
+        if let Err(error) = jsscan_store::clear_crawl(store, id) {
+            return internal(error);
+        }
+        let shell = match jsscan_store::read_scan::get_scan_shell_json(store, id) {
+            Ok(Some(shell)) => shell,
+            Ok(None) => return scan_not_found(),
+            Err(error) => return internal(error),
+        };
+        let status = shell["status"].as_str().unwrap_or("").to_lowercase();
+        if status == "stopped" || status == "cancelled" {
+            let _ = store.clear_stopped_stage(id);
+            let _ = store.set_status(id, jsscan_core::model::Status::Done, "");
+            return self.shell_response(store, id);
+        }
+        Response::json(200, shell)
     }
 
     /// `POST /api/scans/{id}/cancel` and `/stop` — ask the worker to stop.
@@ -2455,6 +2495,54 @@ mod tests {
             app.handle(&Request::new("POST", "/api/scans/n1/rescan"))
                 .status,
             503
+        );
+    }
+
+    #[test]
+    fn clearing_a_crawl_removes_its_rows_and_returns_a_stopped_scan_to_done() {
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let options: jsscan_core::model::Options =
+            serde_json::from_value(json!({"domain": "a.test"})).expect("options");
+        store.create_scan("c1", &options).expect("create");
+        store
+            .db()
+            .execute_batch(
+                "INSERT INTO scan_urls (scan_id, host, url, kind) VALUES ('c1','a.test','https://a.test/x','page');
+                 INSERT INTO scan_url_exclusions (scan_id, pattern) VALUES ('c1','https://a.test/private');
+                 INSERT INTO scan_secrets (scan_id, type, value) VALUES ('c1','api_key','v');
+                 UPDATE scans SET crawl_json='{\"mode\":\"crawl\"}', status='stopped', stopped_stage='crawling' WHERE id='c1';",
+            )
+            .expect("seed");
+        let app = App::new(Some(store.clone()));
+
+        let response = app.handle(&Request::new("DELETE", "/api/scans/c1/crawl"));
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).expect("json");
+        assert_eq!(body["status"], "done", "a cleared stopped scan is finished");
+        assert!(body.get("stopped_stage").is_none());
+
+        for table in ["scan_urls", "scan_url_exclusions", "scan_secrets"] {
+            let count: i64 = store
+                .read_db()
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .expect("count");
+            assert_eq!(count, 0, "{table} must be empty");
+        }
+        let crawl: String = store
+            .read_db()
+            .query_row("SELECT crawl_json FROM scans WHERE id='c1'", [], |row| {
+                row.get(0)
+            })
+            .expect("read");
+        assert_eq!(crawl, "");
+
+        assert_eq!(
+            app.handle(&Request::new("DELETE", "/api/scans/missing/crawl"))
+                .status,
+            404
         );
     }
 }
