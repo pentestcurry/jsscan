@@ -3370,8 +3370,9 @@ dedupe by `(name, verb, endpoint-path)` and count call sites; the store upsert k
 larger occurrence count, so a re-crawl cannot halve it. `bound` is true when the name was
 tied to a request target, and `value_kind` comes from `KindFromPlaceholderName`. The
 context-less `?name=` pass is now a fallback — it runs only when the file produced no
-bound query, and one-character names are never parameters (the r/e/t/n top of the old
-list). The endpoint-aware key also exposed a real bug: the AST matched
+bound query, and a one-character name is dropped only when its value is a concatenation
+(`"?r="+e`); `?q=dsf` is a real query parameter and stays (the full cgo suite caught the
+first, too-broad rule). The endpoint-aware key also exposed a real bug: the AST matched
 `JSON.stringify({...})` and `format({...})` as GET requests with bodies; `isRequestCall`
 gates the binder to request-shaped callees. Pins: `TestParamOccurrencesUpsert`, the
 extended `TestParamSkeletonRoundTrip` / `TestMigrateParamsPKIncludesEndpoint`,
@@ -3394,6 +3395,460 @@ scheme (`node:`, `ng:`) does not name a served file and is not treated as a path
 Attribution still follows `originalSourceURL`. Pins: `TestReachableSourceURLFromWebpack`,
 `TestCapSourceNames`, `TestParseSourceMapNames`, `TestInsertSourceNames`.
 
+### 3.79 One-hop export→import binding (2026-10-23)
+
+Wave 3.9. The crawl now reads the exports and imports every analysed module states
+(ES `export`/`import`, `module.exports`, `__webpack_require__.d`, `require`) and
+resolves a one-hop binding once its queue has drained: a module that exports a symbol
+and the module(s) that import it. `scan_module_exports` gained `ref_url` (the importer)
+in its primary key after a one-time rebuild (the table was empty on the live store);
+`InsertModuleExports` persists the rows and `ModuleExports` is the read side. Resolution
+is same-host only, tries the source extensions (`.js/.ts/.tsx/.jsx/.mjs/.cjs` and
+`/index.*`) because an import omits them, and binds a namespace/whole-module import to
+every export. It is a binding, not taint analysis: it says which original symbol an
+importer uses, not what the value reaches. The source-map `names[]` and original sources
+(§3.78) are the input that gives the binder names in a minified bundle. Pins:
+`TestExtractModuleBindings`, `TestResolveModuleBindings`, `TestInsertModuleExports`,
+`TestMigrateModuleExportsPK`. Live: `ref_url` is PK position 6.
+
+### 3.80 Fingerprint-selected config probe (2026-10-23)
+
+Wave 4.1. The 39-path base list is unchanged. Four conditional sets — git
+(`.git/config|HEAD|logs/HEAD|packed-refs|refs/heads/*`), spring
+(`/actuator/env|configprops|heapdump|mappings|beans|threaddump`, `/v3/api-docs`,
+`/swagger-ui.html`), frontend (`.env.bak|old|save|development.local|production.local`,
+vite/nuxt configs, `/assets/environment.json|env.js`) and devserver
+(`/.npmrc|.netrc|.pypirc|.htpasswd`, `.aws/credentials`, `.kube/config`,
+`terraform.tfstate[.backup]`, `swagger.json`, `openapi.json`, `docker-compose.yml`,
+`error_log`, `.DS_Store`) — are added only when the **root response** names the stack.
+`fingerprintHost` reads the root headers/body (Next.js `__NEXT_DATA__`/`/_next/`, Spring
+`X-Application-Context`/Whitelabel/`/actuator`, Vite, Nuxt, Angular, GitHub
+`Server`/`X-GitHub-Request-Id`, dev-server markers). The base is scheduled at seed time as
+before; the conditional paths are scheduled after the root fetch, so a non-matching host's
+cost is unchanged (39). `maxConfigProbesPerHost` is explicitly **64** (39 base + up to 25
+conditional; the set order decides what survives), the run budget stays 600, and the
+existing enqueue cap enforces both. Pins: `TestFingerprintHost`,
+`TestConfigProbeExtraPaths`, `TestConfigProbeFingerprintSchedulesExtras`; the existing
+`TestConfigProbeRecordsOnlyServedDocuments` still holds at 39 for a plain host.
+
+### 3.81 Honest TLS fingerprints: rename, JA4S and the CT basis (2026-10-23)
+
+Wave 4.3, part 1 (JA4X is the next iteration). The stored "JA3"/"JA3S" were not wire
+fingerprints: the first was SHA-256 over jsscan's own `tls.Config`, the second SHA-256
+over version+cipher only. `TLSInfo` now writes `client_config_sha256` and
+`server_hello_sha256`; rows written with the old `ja3`/`ja3s` keys decode into
+`LegacyJA3`/`LegacyJA3S` and are folded into the honest fields by `Normalise`, so the
+old name is never re-serialised. A recording `net.Conn` captures the server's first
+plaintext flight, and `parseServerHello` reads the ServerHello's version, cipher,
+extension list (in order) and chosen ALPN; `ja4s` emits the FoxIO JA4S string
+(`t<version><count><alpn>_<cipher>_<sha256(extensions in order)[:12]>`), pinned against a
+hand-built TLS record and a real loopback handshake. `AnalyzeTLSWithCT` no longer indexes
+`DNSNames[0]`: `ctQueryDomain` prefers the SAN that covers the scanned host (wildcards
+included) and falls back to the host, so a SAN-less certificate cannot panic and an
+unrelated first SAN cannot shift the CT result to another identity. The TLS tab shows the
+JA4S and the two honest hashes, with the old keys as a read fallback. Pins:
+`TestParseServerHelloJA4S`, `TestJA4SNoExtensions`, `TestCTQueryDomain`,
+`TestLegacyFingerprintDecode`, the renamed `TestClientConfigHashStableAndFormatted` /
+`TestServerHelloHashStable`, and `TestAnalyzeTLSHandshake` (now asserts a non-empty
+JA4S). JA4X — the three 12-char certificate-provenance hashes — is deferred: its exact
+string separators are not in research 25 beyond "three hashes", so it waits for a spec
+pin rather than shipping an interoperable-looking guess.
+
+### 3.82 GraphQL GET-first/APQ and agentic well-known files (2026-10-23)
+
+Waves 4.4 and 4.5. `ProbeGraphQL` no longer POSTs at an endpoint a script merely named:
+it first GETs `?query={__typename}`, and only a GraphQL-shaped answer (a typename, or a
+GraphQL error) authorises the existing introspection POST. When the typename GET is
+refused, a one-request APQ GET asks with
+`extensions={"persistedQuery":{"version":1,"sha256Hash":<sha256 of "{__typename}">}}`:
+`PersistedQueryNotFound` means APQ is enabled, `PersistedQueryNotSupported` means the
+endpoint is GraphQL with APQ off. Typo suggestions in the error are bounded (3 messages,
+160 characters) and surface in the scan warnings. `IsGraphQLEndpoint` now matches the
+URL path exactly (graphw00f's set: `/graphql`, `/api/graphql`, `/graphiql`, `/query`,
+`/graphql/console`, `/graphql.php`, …) instead of `strings.Contains`, so a bundle named
+`graphql-client.js` is no longer an endpoint. The config probe gains `/graphql` and
+`/graphiql` in the base plus a fingerprint-gated graphw00f set, and the six agentic
+well-known files (`/.well-known/ai-catalog.json`, `/mcp/server-cards.json`,
+`/agent-card.json`, `/oauth-protected-resource`, `/llms.txt`,
+`/.well-known/ai-plugin.json`) as static base paths. Base 39 → 47; per-host cap 64 (up
+to 17 conditional), run cap 600. Pins: `TestProbeGraphQLGETFirstThenIntrospect`,
+`TestProbeGraphQLNeverPOSTsToAnUnfingerprintedEndpoint`, `TestProbeGraphQLAPQ`,
+`TestProbeGraphQLSuggestionsAreBounded`, `TestBoundedSuggestions`,
+`TestIsGraphQLEndpointExactPaths`, the extended `TestFingerprintHost` /
+`TestConfigProbeExtraPaths`, and the plain-host probe test (which adapts to the 47-path
+base).
+
+### 3.83 Static DOM sinks expanded; nuclei defaults re-verified (2026-10-23)
+
+Wave 4.6's static half and Wave 4.9. `AnalyzeJS` now reports three more sink classes
+alongside `innerHTML`/`eval`: jQuery's markup inserters (`.html`, `.append`, `.prepend`,
+`.after`, `.before`, `.replaceWith`, `.wrap`), attribute writers
+(`setAttribute`/`setAttributeNS`/`.attr`), and navigation sinks (`location.href/assign/
+replace`, `window.location`, `window.open`, `srcdoc`). Each class has its own pattern and
+cap (10) so a noisy library cannot spend the primary detector's 30, and all reuse the
+500-byte webpack runtime/HMR demotion: a hit in loader plumbing is info-level with the
+context note, not dropped. The DOM-XSS render feed remains an operator action; this is
+the static list only. Wave 4.9 needed no code change: the six high-signal tag groups and
+the target cap are already measured (1,366 requests/target against 12,978 for the old
+set) and pinned by `TestSelectTemplatesForTechStaysInsideTheStageBudget`; this batch
+records that as verified rather than re-opening it. Pins:
+`TestAnalyzeJSMarkupAndNavigationSinks`, `TestAnalyzeJSRuntimeDemotesNewSinks`.
+
+### 3.84 DNS NXDOMAIN quorum and refreshable takeover DB (2026-10-23)
+
+Wave 4.8, part 1. A single resolver's NXDOMAIN no longer turns a CNAME into a dangling
+record: `live.CheckTakeover` now takes a `dns.QuorumFunc`, and the runner and `cmd/enum`
+wire `dns.DoHQuorum`, which asks Cloudflare and Google over DoH GET (RFC 8484 wire format
+in the `dns` parameter; no write method). Only when every endpoint answers NXDOMAIN is
+the record dangling; one endpoint naming the name means it exists, and any transport,
+SERVFAIL or REFUSED result is Unknown — never a takeover. The quorum runs only for a
+CNAME the system resolver already called NXDOMAIN, so the extra requests are bounded to
+candidates. `takeoverSignatures` is now a versioned, swappable set:
+`LoadTakeoverFingerprints` validates and atomically replaces it (revision from the file,
+or a sha256 prefix when absent), `TakeoverFingerprints` reads it, and the non-claimable
+provider list remains authoritative — a file cannot make CloudFront claimable. ECH
+(`ech_adserved` from an HTTPS RR) remains open: it needs a per-host DoH budget and a
+persistence decision. Pins: `TestDoHQuorumRequiresBothResolvers`, `TestBuildDNSQuery`,
+`TestTakeoverQuorumMustConfirmNXDOMAIN`, `TestLoadTakeoverFingerprints`.
+
+### 3.85 ECH presence from HTTPS RRs (2026-10-23)
+
+Wave 4.8, part 2, completing it. `dns.ECHAdvertisedWith` reads the HTTPS RR (type 65)
+over the same GET-only DoH client and reports whether SvcParam key 5 (`ech`) is present.
+NXDOMAIN or a record without the parameter is a fact (false); a transport or parse
+failure is an error, so "no ECH" is never claimed from a failed lookup. The live stage
+runs it after probing, only for `alive`/`alive_restricted` hosts, eight at a time and
+capped at 100 lookups per run (`maxECHLookupsPerRun`, overridable by
+`Options.MaxECHLookups`); the runner and CLI wire `dns.ECHAdvertised`.
+`scan_hosts.ech_adserved` is a new column (ALTER) carried through `HostRow`, `SaveLive`,
+`loadHosts` and the scan API, and the TLS tab shows it. Pins:
+`TestECHAdvertisedFromHTTPSRR`, `TestECHAdvertisedTransportFailure`,
+`TestParseDNSNameCompression`, `TestApplyECHOnlyAliveHostsAndRespectsTheCap`,
+`TestSaveLivePersistsECH`.
+
+### 3.86 Table-driven verifiers, first batch (2026-10-23)
+
+Wave 5.1, part 1. `internal/secrets/verify_table.go` introduces the `Check` shape —
+types, read-only method, `URLFunc`, auth header/prefix, basic user, query parameter,
+static headers and the success status set — plus one runner. The table owns the first
+ten plain GET checks (GitHub classic and fine-grained, GitLab, OpenRouter, Groq, xAI,
+Replicate, Contentful, Doppler, Airtable); `check()` consults it before the legacy
+switch, so the migration is incremental and every unmigrated provider behaves exactly as
+before. `URLFunc` reads the package URL variable at call time, which is what preserves
+the existing httptest seam: the provider tests patch the same variable they always did.
+The discipline test now counts dispatch from either the switch or the table. Pins:
+`TestVerifierTableIsWellFormed`, `TestTableRunnerSendsTheCredentialAndMapsStatus`,
+`TestVerifyUsesTheTableForAMigratedProvider`, plus the existing GitHub/OpenAI provider
+tests (GitHub now passes through the table).
+
+### 3.87 Verifier table, second batch (2026-10-23)
+
+Wave 5.1, part 2. The `Check` table now covers **25 of the 43** verifiable types: the
+plain GETs from the provider, AI, keyword-anchored and Notion groups (Notion, Datadog,
+Supabase project key, Apollo, Bitly, Miro, Figma, Clerk, OpenAI, SendGrid, Anthropic,
+Notion integration with `Success {200,403}`, Mailgun/PDFShift via `BasicUser "api"`,
+PDFLayer via `QueryParam "access_key"`). Each migrated switch case was deleted; the
+switch keeps only the shapes the table cannot express (AWS pair, Slack POST + `ok:true`,
+Stripe/Google/Twilio/Shopify/NPM, database TCP, webhooks, Telegram path, Supabase JWT).
+New pins: `TestTableSuccessSetAndQueryParam` covers a 403-success provider, a query-param
+provider and a basic-auth provider; the existing provider tests still pass through the
+table unchanged.
+
+### 3.88 Verifier table, third batch (2026-10-23)
+
+Wave 5.1, part 3. `Check` gained the shapes the last plain providers needed:
+`URLValue` (Mapbox's `access_token` path, Telegram's `/bot<token>/getMe`, Discord's
+webhook URL), `AllowedPrefixesFunc` (a webhook URL is attacker-controlled, and the
+allowed-prefix list is read at call time so the httptest seam keeps working),
+`RequireOKTrue` (Telegram's 200 + `{"ok":true}`) and `RestrictedBody` (Resend's
+sending-only key is a 403 that names the scope restriction — live, not dead). Migrated:
+npm, Hugging Face, Sentry, Brevo, Resend, Mapbox, Telegram and Discord. The table now
+covers **33 of the 43** verifiable types. The switch keeps the ten that need a signed
+request (AWS), a POST body plus `ok:true` (Slack), basic auth with the key as the
+username (Stripe, Twilio), response parsing (Google), the shop host from the source
+(Shopify), the decoded JWT (Supabase service role) and a TCP probe (`database_url`) —
+each states its reason next to the code. Pins: the extended table well-formedness test,
+`TestTableRequireOKTrue`, `TestTableRestrictedBody`, and the existing Discord/Telegram/
+Mapbox/Resend provider tests, which now pass through the table.
+
+### 3.89 Context-key facet and the first context-bound verifier (2026-10-23)
+
+Wave 5.2. `secrets.Candidate` carries a `Context` map; `VerifySecrets` builds it from
+`token_meta_json` (string values, so the AWS account id and future claims flow through)
+plus co-location the row's own line names: an Algolia `appId`/`application_id` becomes
+`app_id`, and a Shopify source on `*.myshopify.com` supplies the shop host the existing
+verifier already expected. `Check` gained `RequireContext`, `ContextURL` and
+`ContextHeaders`: a missing key reports "context missing: <key>" without issuing a
+request, and a present one builds the endpoint and header. The first context-bound
+verifier is Algolia — `GET https://<app-id>.algolia.net/1/keys` with
+`X-Algolia-API-Key` and `X-Algolia-Application-Id`, the app id validated to uppercase
+letters/digits and ≤16 characters so a crafted context cannot aim the probe elsewhere.
+`algolia_admin_key` moved from `noVerifier` into `verifiableTypes` (its bench row already
+existed), taking the verifier count to **44**. Pins: `TestTableContextFacet`,
+`TestVerifyAlgoliaWithContext`, `TestSecretVerifyContext`.
+
+### 3.90 Provider tranche: PagerDuty, PostHog, CircleCI (2026-10-23)
+
+Wave 5.3, first tranche. Three new detectors, each with a validator, a true bench row
+and a near-miss: `pagerduty_token` (20 characters, alphanumerics plus `_`/`-`, only
+next to the provider's name), `posthog_api_key` (`phx_` plus 20–64 alphanumerics) and
+`circleci_token` (40 hex characters, only next to `circleci`). Each ships a read-only
+verifier in the Check table: PagerDuty `GET /users/me` with `Authorization: Token
+token=<v>` and the v2 `Accept` header; CircleCI `GET /api/v2/me` with `Circle-Token`;
+PostHog `GET <region>/api/users/@me/` with a Bearer key. The table gained `FailureBody`,
+the decisive-failure discriminator: a non-success status is "rejected" only when the
+body carries the provider's error marker (PagerDuty `"error"`, CircleCI's login message,
+PostHog `authentication_error`); a bare 401 with an unexpected body is inconclusive, not
+a dead-credential claim. PostHog is context-bound: the bundle's `us.i.posthog.com` /
+`eu.posthog.com` host becomes `posthog_host`, and no region means no probe — verifying an
+EU key against the US host would call a live key dead. The registry is now **123
+detectors**, **47 verifiers** (**37** table-driven), and the bench **171 rows** (96 true
+/ 75 noise), still 1.0000/1.0000. Pins: `TestNewProviderDetectors`,
+`TestNewProviderDetectorsRejectNearMisses`, `TestVerifyPagerDutyToken`,
+`TestVerifyCircleCIToken`, `TestVerifyPostHogKey`, plus the extended
+`TestSecretVerifyContext`.
+
+### 3.91 Grafana service-account token (2026-10-23)
+
+Wave 5.3, second tranche (one provider). `grafana_service_account_token` is `glsa_` plus
+16–80 base64url-safe characters — a prefix-exclusive shape, so no keyword is needed. Its
+verifier is context-bound: `GET <grafana_host>/api/user` with a Bearer key, where
+`grafana_host` is a `https://…grafana…` host the bundle itself names (the vendor's own
+`grafana.com` is excluded). No stack host means no probe, and the 401 body's `"message"`
+is the decisive failure marker — a bare 401 is inconclusive. Registry **124**, verifiers
+**48** (**38** table-driven), bench **173** rows (97 true / 76 noise), still
+1.0000/1.0000. Pins: `TestGrafanaDetector`, `TestVerifyGrafanaToken`, and the extended
+`TestSecretVerifyContext`.
+
+### 3.92 Failure-body fixtures are pins, not comments (2026-10-23)
+
+Wave 5.4. The table's `FailureBody` rows now carry captured fixtures in
+`failureFixtures` and a `DocURL` from research note 26: PagerDuty's error-JSON marker,
+CircleCI's measured `{"message":"You must log in first."}`, and Grafana's
+`{"message":"Unauthorized"}` shape. `TestFailureFixturesArePinned` rejects a
+`FailureBody` without a fixture or doc URL, an orphan fixture, and an unpinned row that
+still carries a marker; `TestFailureFixturesDriveTheRunner` feeds each fixture through a
+synthetic 401 and requires "rejected", while an empty 401 must read inconclusive.
+PostHog's failure body is **not** pinned by the note, so its row sets
+`FailureBodyUnpinned`: a 401 is now "inconclusive (failure body unpinned)" instead of
+"rejected" — the previous `authentication_error` marker was removed rather than kept as
+a guess. A 200 still confirms. `Check.DocURL` records the provider reference where one
+is pinned; rows without one leave it empty.
+
+### 3.93 Measured failure bodies for npm and Contentful; Wave 6 design (2026-10-23)
+
+Wave 5.4 continued. npm's documented `/-/npm/v1/user` endpoint replaces the
+`/-/whoami` probe, and its measured unauthenticated answer — a 401 with an empty body
+— becomes the pinned `FailureBodyEmpty` shape: an empty body is a rejection, any other
+body is inconclusive. Contentful's row moves to the measured `/users/me` endpoint and
+pins the `AccessTokenInvalid` marker; its doc URL is explicitly unpinned (the note
+records the body, not a source). Fixtures and the fixture-drive test cover both;
+`unpinnedDocURLs` keeps the unpinned statement testable rather than a comment.
+
+Wave 6's reader-pool design is recorded, not wired. The store opens one handle with
+`SetMaxOpenConns(1)`; WAL permits concurrent readers, but the fallback path sets
+`locking_mode=EXCLUSIVE` when WAL is unavailable, so a second handle is only valid in
+WAL. A pool needs a separate `mode=ro` handle with `query_only`, its own small
+connection limit, use only by the heavy read paths, and isolation tests (an uncommitted
+write leaves the reader on the old snapshot and does not block; committed rows become
+visible; checkpoint under `busy_timeout`; reader close does not close the writer;
+WSL/DrvFS). None of those are proven yet, so the single connection remains.
+
+### 3.94 WAL read-only reader pool (2026-10-23)
+
+Wave 6. The store now opens a bounded read-only pool when `PRAGMA journal_mode` is
+`wal`: a separate `sql.DB` with `mode=ro` and `query_only`, four connections and a
+10 s `busy_timeout`, never the writer handle. `readDB()` returns it for the heavy read
+paths — the history list, the scan shell (`getScan`, names, hosts, exclusions, the
+secret rollup, nuclei, URL aggregates), the URL and parameter pages and the secrets
+list — while every write, migration and the delete pre-check stay on the single writer
+connection. In the TRUNCATE fallback (which sets `locking_mode=EXCLUSIVE`) or when the
+handle cannot open, the reader stays nil and `readDB()` falls back to the writer; the
+store logs which state it is in, and `Close` closes the reader before the writer.
+Pins (`store_wal_test.go`): an uncommitted write neither blocks the reader nor becomes
+visible before commit; a checkpoint with an open reader succeeds; the read-only handle
+refuses a write; closing the reader leaves the writer usable; a scan shell plus the
+history list complete while the writer holds an uncommitted transaction. The live
+store is WAL on DrvFS and the process shows both handle sets, so the pool is active.
+
+### 3.95 E1 AI-provider detectors (2026-10-23)
+
+The E1 batch from research 17. Five new types: DeepSeek (keyword-anchored, 30+
+characters), Cohere (keyword, 40 alphanumerics), Vercel (keyword, 20+ alphanumerics,
+a `prj_` project id rejected), Mistral (keyword, 32 alphanumerics) and the Hugging Face
+organization token (`api_org_` + 34 lowercase letters, split out of `huggingface_token`
+— the old shared validator only accepted `hf_`). OpenAI's admin and service-account
+forms now require the `T3BlbkFJ` marker with 58 characters either side (the bare
+prefix is no longer a key); the already-tight Anthropic shape gains a near-miss pin.
+DeepSeek and Vercel verify read-only (`/user/balance`, `/www/user`) with an unpinned
+error body, so a 401 stays inconclusive; the Hugging Face org token shares the
+`whoami-v2` check; Cohere and Mistral state that no endpoint is pinned. Registry **129
+detectors**, **51 verifiers** (**41** table-driven), bench **187 rows** (104 true /
+83 noise), still 1.0000/1.0000. Pins: `TestE1DetectorMatches`,
+`TestE1DetectorsRejectNearMisses`, `TestVerifyDeepSeekKey`, `TestVerifyVercelToken`,
+`TestVerifyHuggingFaceOrgToken`.
+
+### 3.96 Params tab: binding, value-kind and places (2026-10-23)
+
+Plan C6, presentation only — the data was already in `/params?all=1`. The Params tab
+now has **Bound / Unbound** chips and one chip per non-empty `value_kind`, both
+client-side filters over the loaded rows (the chip counts describe the whole set, like
+the type chips). The tables gained **Bound**, **Kind** and **Places** (`occurrences`)
+columns in both the type and subdomain groupings. `state.paramBound`/`state.paramKind`
+join the existing type and verified-method filters; the click handler is the same
+delegated one. `harness/tests/dashboard-smoke.mjs` drives the Binding chip when the scan
+has a mix; the stress suite clicks every chip (the seeded fixture is all-unbound, so it
+exercises the Unbound path and the columns). Docs: README_UI's Params-tab row.
+
+### 3.97 Middleware-bypass probe, status-page verdict, GitHub code source (2026-10-23)
+
+C4 and D3. The `confirm_signals` pass now includes the CVE-2025-29927 probe: on hosts
+the live stage fingerprinted as Next.js, a stored route that answered 401/403 is fetched
+twice with GET — baseline and with `x-middleware-subrequest: middleware` — and only a
+header that turns the wall into 2xx produces a `middleware_bypass` finding (high). The
+probe is fingerprint-gated, capped at 10 routes per run, never follows redirects and
+mutates nothing. The auth-diff classification gained BACScan's third class: a 2xx pair
+whose bodies are both status pages ("log in", "unauthorized", …) is recorded as a
+status-page match with no BAC verdict instead of `potential_bac`; object-like JSON pairs
+still classify.
+
+D3 adds the selectable `github-code` passive source. It reads
+`JSSCAN_GITHUB_TOKEN`; with no token it logs a note and makes no request. With one it
+asks GitHub's code search once for the domain (the 10 req/min budget), extracts only
+hostnames under the scan domain from URLs/paths/snippets (capped at 200) and never turns
+a snippet into a secret finding. It is not in the recommended set. Pins:
+`TestConfirmMiddlewareBypass`, `TestLooksLikeStatusPage`,
+`TestClassifyAuthDiffStatusPage`, `TestGitHubCodeSourceExtractsNamesUnderTheDomain`,
+`TestGitHubCodeSourceNoOpsWithoutAToken`.
+
+### 3.98 Okta API token (2026-10-23)
+
+The gitleaks shape — `00` plus 40 base64url-safe characters next to the provider's name
+— becomes `okta_api_token`. The verifier is context-bound: `GET
+<org>.okta.com/api/v1/users/me` with `Authorization: SSWS <v>`, where the org domain
+comes from a `https://<org>.okta.com` URL in the bundle (vendor hosts are excluded); no
+org means no request. The 401 body's `E0000011` marker is the decisive rejection (pinned
+fixture plus doc URL); an unexpected body stays inconclusive. Registry **130 detectors**,
+**52 verifiers** (**42** table-driven), bench **189 rows** (105 true / 84 noise), still
+1.0000/1.0000. Pins: `TestOktaDetector`, `TestVerifyOktaToken`, the extended
+`TestSecretVerifyContext`, and the fixture pins.
+
+### 3.99 Netlify access token (2026-10-23)
+
+The gitleaks keyword shape — `netlify` next to 40–46 lowercase base62url-ish characters
+— becomes `netlify_access_token`. The verifier is a GET
+`https://api.netlify.com/api/v1/user` with a Bearer key; the provider's error body is not
+pinned, so a 401 stays inconclusive and only a 200 confirms. Registry **131 detectors**,
+**53 verifiers** (**43** table-driven), bench **191 rows** (106 true / 85 noise), still
+1.0000/1.0000. Pins: `TestNetlifyDetector`, `TestVerifyNetlifyToken`.
+
+### 3.100 Archived-bundle collector, off by default (2026-10-23)
+
+D1's collector half. `internal/evidence/archived.go` lists archived JS/JSON captures
+through the CDX API (`collapse=digest`, `fl=timestamp,original,mimetype,digest`, status
+200 plus the mimetype filter) and fetches replay bodies from
+`web.archive.org/web/<timestamp>id_/<url>` with a dedicated `jsscan-archive/1.0` client
+(netguard-pinned, no cookies or target/auth credentials) under explicit body and byte
+budgets. The evidence source `archived-bundles` is off by default: the scan option
+`archived_bundles` (decoded from the create body) makes the operator's next Evidence
+Collect add it; without the option the source never runs. Rows are stored with source
+`wayback-archive`, the mimetype and digest verbatim. Tests use a fake CDX/replay through
+the package variables and never contact archive.org. The remaining D1 wiring is the
+crawl-side scan of the fetched bodies (routes/params/secrets); the collector is what that
+pass will call.
+
+### 3.101 Archived bundles wired into the crawl (2026-10-23)
+
+The `archived_bundles` option is now consumed by the crawl stage. After a full crawl,
+`collectArchivedBundles` fetches up to 25 JS/JSON captures (8 MiB total) through the
+collector, runs each body through the **same secret sink** as the crawl (public-by-design
+gate, dedupe, enrichment, streaming), and saves URL rows with source `wayback-archive`,
+the CDX mimetype and the body's sha256. A URL the crawl already fetched keeps its live
+row — the archived body is still scanned for secrets. Archive warnings persist through
+`persistWarnings`. The option remains off by default; the Evidence Collect source is
+unchanged. The crawl's JS analysis was extracted into the testable
+`crawl.AnalyzeJSBody`, so an archived body yields the **same** routes (recorded as
+`wayback-archive`-sourced candidates, unverified), parameters, secrets and JS findings
+as a fetched script, through the same sinks. D1 is complete. Pins:
+`TestAnalyzeJSBodyExtractsRoutesParamsAndSecrets`, `TestArchivedURLRowIsHonest`,
+`TestArchivedRouteRow`, plus the collector tests.
+
+### 3.102 Dashboard smoke picks a tractable scan (2026-10-23)
+
+`harness/tests/dashboard-smoke.mjs` no longer drives `list[0]` blindly. The newest scan
+on the live estate (sprinto, 23,611 parameter rows) exhausts the smoke harness's Node
+heap when the params tab renders every row, although a browser handles the page. The
+smoke now reads `/fingerprint` for the first ten scans and picks one with ≤3,000 params
+and ≤5,000 secrets, falling back to the newest if none qualifies. The chip checks that
+need a mix still skip cleanly on a small scan, and the stress rig remains the every-
+control suite. Product behaviour is unchanged.
+
+### 3.103 Fragment-canary DOM flow feed, operator flag (2026-10-23)
+
+D2's bounded half. `POST /api/scans/{id}/render` accepts `{"canary":true}` — API-only,
+no scan and no UI default. Per host (at most 5, two extra browser renders each) it
+reuses the baseline DOM, then renders the same page with `#jsscan=<canaryA>`; if the
+inert alphanumeric token appears, it renders a second distinct token and stores a
+`dom_flow` finding only when the **same structural context** reproduces (text node,
+attribute `<tag>`, script/style body, template, textarea). A baseline collision voids
+the feed, and a single-render hit is a warning, never a row — a churning page must not
+manufacture a flow. Inert contexts are info, normal text/attribute flows low, and the
+detail states that client-side data reached the DOM while execution is not claimed.
+No payloads, no query-string feed (the fragment never reaches the server), no stored-
+state feeds; those and DOM Invader-class instrumentation remain. Pins:
+`TestFindCanaryContexts`, `TestNewCanaryShape`,
+`TestCanaryFlowRequiresTwoTokensInTheSameContext`, `TestCanaryFlowInertContextsAreInfo`.
+
+### 3.104 Pass A: honest TLS fields, Wayback mimetype, body-cap warnings, render button (2026-10-23)
+
+Four small truth fixes from `plan.md` Pass A. The TLS tab read `tls.handshake_time`
+while the Go tag is `handshake_ms`, so it rendered "undefinedms"; it now uses
+`handshake_ms` (with the old key as a fallback). The Wayback adapter stored the CDX
+mimetype in `Title`, which is a display title, not a content type: it now travels in
+`Note` (`mimetype: …`), `evidence.Row` carries it, and the Evidence table renders it.
+The crawl's `fetch` returns why a body is incomplete — the 1 MiB non-JS window, the
+8 MiB JS/HTML window, or an exhausted aggregate budget — and the crawl names the first
+ten URLs plus a count, so a 12 MiB bundle no longer looks like a complete 1 MiB one.
+The scan page gains a **Render DOM** button (present only when in-scope alive hosts
+exist) that confirms the traffic, POSTs `/render`, and reports hosts/rows/warnings; the
+action remains operator-initiated and never rides a scan. Pins:
+`TestFetchNamesATruncatedNonJSBody`, `TestFetchIsSilentOnACompleteBody`,
+`TestFetchNamesAnExhaustedBudget`, `TestWaybackMimetypeDetail`, and the smoke's
+render-button assertion (present, never clicked).
+
+### 3.105 Create/read sweep + the Modules tab (2026-10-24)
+
+Two gap-closers from the honest-assessment list: the two-real-roles IDOR evidence,
+and the §3.78/§3.79 data that had store readers but no endpoint or view.
+
+- **The create/read sweep (`internal/crawl/authdiff.go`) is the two-real-roles check the
+  identifier mutation can never be.** After the pair replay, verified write routes
+  (POST/PUT/PATCH, the route's own recorded body shape — never a write at an
+  un-fingerprinted endpoint) get one object created as the primary identity; the created
+  object's identifier is read out of the response (numeric ids included — a `float64`
+  after Unmarshal — and a key named `id`/`…_id`/`uuid` names the object even when its
+  value is a plain string; a bare slug under an arbitrary key does not); the owner reads
+  it back to prove the object exists where the sweep thinks it does; then the second
+  identity reads the same URL. A 2xx there with the owner's shape is a `confirmed_idor`
+  row whose note says the object was created by the primary identity — real evidence,
+  not a mutated id that might not exist. A 401/403 for identity B counts as a wall. The
+  sweep is bounded to 10 objects (≤3 requests each: create, owner read, B read) and
+  rides the existing `auth_diff` flag; it reports even when it confirms nothing — "N
+  object(s) created and read back; every second-identity read was refused" is a real
+  cross-user result. `AuthDiffCoverage` carries `create_read_attempts` /
+  `create_read_confirmed`. Pins: `TestCreateReadSweepConfirmsCrossUserLeak`,
+  `TestCreateReadSweepCountsWalls`, `TestCreateReadSweepSkipsIdentifierlessResponses`,
+  `TestStrongestCreatedIdentifierAndSubstitution`.
+- **`GET /api/scans/{id}/source-names` and `GET /api/scans/{id}/module-exports`** end the
+  "persisted with no read path" state of README_UI §9: source-map identifiers grouped by
+  map (`SourceNamesAll`), one-hop export→import bindings with an honest total and a
+  default 1000-row limit. Both answer 404 through `Store.ScanExists` (§3.60). Pin:
+  `TestSourceNamesAndModuleExportsEndpoints`.
+- **The scan page gains a Modules tab** (the natural home README_UI §9 named; nothing in
+  the global nav): source-map identifiers per map (capped display) and the binding table
+  (symbol → defined in → module → imported by), both lazy-loaded through the §3.66
+  `rowsCache` pattern with honest empty states.
+
 ## 4. Operational notes
 
 - **git initialised (2026-10, `initial: full codebase snapshot`).** History now exists, so a
@@ -3411,7 +3866,10 @@ Attribution still follows `originalSourceURL`. Pins: `TestReachableSourceURLFrom
   (`scans-20261018-234654.db`, sha256
   `e7cd6372b411882c1157094d982e1f9e3defa051e1ed7a74805a598cb8ee4272`) matched the live DB
   row-for-row (42 scans · 171,404 urls · 171,878 secrets). `data/backups/` is gitignored like
-  the rest of `data/`.
+  the rest of `data/`. The launcher's automatic pre-restart snapshot is **opt-in**
+  (`JSSCAN_SNAPSHOT=1`) since 2026-10-27: on an 856 MB store over `/mnt/d` it cost ~3 min to
+  copy and ~4 min to hash before the build even started, so take one deliberately before
+  risky work rather than on every restart.
 - **A stopped batch's external tool can keep running.** The `amass engine` that survived the
   2026-10-18 stop-all had started its own session, so the §3.23 process-group kill — which
   reaches the wrapper's process group — could not see it; it needed a SIGKILL aimed at its SID
@@ -3511,3 +3969,407 @@ Attribution still follows `originalSourceURL`. Pins: `TestReachableSourceURLFrom
     What still applies: the public store methods keep their context-free signatures and pass
     `context.Background()`, so a background read cannot be cancelled by anything but its own
     completion — deliberate, since nothing else would cancel it.
+
+### 3.106 The shell finishes its diet; the big tabs render-cap (2026-10-24)
+
+The long-crawl complaint had two shapes — "the dashboard slows while a 2–3 h URI
+crawl runs" and "hosts/parameters/secrets take too long to open" — and both traced
+to the same two facts. The scan-open shell still carried the full `hosts` array
+(every host's TLS info parsed, 4.4 MB on the reference estate) and the full `names`
+array (3.1 MB on 38,040 names), and that shell is what every scan-open **and every
+4-second SSE refresh** reads. And the row tabs rendered every row they loaded: a
+44k-param scan put 44k rows in the DOM (the smoke's minimal DOM OOMs at 23,611).
+
+- **The shell carries counts, not arrays.** `GetScanShellContext` (includeRows=false)
+  loads light host+status rows through the same `ApplyHostExclusions` pass and derives
+  `ScopeStats` plus a new `HostSummary` (`total`, `alive_in_scope/out_of_scope`,
+  `by_status`) and `NameCount`; `Hosts`/`Names` stay nil. The row-iterating reads
+  (export, report, diff) keep filling both arrays — `GetScan`, `GetScanSummary` and
+  their Context twins are unchanged, and `markUnscannedURLs` falls back to light rows.
+- **`GET /api/scans/{id}/hosts`** serves the Hosts and TLS tabs: the full
+  exclusion-applied rows via `Store.ScanHosts`, once per scan visit on the WAL reader
+  pool — the TLS-parse cost is paid on tab open, never on the refresh path.
+  **`GET /api/scans/{id}/names`** serves names with `q`/`offset`/`limit` (default 1000,
+  max 5000) and an honest `total`. Both 404 through `ScanExists` (§3.60). Pins:
+  `TestGetScanShellDropsDataRows` (updated to the §3.106 shape),
+  `TestHostsAndNamesEndpoints`.
+- **The UI treats hosts like every other row set**: the Hosts and TLS tabs go through
+  the §3.66 `rowsCache` (one fetch serves both), the badge and in-scope-alive counts
+  read `host_summary`/`scope`, and the names fallback reads `name_count`.
+- **Render caps at 500 rows** on the Hosts, Parameters and Secrets tabs (both secrets
+  views), following the diff page's own capped-table pattern — chips and counts still
+  describe the whole filtered set, and a "Show all (N remaining)" button renders the
+  rest from memory. The expand flags ride `rowsCache` and reset with the scan visit.
+- **Measured** on the live store copy after the change: the worst scan-open payload
+  across all 58 scans is **27 KB, re-read in 33 ms**; every scan-open payload on the
+  estate sums to 0.31 MB. The §3.66 measurement on the same estate was 11.0 MB /
+  0.61 s warm — and the SSE refresh now reads the small shell by construction, which
+  is the during-crawl fix. Stress suites: API 115/115, UI 199/199; dashboard smoke
+  green against the real store on the rebuilt binary.
+
+### 3.107 The quality loop: field precision, per-type telemetry, snapshot discipline (2026-10-24)
+
+The quality-loop batch from the improvement roadmap. Four shipped pieces and one
+deliberately held.
+
+- **Field precision is measurable now** (`harness/tools/field-precision.py`): the
+  self-bench proves the corpus, never the field — this closes the loop research
+  03:278 asked for. `sample` pulls a stratified per-type set of real stored
+  findings (loopback API, verbatim values, entropy family excluded unless asked)
+  into a JSONL with empty labels; a human or a supervised Pi session labels
+  true/false/skip; `summary` prints per-type precision with small-sample flags
+  and points noise rows straight at `triage record`. First run against the
+  sprinto scan already surfaced visible noise (`access_token` matching
+  `this.socket.accessTokenValue` — a property expression, not a credential).
+- **`triage dossier` and `triage record`** (§3.107, `cmd/triage`): the dossier is
+  the per-type field report over a store copy — rows, distinct values, live /
+  not-confirmed verdicts, the policy funnel split, and with `--type/--samples` a
+  verbatim sample to label; `record` appends one labelled row to the self-bench
+  corpus with duplicate and validation guards (the corpus asserts a minimum, so
+  an append cannot break the build — the reminder still names
+  `TestSelfBenchCorpus`). Pin: `TestAppendBenchRow` (which caught the write-at-
+  offset-0 bug before it could eat a corpus header) and
+  `TestDossierReportsPerType`.
+- **Type telemetry in the Secrets tab**: a collapsible per-type table (rows, live,
+  not-confirmed, never-checked, triage-demoted, unclassified) computed client-side
+  over the already-loaded rows — which detector is noisy *this scan* is a field
+  fact the bench cannot give, and it costs no extra fetch.
+- **`_start_serve.sh` takes a pre-restart snapshot** (`.backup` + integrity_check
+  + sha256, keeps the ten most recent, warns and continues on failure) — the §4
+  operational discipline, now enforced by the script instead of remembered by the
+  operator.
+- **URI-page watch baseline measured** on the biggest scan (live, read-only):
+  worst cold 0.33 s, warm 15–70 ms across default/verified/q/group/sort queries.
+  No work warranted at this scale; re-measure past ~100k URLs.
+- **Held — the DOM query-string/state canary feed**: AGENTS.md gates it on an
+  explicit operator decision (it issues real second requests beyond the
+  fragment). Not built; one sentence unblocks it.
+
+### 3.108 The hypothesis loop, iteration 1: the obfuscation hypothesis, tested and rejected (2026-10-24)
+
+The improvement loop the operator asked for: implement one hypothesis, test it
+against real data, keep it only if the number says so. First iteration — H5,
+"obfuscated bundles hide keys the decode pass cannot see".
+
+- **The instrument** (`harness/tools/obfuscation-yield.py`): every distinct
+  stored secret value from a store copy, base64-decoded one and two levels,
+  counted against a tight provider-prefix + assignment-shape list. Read-only,
+  values verbatim, reusable against the next estate in one command.
+- **The measurement** (58 scans, 27,083 distinct (type,value) rows): 22,156
+  values are base64-shaped (the entropy family matches base64's alphabet by
+  construction), 285 decode to printable text — **zero decode into
+  credentials**, and the nested level is empty. The five credential-looking
+  decodes were SAML AuthnRequest XML, a WordPress script-loader config and a
+  Rails identifier: heuristic false positives, each visibly not a key.
+- **The verdict: no detector ships.** The scan-time `atob("…")` unwrap (one
+  level, labelled base64-decoded) already covers the real config-blob case, and
+  a nested-base64 tier would add exactly the noise the discipline exists to
+  prevent. The negative result is recorded in the tool header so the next
+  estate re-tests instead of re-assuming.
+- The loop's next candidates all need operator input or a new target: H1
+  archived bundles (toggle + scan), H3 GitHub code search (PAT), H4 staging
+  scope (decision), H6 monitor cadence (days), H2 the .git miner (0 exposures
+  on this estate; next target).
+
+### 3.109 The write path: one transaction per flush, larger batches, an ext4 lever (2026-10-26)
+
+Diagnosed live during the multi-hour upstox crawl: 7 crawl workers blocked on the
+BatchWriter mutex while the flusher wrote WAL frames — every flush opened FIVE
+separate transactions (urls, routes, params, secrets, findings), each paying a
+9p-grade WAL lock round-trip on the /mnt/d store, and the mutex held across all of
+it serialised the crawl's persistence behind the writer. Liveness was never in
+question (progress_at fresh, WAL mtime current, ~691 URL rows/min measured).
+
+- **One transaction per flush.** The insert bodies moved to `insert*Tx` sharing
+  the caller's transaction; `flushLocked` begins ONE tx for all five kinds. On
+  failure it retries kind-by-kind through the old per-kind paths — a failing kind
+  keeps its rows buffered (the §3.67 semantics, pinned again by
+  `TestFlushFallbackKeepsTheFailingKind` with a dropped table), the healthy kinds
+  clear and persist. `TestSharedFlushPersistsAllKinds` pins the happy path;
+  `TestBatchWriterPersistsSecrets` still green.
+- **Batch size 100 → 500** (runner.go): fewer, larger flushes.
+- **`JSSCAN_DATA`** in `_start_serve.sh`: set it to a WSL-native path to put the
+  store on ext4 — the single biggest lever, since 9p fsync/fcntl is the slow
+  layer itself. Default stays `./data`; migrate with `sqlite3 .backup` while
+  stopped.
+- Flush-count effect at the measured scale: a flush that used to hold the mutex
+  across 5 Begin/Commits now holds it across 1 — the mutex hold is dominated by
+  bytes written, not lock round-trips.
+
+### 3.110 The dashboard becomes a platform; the scanner is its first module (2026-10-27)
+
+The dashboard was one product: 90 route literals in one function, a 4241-line SPA
+whose router had no notion of anything but a scan, and docs that had never
+contemplated a second tool. Hosting another scanner would have meant a second
+website. This adds the seam that makes the scanner a *registered tool* — without
+moving one handler, one table or one existing URL.
+
+- **`internal/module` (new, stdlib only).** `Descriptor` (id, name, summary,
+  default, home hash), `Module` (`Descriptor()` + `Register(mux, base)`) and
+  `Registry` (`Add`, `Default`, `Descriptors`, `Base`, `Mount`). The default
+  module owns the root paths; every other module is mounted at `/api/m/<id>` and
+  prefixes its own patterns with the `base` it is handed, so there is no
+  `StripPrefix` and no double-`/api` path. `Add` rejects duplicate ids, a second
+  default, and ids outside `[a-z0-9_-]`. Pins:
+  `TestRegistryMountsDefaultAtRoot`, `TestRegistryMountsPrefixedModule`,
+  `TestRegistryRejectsDuplicateID`, `TestRegistryRejectsSecondDefault`,
+  `TestRegistryRejectsInvalidID`, `TestRegistryOrderIsStable`,
+  `TestRegistryBase`, `TestDescriptorsNeverNil` (the last one pins `[]`, not
+  `null`, over the wire).
+- **`routes` split into `routesHost` + `routesJSScan` (`cmd/serve/server.go`).**
+  `routes` now mounts the platform's four endpoints, then the registry, then the
+  UI. `routesJSScan` is the old body, byte-identical apart from the four host
+  routes it no longer owns. The single test entry point (`srv.routes(mux)`) is
+  unchanged, so no test factory changed — which is also why the adapter cannot
+  call back into `routes` (that would recurse).
+- **`cmd/serve/modules.go` (new).** `jsscanModule` is the scanner's descriptor
+  (`id: jsscan`, default, `home_href: "#/scan"`) plus `routesJSScan`;
+  `newRegistry` is the one place a tool is added; `handleModules` serves
+  `GET /api/modules` as `{"brand", "modules"}` for the shell. `--brand` (default
+  `Attack Surface Platform`) names the platform — renaming it is a flag, not a
+  patch, and the startup log line now uses it too.
+- **The shell is module-neutral (`index.html`, `app.js`, `styles.css`).** `#/` is
+  now the **tool picker** (cards from `/api/modules`), the scanner's launch form
+  moved to `#/scan`, and `#/scan/{id}`, `#/history`, `#/agent` are untouched —
+  including the SSE guard, which still keys on `parts[0] === "scan"`. The header
+  brand is filled from the payload via `[data-brand]`; the nav is contextual
+  (the scanner's three links only inside the scanner); the switcher stays hidden
+  while only one tool is registered. All inert `#/` links were retargeted (the
+  `N` shortcut guard, the empty-history "New scan" button, the palette's New
+  scan, plus a new "Open tools" action). CSS is appended, not rewritten,
+  including `.top nav[hidden]` — without it the header's `display:flex` would
+  beat the `hidden` attribute.
+- **Two pins retargeted, deliberately.** `TestAPIContract` gained the
+  `/api/modules` case; `TestDashboardExportsAndParams`' `GET /` assertion now
+  checks `id="app"` + `id="tool-switcher"` instead of the string "JS Scanner",
+  because the shell no longer names a tool. `harness/tests/dashboard-smoke.mjs`
+  now drives `#/` → `tool-picker` and `#/scan` → `start-form`.
+  `TestUnknownScanIsAlwaysNotFound` passes untouched — all 18 id-scoped routes
+  still 404 at their old paths, which is the point of keeping the scanner as the
+  default module.
+- **Docs.** New `docs/PLATFORM.md` (the contract: route ownership, data
+  ownership, the browser payload, the "add the next tool" recipe) and
+  `docs/PLATFORM_MODULES_PLAN.md` (the plan, with an *As implemented* section
+  recording seven deviations).
+
+Deliberately **not** done, and why: per-module migration hooks and a table
+registry (the store is unchanged in this batch), moving the four stage-summary
+blobs off the `scans` row (`scan_stage_state` needs its own before/after
+measurement), parameterising `piSupervisor` (one agent exists), moving
+`#/history` and `#/agent` under `#/m/jsscan/...` (churn until a second tool), a
+prefixed `/api/m/jsscan` alias (double-`/api` for no consumer), and auth/public
+binding (loopback-only is the standing safety property). One known bug is now
+listed rather than fixed: `DeleteScan` does not cascade to `scan_params`,
+`scan_findings`, `scan_authdiff`, `scan_module_exports`, `scan_source_names` or
+`scan_evidence_runs` (`store_scans.go:175-183`) — it needs the table registry
+above to be fixed properly.
+
+### 3.111 Deleting a scan now cascades to every table that carries a `scan_id` (2026-10-27)
+
+`DeleteScan` maintained a hand-written list of eight tables and had fallen six
+behind the schema: `scan_params`, `scan_authdiff`, `scan_findings`,
+`scan_module_exports`, `scan_source_names` and `scan_evidence_runs` were added
+after it was written and never joined the list. Deleting a scan removed its hosts,
+URLs, secrets, names, exclusions, nuclei rows and evidence, then left every
+parameter, finding, auth-diff verdict and evidence-run counter behind —
+permanently, because the parent row was gone and nothing else could reach or
+re-delete them. The store grew monotonically with use no matter how often runs
+were deleted, and `scan_params` is the largest per-scan table, so it was the worst
+one to leak.
+
+- The list is now `scanScopedTables` (`store_scans.go:164`): fourteen tables,
+  every table whose rows belong to exactly one scan, and the delete loops over it
+  inside the existing transaction. No table registry was needed — the schema is
+  the registry.
+- Two pins, red before the fix and green after.
+  `TestDeleteScanRemovesRowsFromEveryScanScopedTable` seeds all six previously
+  missed tables for two scans, deletes one, and asserts the deleted scan has zero
+  rows everywhere while the surviving scan keeps its row — which also fails if a
+  `DELETE` ever loses its `WHERE`. `TestDeleteScanCoversEveryScanScopedTable`
+  reads `pragma_table_info` through a single `sqlite_master` join (the store holds
+  one connection, so a nested query would deadlock) and fails when the schema
+  grows a `scan_id` column missing from the list.
+- The first draft of the behavioural test derived its check set from
+  `scanScopedTables`, so it passed with the bug still present; it now carries its
+  own seeded table list.
+- Not changed: the crawl-reset path (`store_urls.go:192-198`) still clears only
+  URLs, exclusions and secrets. That is a deliberate partial reset, not a scan
+  delete, and is out of scope here. `scan_stage_state` remains deferred (§3.110).
+
+Verified: `CGO_ENABLED=0 go test ./internal/platform/ ./cmd/serve/` pass and
+`gofmt -l` is clean on both changed files. The full `go test -race ./...` and the
+dashboard smoke rig remain the operator's run.
+
+### 3.112 Network VAPT: LAN device discovery as the platform's second module (2026-10-27)
+
+The first Network VAPT tool answers a different question from the scanner: not
+"what does this website expose" but "what is on this wire". Given an
+operator-declared private CIDR it discovers devices and fingerprints each one —
+MAC and OUI vendor, reverse-DNS names, TTL-derived OS hint, TCP ports — quietly,
+because the ordering does the work rather than a stealth trick.
+
+- **Rust owns the wire, Go owns the rest.** `netprobe/` (pnet + serde_json, no
+  libpcap) does passive capture (ARP, mDNS, SSDP, NBNS, LLMNR, DHCP), then one
+  ARP request per silent address, then one SYN per port to hosts that answered
+  ARP only, paced at a global pps with jitter. It streams JSONL protocol v1
+  (`netprobe/src/proto.rs`). Go (`internal/netvapt`) validates the target, runs
+  the helper under `configureExecProcGroup`, merges events by IP and persists
+  three run-scoped tables (`net_runs`, `net_hosts`, `net_ports`).
+- **Two constraints decided the shape.** `netguard` refuses private and loopback
+  addresses by design (`internal/netguard/dial.go:79`), so a LAN tool cannot use
+  it; `internal/netvapt` carries its own allowlist instead — private IPv4 only,
+  `/22`../`30`, and the prefix must be configured on the chosen interface. And
+  because the repo guarantees `CGO_ENABLED=0` builds, Rust could not be a
+  `cdylib`: it is a subprocess, like `nuclei` and `subfinder` already are.
+- **Quiet, not evasive.** Passive first (zero packets), link-local ARP before
+  TCP, one packet per question, no retries, jittered pacing, bounded pps. Source
+  spoofing, decoys, fragmentation and TTL games are explicitly out, matching the
+  line `internal/enum/http.go` already draws for HTTP.
+- **Scope gate is the safety boundary.** `POST /api/m/netvapt/runs` returns 400
+  unless `ValidateCIDR` accepts the network *and* `PrefixOnInterface` finds it on
+  the named interface; a network you are not attached to is not one you may
+  enumerate. One in-flight run per network.
+- **Category grouping.** `module.Descriptor` gained `Category` (required at
+  `Registry.Add`); the picker groups by it and the header switcher uses
+  `<optgroup>`. The scanner is `Web / AppSec`, this tool is `Network VAPT`.
+- **Pins.** Go: `TestValidateCIDR` (public, `/21`, loopback, `/30`), the
+  interface gate failing closed, `TestDecodeEventsMergesByIP` (including the
+  truncated-tail and wrong-version cases), permission-error mapping, the
+  end-to-end fake-helper exec test, store round-trip plus cascade with a
+  surviving run, and `TestNetTablesAreNotScanScoped`. Serve: mount at the module
+  base, the three refusal paths, interfaces and 404s, plus a contract case.
+  Rust: unit tests for CIDR bounds, event serialisation, TTL and OUI parsing,
+  frame interpretation and SYN/ARP construction, and a `1 pps` pacer floor.
+
+**Rust compiled, and it caught one real mistake.** The crate was written without
+a toolchain available; `cargo build --release` now completes and `cargo test`
+passes **17/17**. Compiling the test target for the first time found a genuine
+error the binary build could not see — in pnet 0.35 `EtherTypes` is a constants
+module, not a type, so the test frame helper takes `EtherType` — plus two
+warnings, both removed: an unused `MutablePacket` import (the generated setters
+are inherent) and `os_hint_from_ttl`, dead because the TTL hint is computed in Go.
+`netprobe/Cargo.lock` now exists (7.4 KB, pnet + serde + serde_json) and is
+committed. `cargo clippy` is not installed in this WSL image, so that lint pass
+has not run.
+
+The Go side is green: `CGO_ENABLED=0 go build ./...`, `go vet`, the full
+`go test ./...` (31 packages) and `-race` on the three changed packages; the two
+exec-path tests skip on Windows by design.
+
+**A pre-existing race surfaced while verifying, and was fixed.** The first
+`-race` run failed `TestCreateScanAutoPolicyHeader` intermittently: `Store.Close`
+set `s.reader = nil` (`store.go:221`) while a runner goroutine started by the
+scan-create handler was inside `readDB` (`runner.go:51` → `GetScanSummary` →
+`loadSecrets`). The nil is unnecessary — a closed `*sql.DB` answers "database is
+closed" — so `Close` now closes the pool without clearing the field
+(`store.go:218`). Twenty consecutive `-race` runs of that test, and the three
+changed packages under `-race`, pass.
+
+**First-run fix: the interface picklist was empty.** `Interfaces()` only offered
+prefixes it could scan directly (`/22`../`/30`), and a real interface is usually
+coarser — WSL's `eth0` is `172.25.219.16/20`, `docker0` is `172.17.0.1/16` — so
+every interface was filtered out and the form rendered two empty selects. A
+coarse prefix now yields the `/24` containing the address
+(`scannablePrefixes`, pinned by `TestScannablePrefixes`), the interface label
+shows the address it carries, and the run gate is unchanged: the chosen CIDR
+must be private, `/22`../`/32` *and* attached to the interface. The field is now
+an editable input with the candidates as a `datalist`, because a dropdown could
+only offer what the interface already was; `/31` and `/32` are accepted so "this
+one device" needs no invented subnet. Worth knowing when the numbers look thin:
+in WSL those two networks are the VM's NAT and the Docker bridge, not the
+physical LAN, so a run finds the gateway rather than the house.
+
+Deliberately not done: IPv6 neighbour discovery, service/version banner
+grabbing, nuclei network templates, scheduled or continuous discovery,
+Windows-native capture (Npcap), an embedded OUI database, and anything evasive.
+The Rust helper also writes no `done` event when killed: cancellation is the
+process-group kill, and the server records the run as cancelled.
+
+### 3.113 The pre-restart snapshot is opt-in (2026-10-27)
+
+`_start_serve.sh` copied the whole store through `sqlite3 .backup`, ran
+`integrity_check`, then hashed it. On the restored 856 MB store over `/mnt/d`
+that measured ~3 min for the copy and ~4 min for the hash before the Go build
+even started, and three of them had accumulated in one morning (2.6 GB).
+
+- The block now requires `JSSCAN_SNAPSHOT=1`; a default launch goes straight to
+  the build. The `.backup`, the integrity check, the sha256 and the
+  warn-and-continue semantics are unchanged, so a snapshot before anything risky
+  is still one flag away.
+- Removed the named `pre-restart-20261027-124318.db` and its `.sha256`
+  (2.6 GB → 1.7 GB). The 11:19 and 12:57 copies remain; both are snapshots of
+  the same restored store, so they are redundant unless one predates a change you
+  want to keep.
+- The 204 KB `pre-restart-20261027-110540.db` is a snapshot of the *empty* store
+  created before the data restore — safe to delete.
+
+### 3.114 Routed SYN mode for netvapt (2026-10-27)
+
+The LAN tool only worked on the segment it was attached to. Discovery is
+ARP-first, and ARP is link-local: it never crosses a router. From WSL, which sits
+behind a NAT gateway, scanning `192.168.1.0/24` was therefore impossible even
+though `ping 192.168.1.3` worked — `ip route get` shows the traffic leaving via
+`172.25.208.1`, and the neighbour table only ever holds the gateway.
+
+- **Routed mode.** The helper reads `/proc/net/route` for the default gateway,
+  ARP-resolves the gateway's MAC (that request is link-local, so it works), then
+  sends every SYN to the gateway with the target's IP. A SYN-ACK or RST is what
+  proves a host, so discovery becomes one probe per (address, port) instead of one
+  ARP per address. The rx buffer is raised to 1 MiB because a routed /24 sends
+  ~2.8k SYNs before the reply window opens.
+- **On-link mode is unchanged and still preferred.** When the CIDR sits on the
+  interface, ARP gives presence plus the MAC, which a routed scan cannot see.
+- **The gate stayed explicit rather than got relaxed.** `PrefixOnInterface` now
+  distinguishes "no such interface" (`ErrNoInterface`, always 400) from "the
+  interface exists but does not carry that network" (`ErrNotOnInterface`, 400
+  unless the request sets `routed: true`). The UI carries a checkbox, and
+  `net_runs.routed` records the choice so a run without MAC data says why.
+- **The budget is derived**, not fixed: hosts × ports ÷ rate + the passive window,
+  capped at 25 minutes, because a routed /24 is ~2.8k probes rather than 254.
+- **`scripts/build-netprobe.sh` now checks `getcap`.** `cp` replaces the inode, so
+  a granted capability does not survive a rebuild; the script says the capability
+  is missing instead of printing a hint that reads as optional.
+- Pins: gateway parsing (byte order, other interfaces, device routes), host counts
+  for `/22`../`/32`, both gate outcomes, `/31`+`/32` iteration, and the routed
+  request path in the handler. Rust 21/21, Go green.
+- **Verified live**, and the first attempt exposed a real bug: the helper
+  required the interface address to sit inside the target CIDR, which is an
+  on-link assumption that cannot hold for a routed target — it refused
+  `192.168.1.3/32` with "not configured on eth0". Routed mode now takes any IPv4
+  address on the interface, since the packet is routed anyway. After the fix, a
+  `/32` run reported `192.168.1.3` with `445 open` and every other probed port
+  closed, in 11 packets and 11 seconds — found by RST, with no MAC or vendor, as
+  routed discovery must.
+- **Timing is stored and shown.** `net_runs.duration_ms` carries the helper's own
+  runtime from its `done` event, which is deliberately not
+  `created_at`→`finished_at`: that difference is queue time plus the Go-side
+  reverse-DNS pass. The runs table gained a "Took" column (elapsed while a run is
+  in flight, the probe time once it is done) and the run page prints it. Measured
+  on the `/32`: **8,476 ms** probe time against ~10 s wall for 11 packets — 5 s of
+  that is the passive window, which is the knob to turn if a run feels slow.
+
+### 3.115 Rust cutover, wave 1: the ledger, one gate, route parity (2026-10-29)
+
+The port has an instrument now, so the remaining waves can be measured instead of
+enumerated by hand. `scripts/port-ledger.sh` prints every Go package's size, the crate
+that owns it and that crate's size, ending with `routes: go=65 registered`;
+`scripts/rust-gate.sh` runs fmt, clippy (`-D warnings`), the workspace tests and (given
+two stores) the store parity gate, printing one PASS/FAIL line per stage; and
+`scripts/parity-routes.sh` sends the same GET to the Go oracle and the Rust server, each
+on its own store copy, printing `ok`/`DIFF`/`missing` per route.
+
+Adopting the workspace under version control exposed what the lints had been missing:
+`members` was a glob plus five duplicate entries, and `jsscan-server` never inherited
+`[lints] workspace = true`, so it escaped clippy entirely. Both are fixed; clippy is
+clean workspace-wide, including the pre-existing items in `jsscan-jsparse`,
+`jsscan-policy`, `jsscan-runner` and `jsscan-server`.
+
+The route gate's first run (fixture store, 38 GET routes) measured 0 identical / 38
+missing, and flagged two divergences that are not missing routes: Rust's `/api/health`
+adds a `version` key Go does not send, and its 404 envelope adds `path`. Both are wave 3
+work; the gate stays exact on purpose. `JSSCAN_ADDR` lets the Rust server listen off
+8080 so the gate can run beside the operator's dashboard, and the gate kills the
+`cargo run` child as well as cargo — a server that outlives its gate holds the port and
+makes the next run lie.
+
+

@@ -28,9 +28,16 @@ rust_port=8095
 go_pid=""
 rust_pid=""
 cleanup() {
-  [ -n "$go_pid" ] && kill "$go_pid" 2>/dev/null || true
+  # `cargo run` is a parent: kill its child too, or the server outlives the gate and
+  # holds the port for the next run.
+  [ -n "$rust_pid" ] && pkill -P "$rust_pid" 2>/dev/null || true
   [ -n "$rust_pid" ] && kill "$rust_pid" 2>/dev/null || true
-  rm -rf "$work"
+  [ -n "$go_pid" ] && kill "$go_pid" 2>/dev/null || true
+  if [ "${JSSCAN_PARITY_KEEP:-0}" = "1" ]; then
+    echo "kept: $work"
+  else
+    rm -rf "$work"
+  fi
 }
 trap cleanup EXIT
 
@@ -47,7 +54,7 @@ echo "scan: $scan_id  domain: $domain"
 grep -hoE '"GET /[^"]*"' cmd/serve/server.go cmd/serve/handlers_admin.go \
   cmd/serve/modules_netvapt.go 2>/dev/null \
   | sed -E 's/^"GET //; s/"$//' \
-  | sed -e "s/{id}/$scan_id/g" -e "s/{domain}/$domain/g" \
+  | sed -e 's|{\$}||' -e "s/{id}/$scan_id/g" -e "s/{domain}/$domain/g" \
   | sort -u > "$work/routes.txt"
 
 # The netvapt module builds its patterns from the base the host hands it, so its paths

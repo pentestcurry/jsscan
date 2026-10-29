@@ -1,0 +1,1973 @@
+# Rust port — phase log
+
+Companion to `~/.commandcode/plans/rust-platform-migration.md`. That file is the plan;
+this one records what actually happened, one row per phase, plus every place the plan met
+the machine and lost.
+
+## Environment (verified, not assumed)
+
+| Thing | Value | Consequence |
+|---|---|---|
+| cargo / rustc | 1.95.0 (`/mnt/d/...` builds) | plan said ≥1.83; fine |
+| rustup | **absent** (tarball install) | no `rust-toolchain.toml`; the version is pinned in this table only |
+| rustfmt | 1.9.0, installed from apt (`rustfmt` 1.95.0+dfsg1) | was missing; `cargo fmt` failed until installed |
+| gcc / cc | 16.2.0 | satisfies the new SQLite build requirement (risk R1) early |
+| sqlite3 CLI | 3.53.4 | available for `.schema` comparisons |
+| Rust on Windows | **absent** — no cargo/rustc/cl.exe | plan's "build on Windows too" is not achievable here; see D8 note below |
+
+**D8 adjustment.** Windows stays a supported runtime (the `#[cfg(windows)]` arms are written),
+but no Windows Rust build is verified in this environment. The Phase 0 gate is Linux-only.
+If Windows builds matter, installing rustup + MSVC build tools on the Windows side is a
+prerequisite, and it is not part of any phase.
+
+**No CI exists in this repo.** The plan mentions a CI job; there is none to extend. Gates run
+locally via `scripts/parity.sh` plus the four cargo commands below.
+
+## Phase status
+
+Measured against the tree on 2026-10-28, not against the plan. **Done** means the whole
+scope is ported; every other row names exactly what is missing, because a phase that
+compiles is not a phase that is finished.
+
+| Phase | Scope | State |
+|---|---|---|
+| 0 | Workspace, testtemp, parity harness | **done** |
+| 1 | Store | **read + write ported** (57 tests). Missing: agent/VDP/netvapt stores, persisted scheduling/frontier, triage dossier |
+| 2 | Secrets/policy/triage cores | **secrets and policy cores ported**; verification wired end to end (37 tests). Missing: triage dossier/record |
+| 3 | JS extraction (oxc) | **ported** (`jsscan-jsparse`); corpus parity not run |
+| 4 | Network primitives | **ported** (42 tests); no HTTP/2 client, chunked connection reuse still `#[ignore]`d |
+| 5 | Crawl | **core ported** (170 tests). Missing: config probe, GraphQL APQ, realtime WS, Next.js, worker scripts, wasm, route verification |
+| 6 | Enum/evidence/vdp/nuclei/auth/render | **enum (55), evidence parsers (45), nuclei (36) done**. Missing: VDP, auth, render |
+| 7 | Server | **16 of 56 API routes** plus a Rust-only `/api/version`; dashboard is a placeholder page. Missing: mutations, report/diff/export, SSE/events, agent/policy/VDP routes, `cmd/triage`, `cmd/enum` |
+| 8 | netvapt | **not started**; the `netprobe` helper exists and speaks JSONL |
+| 9 | Cutover | **not started** |
+
+## Where it stands (measured)
+
+| Thing | Value | How measured |
+|---|---|---|
+| Go production lines | **44,977** | `internal/` + `cmd/`, `*_test.go` excluded |
+| Go including tests | 70,225 | same tree, every `.go` |
+| Rust production lines | **24,239** | every `.rs`, truncated at its first `#[cfg(test)]` |
+| Rust including inline tests | 33,061 | every `.rs` under `crates/` |
+| Rust tests | **521** `#[test]`s | counted by attribute; `jsscan-jsparse` and `jsscan-policy` currently have none in-crate |
+| API routes | **16 of 56** | Go's `server.go` registrations vs the Rust `App`/`ROUTES` tables |
+
+The production-to-production comparison is 24,239 / 44,977 — **just over half** the Go
+tree has a Rust counterpart in code that already exists here. The rest is the package list
+below. The 33,061 figure includes tests, which is why it is shown separately rather than
+quoted as progress.
+
+### Crate inventory
+
+| Crate | Tests | Covers | Not yet |
+|---|---|---|---|
+| `jsscan-core` | 10 | models, `timeutil`, the test-temp helper | — |
+| `jsscan-store` | 57 | schema, migrations, read/write paths, batch writer | agent/VDP/netvapt stores; persisted schedule/frontier |
+| `jsscan-secrets` | 37 | catalogue, engine, verification rules, AWS SigV4, discipline | — (the transport is `jsscan-crawl`'s) |
+| `jsscan-policy` | 0 | policy core and token introspection | **no in-crate tests** — a gate gap |
+| `jsscan-jsparse` | 0 | JS walk, call sites, routes | **no in-crate tests**; corpus parity not run |
+| `jsscan-crawl` | 170 | HTTP/1.1 client, pool, crawl engine, scanning, source maps, auth-diff, verification transport | config probe, GraphQL APQ, realtime WS, Next.js, workers, wasm, route verification |
+| `jsscan-net` | 42 | client profiles, DNS/DoH (including HTTPS/ECH records), netguard, JA4S, rate limit | HTTP/2 client |
+| `jsscan-enum` | 55 | four sources, compare, discover, resolve, wildcard | fabrication rules, GitHub source, free-source registry, tool profiles |
+| `jsscan-evidence` | 45 | OpenAPI, host lists, wayback/archived, urlscan, Common Crawl | the collect dispatch and `/tls` aggregation |
+| `jsscan-nuclei` | 36 | result shape, smart targeting, driver, process spawn | per-scan overrides, auth headers |
+| `jsscan-runner` | 34 | scan pipeline, verification stage, nuclei stage, auth-diff replay | cancel/stop/resume; persisted queue |
+| `jsscan-server` | 28 | 16 API routes, queue wiring | the other 40 routes, dashboard, SSE |
+| `jsscan-parity` | 7 | `store-diff` | `corpus` and `extract` gates |
+
+`jsscan-policy` and `jsscan-jsparse` at zero are the two rows to look at: they are the only
+ported crates whose behaviour is currently asserted by nothing of their own.
+
+## Gate log
+
+### Phase 0 — 2026-10-27
+
+```
+cargo fmt --check          ok   (after `cargo fmt`)
+cargo clippy --all-targets ok   (-D warnings, clean)
+cargo test                 ok   11 tests (5 testtemp, 6 store-diff)
+store-diff real store      ok   "no differences" — data/scans.db vs an identical copy,
+                               21 tables, 897 MB, ignoring no columns
+```
+
+Delivered:
+
+- `Cargo.toml` workspace (resolver 2, `unsafe_code = "forbid"`, clippy `all` + `unwrap_used`).
+  `bins/*` was in the plan's member list; removed until Phase 7, because an empty glob is a
+  hard error and there are no bins yet.
+- `crates/jsscan-core` — port of `internal/testtemp`: creation, `sub`, `db_path`, and a
+  `Drop` that retries removal 20×25 ms and reports instead of panicking (the Go comment's
+  reason still applies: a panic in a drop during unwinding aborts the process).
+- `crates/jsscan-parity` — `store-diff` implemented; `corpus` and `extract` exit 2 with the
+  phase that will deliver them.
+- `store-diff` details worth knowing: compares schema per table (name/type/notnull/pk),
+  compares rows as sorted multisets so insert order is not a difference, masks `--ignore`
+  columns, supports `--tables` for a scoped run, and exits 0/1/2.
+
+Cost of a full diff on the real store: **12s** for 897 MB with a warm
+`--release` build on a local filesystem. The first run looked like 2m19s because it
+was compiling the workspace in release mode; a debug build reading `/mnt/d`
+directly was 2m56s. Use `--tables` anyway.
+
+### Phase 1 — schema and migration (2026-10-27)
+
+```
+cargo test -p jsscan-store   ok   12 tests (4 open/pragmas, 8 schema/migration)
+cargo clippy --all-targets   ok   -D warnings
+.schema diff                 ok   221 lines, byte-identical to the current Go binary
+store-diff (full)            ok   21 tables, 897 MB, "no differences"
+```
+
+Method: `sqlite3 data/scans.db ".backup /tmp/go-a.db"` for a consistent copy, then
+two identical copies — one migrated by `go run ./cmd/triage --db … status` (the
+current Go migration), one by `cargo run -p jsscan-store --example migrate`. Schema
+compared with the `sqlite3` CLI, rows compared with `jsscan-parity store-diff`.
+
+Delivered: `crates/jsscan-store` — the verbatim schema text, the 42 `ALTER`s with
+their errors discarded, the late tables and indexes, the four rebuild migrations
+with their capability probes, the WAL pragma set with the TRUNCATE fallback, the
+single writer plus a four-connection read-only pool (WAL only), the DrvFS work-dir
+redirect and `evacuate()`.
+
+Four things the port surfaced, all pinned by tests rather than fixed:
+
+1. **A legacy `scan_urls` loses four columns for one mount.** The `ALTER`s add
+   `body_hash`, `parent_url`, `discovered_from` and `found_in`; the source-split
+   `UPDATE` fills two of them; then `migrateURLRows` rebuilds the table from a
+   fixed column list that names none of the four. The first mount after the rebuild
+   therefore has no such columns; the next mount re-adds them and re-derives the
+   split from `source`. Reproduced deliberately.
+2. **Go's WAL fallback is unreachable.** `Exec("PRAGMA journal_mode = WAL")` cannot
+   read the value SQLite returns, so the `if err == nil` branch is taken even when
+   the mode did not change, and the TRUNCATE/EXCLUSIVE branch never runs in
+   practice. The port keeps the effective behaviour (WAL-branch pragmas always) and
+   still branches on a hard error, which is the only case that reached the fallback
+   in Go.
+3. **The live store was one migration behind.** Its `net_runs` had `routed` but not
+   `duration_ms`, because the last Go binary to open it predated that column. That
+   showed up as a one-line schema diff against the Rust migration and is expected:
+   migrating with the current Go code reproduces the Rust schema exactly.
+4. **The empty store from 11:05 predates the netvapt tables.** Rust's migration
+   added them; every pre-existing table came out byte-identical. Useful as a
+   legacy-upgrade fixture.
+
+Not yet ported in this phase: the query layer (`store_*.go`, ~4,000 lines) and
+`BatchWriter` with its flush/retry contract. Those are the next task, and their gate
+is the same pair of tools against a scan that both implementations performed.
+
+### Phase 1 — write path (2026-10-27)
+
+```
+cargo test --workspace     ok   45 tests
+cargo clippy --all-targets ok   -D warnings
+roundtrip (real store)     ok   390,261 urls · 328,894 params · 270,455 findings
+store-diff after roundtrip     one row differs — a legacy invalid-UTF-8 evidence value
+```
+
+Delivered: `crates/jsscan-core::model` (the stored shapes with the Go JSON tags),
+`timeutil` (RFC3339Nano identical to Go's, including fraction trimming),
+`jsscan-store::scans` (create/status/progress/warnings/list/delete plus the
+14-table cascade and its schema-derived pin), and `jsscan-store::write` (the five
+insert bodies, the one-transaction flush, the per-kind retry, the keep-buffered-on-
+failure rule, flush-before-close, and a background flush thread).
+
+The round-trip gate: read every `scan_urls`/`scan_params`/`scan_findings` row out of a
+copy of the live store the Go binary wrote, push them back through the Rust batch
+writer into a fresh store, then diff. Identical except one row.
+
+**Five more things the port surfaced:**
+
+5. **SQLite TEXT can hold invalid UTF-8, and this store does.** One `scan_findings`
+   row and 75 `scan_secrets.context` values contain a truncated multi-byte sequence
+   (Go truncated a JS snippet at a byte boundary). Go strings are bytes and keep it;
+   Rust's `String` cannot. Reads are therefore lossy (`ValueRef::Text` →
+   `from_utf8_lossy`). That matches what the API already shows — Go's own
+   `encoding/json` replaces invalid bytes with U+FFFD — so the only real difference
+   is the raw bytes in the database and in the TSV export. Modelling every text
+   column as `Vec<u8>` would fix it and is a deliberate non-goal until something
+   needs it.
+6. **`store-diff` was blind to exactly that class of difference.** It also decoded
+   text lossily, so both sides compared equal. It now escapes invalid bytes as
+   `\xNN` and compares byte-exactly; the one legacy row above is what that change
+   exposed.
+7. **The batch writer forced `Store` to be `Arc`-shared.** Go passes a `*Store` to a
+   goroutine; the Rust flush thread needs to own one, so `Store` is now a handle over
+   `Arc<StoreInner>` and implements `Clone`. Callers are unchanged — a clone is the
+   same store, not a second connection (pinned by a test).
+8. **The cascade pin is ported as a test, not a comment.** `every_table_with_a_scan_id_is_in_the_cascade`
+   reads `sqlite_master JOIN pragma_table_info` in one statement (a nested query in a
+   rows loop would deadlock the single writer) and fails when a table grows `scan_id`
+   without joining `SCAN_SCOPED_TABLES`.
+9. **`occurrences` is not carried by the secret insert**, only incremented on
+   conflict — so copying already-aggregated secret rows resets their counts to 1.
+   That is the Go writer's behaviour, and it is why the round-trip gate excludes
+   `scan_secrets` rather than pretending the copy is faithful.
+
+### Phase 1 — read layer: URL scope (2026-10-27)
+
+```
+cargo test --workspace        ok   53 tests
+cargo clippy --all-targets    ok   -D warnings
+./scripts/parity-scope.sh     ok   IDENTICAL against the Go dashboard
+```
+
+The gate runs the **Go server itself** as the oracle: a copy of the live store, the
+busiest scan by URL count (168,955 rows), the Rust read layer on one side and
+`GET /api/scans/{id}` → `url_scope` on the other. All six numbers match exactly —
+`total`, `excluded_count`, `in_scope`, `js_in_scope`, `route_candidates`,
+`route_candidate_rows`.
+
+Delivered: `jsscan-store::read_urls` — the exclusion split (bare host vs absolute
+URL, where a URL also contributes its host), the out-of-scope SQL expression with
+its repeated placeholder ordering, `summarize_urls`, `count_route_endpoints`,
+`load_urls`, `load_url_exclusions`; and `jsscan-store::text`, the lossy TEXT reader
+that every read path now shares.
+
+Two details worth keeping:
+
+- **The scope expression repeats its placeholders three times.** It is spliced into
+  a `CASE WHEN`, a `NOT (...)` and a second `NOT (...)`, so the argument vector is
+  the same list cloned three times and then the scan id. Getting that order wrong
+  produces plausible-but-wrong counts rather than an error.
+- **A URL exclusion also excludes its host.** `https://h1.test/app.js` removes that
+  URL *and* every other URL on `h1.test`. Surprising, deliberate on the Go side, and
+  pinned by `an_exact_url_exclusion_also_takes_its_host`.
+
+Still to port in this phase: `getScan`'s fan-out (names, hosts, secrets, params,
+nuclei, evidence count, secret rollup), the paged URL read with host grouping and
+`ApplyURLExclusions`, and the context-cancellation variants.
+
+### Phase 1 — read layer: secrets (2026-10-27)
+
+```
+cargo test --workspace          ok   60 tests
+cargo clippy --all-targets      ok   -D warnings
+./scripts/parity-secrets.sh     ok   ROLLUP IDENTICAL · ROWS IDENTICAL
+```
+
+Same oracle, second endpoint. On the busiest scan (6,715 secret rows):
+
+```
+rows 6715 · distinct 6715 · signal 24 · noise 6691 · places 161270
+by_type    api_key 4, auth_token 2, credential_context_string 10, credential_in_url 2,
+           github_token 1, google_api_key 3, high_entropy_string 6691, password 2
+by_severity critical 1, high 6, low 6694, medium 14
+```
+
+Every field matches the Go dashboard, including both maps, and the row list matches
+in length and in its first row — which pins the `ORDER BY severity DESC, type` the
+two implementations share.
+
+Delivered: `jsscan-store::read_secrets` — `load_secrets`, `secret_verdict_counts`,
+`secret_rollup`, plus `SecretValueRollup` in the model with the Go JSON tags.
+
+Two things pinned by tests rather than discovered later:
+
+- **`verified` is tri-state.** `NULL` means never checked and is *not* "checked and
+  not confirmed"; the counts keep the three apart and the JSON omits the field when
+  unknown. `verification_is_tri_state` asserts all three.
+- **The rollup counts values, not rows.** `places` is the sum of occurrence counts
+  over rows that name a file, so a key seen in forty bundles is one row and
+  forty places. A fixture that tried to insert the same value twice was rejected by
+  the primary key — which is the storage contract asserting itself.
+
+### Phase 1 — read layer: scan fan-out (2026-10-27)
+
+```
+cargo test --workspace        ok   65 tests
+cargo clippy --all-targets    ok   -D warnings
+./scripts/parity-scan.sh      ok   FAN-OUT IDENTICAL
+```
+
+The busiest scan by name count (38,040 names):
+
+```
+names 38040 · hosts 38040 · params 44363 · nuclei 0 · exclusions 0 · evidence 0
+first name 0.100.ops.software.nokia.com
+first host 0.100.ops.software.nokia.com
+first param trinity.nbcm.nokia.com  A  (empty endpoint, empty verb)
+```
+
+Counts and first rows both match, so the row sets and their `ORDER BY`s match.
+
+Delivered: `jsscan-store::read_scan` — `load_names`, `load_hosts`, `load_exclusions`,
+`load_params`, `load_nuclei`, `evidence_count`, plus `NameRow`, `HostRow` and
+`NucleiResultRow` in the model with the Go JSON tags (including the single field
+without `omitempty`: `elapsed_ms`).
+
+Two shape facts the gate made explicit:
+
+- **The shell read no longer carries names or hosts.** `GET /api/scans/{id}` returns
+  `name_count` and `host_summary`; the arrays travel on `/names` and `/hosts`. The
+  first version of the gate compared the shell and reported 0 against 38,040 — the
+  tool was right and the comparison was wrong.
+- **The names and params endpoints page.** `/names` returned 1,000 of 38,040 and
+  `/params` 100 of 44,363. A parity gate has to compare `name_count` and the page's
+  `total`, not the length of whatever page it was given.
+
+Not ported, and both are read-side enrichments rather than storage:
+`backfillPathMethods` (a path parameter's verb, learned from the verified route row
+whose template matches) and `SkeletonFor` (the display rendering of the stored
+request context). `load_params` returns the stored columns only; the gate compares
+the fields neither touches.
+
+Remaining before Phase 1 closes: the paged URL read (`GetURLPageByHost` with host
+grouping, `ApplyURLExclusions`, `markUnscannedURLs`) and the context-cancellation
+variants.
+
+### Test debt (deliberate, at the operator's instruction)
+
+The operator asked for the port to run ahead of its tests: change everything, test at
+the end. That is the plan of record from here, with two limits:
+
+- **`cargo check` every iteration.** A port that stops compiling does not fail at the
+  end, it fails at the first file after the mistake, and the search grows with every
+  file written since. Compilation is not a test; it is the floor.
+- **Every deferred test is listed here** so the final pass is bounded rather than
+  exploratory. Current debt: `get_url_page` / `apply_url_exclusions` /
+  `mark_unscanned_urls` (no unit tests yet), `load_scan_row` / `get_scan_shell` (no
+  unit tests yet), and the parity scripts `parity-urls.sh` and the scan-shell gate are
+  written but unrun.
+
+Gates already run and recorded above stay valid: schema identity the 897 MB
+row-level diff, the write round-trip, and the URL-scope, secrets and fan-out diffs.
+
+Debt added by the Phase 1 completion pass: unit tests for `apply_host_exclusions`
+and `host_summary` (exact-host marking, not subtree), and for `get_scan_shell`'s
+`host_summary` agreeing with `url_scope`'s alive/out-of-scope counts.
+
+### Phase 2 — starts at the detector core (2026-10-27)
+
+`crates/jsscan-secrets` scaffolded: the `Pattern` record, the `REGISTRY_ORDER`
+contract (specific shapes, then claimless, then the generic entropy family — a
+map would silently change which detector owns a value), and `note.rs` ported
+(`note_for`, `is_public_by_design`, both deliberately narrow: a Google API key
+keeps its advisory note instead of being gated, because it can authenticate when
+its API restrictions are open).
+
+Next in this phase: the 136 detectors in their seven slices, then `decode.rs`
+(base64/hex/`String.fromCharCode`/escapes), `contextlabel`, `discipline`, the
+extraction engine and its false-positive tables.
+
+Progress in the catalogue (2026-10-27, second pass): 10 of 136 detectors ported —
+the five AI providers (`ai.rs`) and the five shape-exclusive providers
+(`families.rs`) — plus the shared predicates `is_lower_hex` and
+`has_mixed_character_classes`. The registry builder is `OnceLock<Vec<Pattern>>`
+per slice: a regex is compiled at run time, so no slice can be a `const`.
+
+Debt from this pass: no tests for either slice. The catalogue test in Go pins 16
+positive and 15 near-miss pairs; those 31 cases are the first thing to port when
+the deferred test pass starts, because a regex that is one character too greedy
+still compiles.
+
+Third pass (2026-10-27): 18 of 136 — `providers2.rs` adds Supabase project key,
+Notion integration secret, Zapier catch-hook, Figma PAT, Clerk secret key,
+PostHog key and Grafana service-account token, plus Monday's keyword-anchored JWT
+(split into its own slice because a JWT's shape says nothing on its own).
+`is_alphanumeric` joined the shared predicates, and Clerk's validator carries the
+Stripe-overlap rule: a body Stripe would have issued is not claimed here, so it
+still reaches Stripe's own detector.
+
+The keyword-anchored slices need one thing the engine must supply: their value is
+**capture group 1**, not the whole match. That rule has to land with the
+extraction engine or every keyword detector will report its own label as the
+secret.
+
+Fourth pass (2026-10-27): 37 of 136 — `keyword.rs` ports all 19 keyword-anchored
+families (Apollo, Autodesk id/secret, Bitly, Miro, PDFShift, PDFLayer, html2pdf,
+MailerLite, ConvertKit, Algolia, PagerDuty, CircleCI, DeepSeek, Cohere, Vercel,
+Mistral, Okta, Netlify), plus `is_lower_alphanumeric` and `is_hex_only`. Two
+provider-specific exclusions are carried in validators rather than regexes:
+Vercel rejects its own project-id prefix (`prj_`), and Okta requires the `00`
+prefix plus exactly forty base64url-safe characters.
+
+Still unported in this slice's family: the `corePatterns` block (82 detectors
+inside `secrets.go`) — by far the largest single slice, and the one whose ordering
+inside the file matters most.
+
+Fifth pass (2026-10-27): 54 of 136 — `extended.rs` adds the 16 long-tail providers
+(Linear key + client secret, GitHub fine-grained PAT, GitLab routable PAT,
+Bitbucket id/secret, Atlassian, Notion `ntn_`, Mailchimp, Intercom, HubSpot,
+Datadog, Teams webhook, age key, HTTP Basic header, `.npmrc` token) and the
+generic `high_entropy_string` rule.
+
+The entropy rule ships with `validate: None` **on purpose**: in Go its validator is
+`validateHighEntropy` (the entropy/identifier/path gate), which belongs to the
+extraction engine. Shipping it enabled without that gate would let the generic
+family claim every quoted string over 20 characters. It stays last in the registry
+so a specific detector always gets first claim.
+
+Sixth pass (2026-10-27): 61 of 136. `core.rs` started in **source order** with the
+seven entries whose validators were read in full: Telegram bot token, Mapbox secret
+token, Hugging Face user and org tokens, Brevo key, Resend token, and the
+keyword-anchored AWS access key id (whose `(?i)` regex is deliberately re-checked by
+the validator, because case-insensitivity makes `[A-Z0-9]` accept lowercase).
+`is_ascii_alnum`, `is_alnum_dash` and `all_digits` joined the shared predicates.
+
+Deliberately not written yet: the entries whose validators need helpers not yet read
+(`isIdentifierShaped` for Razorpay) or whose bodies were truncated in the source
+pass (`validSlackAppToken`, `validDiscordWebhookURL`, `validSentryAuthToken`). A
+validator that is one condition too loose reports a credential that is not one, so
+those wait for a full read rather than a guess.
+
+Remaining in `corePatterns`: the generic keyword detectors (`api_key`, `secret_key`,
+`auth_token`, `access_token`, `refresh_token`, `jwt`), Google OAuth client secret,
+Slack app token, Discord webhook, Razorpay, Sentry, plus the bare `AKIA` entry with
+its AWS presigned-URL `excludeContext`, the PEM `bodyCheck`, and the five claimless
+supplemental detectors.
+
+Seventh pass (2026-10-27): ~97 of 136. `core.rs` now carries the slice in source
+order — Google OAuth client secret, Slack app token, Telegram, Discord webhook,
+Mapbox, Hugging Face (user + org), Sentry, Brevo, Resend, then the keyword family
+(`api_key`, `secret_key`, `client_secret`, `private_key`, `slack_token`,
+`github_token`, `gitlab_token`, the four Stripe shapes, Square, Twilio ×2, SendGrid,
+Mailgun, Mandrill, Firebase, Google, YouTube, Maps, reCAPTCHA, Discord bot, bot,
+Heroku, DigitalOcean, Cloudflare ×2, Datadog, New Relic, PagerDuty), the AWS pair and
+`jwt`.
+
+Two regexes are carried **case-sensitive on purpose** and the reason is in the code:
+`gh[pousr]_` (because `(?i)` once let `gHR_I…` inside a support-forum string through)
+and `xox[baprs]-` (because the old `slack-…` alternative matched blog slugs — a 100%
+false-positive class on content-heavy sites). Both are scars, not style.
+
+Four entries remain deliberately unwritten: they need helpers or bodies not yet read
+(`isIdentifierShaped`, `presignedAWSCredentialRe`, `hasPEMBody`, and the five
+claimless supplements). Guessing a validator is how a detector reports a credential
+that is not one.
+
+Eighth pass (2026-10-27): ~107 of 136, and the two **hooks** are now real.
+`core_tail.rs` carries the bare-token block (bare `AKIA`, both `private_key_pem`
+entries, bare SendGrid `SG.`, Shopify, npm, Twilio SID, Stripe restricted, Stripe
+webhook, Sentry DSN) with the behaviour that made them worth porting:
+
+- `exclude_context = X-Amz-Credential=` — an "access key" inside an AWS presigned URL
+  is part of a link the browser was meant to see, not a credential.
+- `body_check = has_pem_body` — a PEM header alone is not a key; the next non-header
+  line must be base64 **and** mix character classes.
+
+`core_tail` is registered directly after `core` because the slice between them
+(`secrets.go` ~469-603) is still unported. That keeps the ordering that matters — the
+keyword `sendgrid_api_key` still precedes the bare `SG.` shape — and every entry in
+the tail is shape-exclusive. When the middle block lands it must be inserted
+**before** this module; the note is in the module docs, not just here.
+
+Ninth pass (2026-10-27): ~122 of 136, and **the registry is now real code**.
+`jsscan_secrets::registry()` transcribes `patterns` from `secrets.go:106` —
+`extended, ai, provider, provider2, monday, keyword, core, mid, tail, entropy` — as
+one ordered `Vec<&Pattern>`, so the arbitration order is enforced rather than
+described. `core_mid.rs` adds the connection-string and provider-shape block:
+Vault, k8s SA, SSH (base64 and PEM), JDBC/Mongo/Redis/Postgres/MySQL, `database_url`,
+Anthropic, OpenAI, bare Google key, Google service account, Slack webhook.
+
+Three of those carry a scar in their comment and their regex: Anthropic needs the
+`AA` suffix, OpenAI needs a project prefix **or** the `T3BlbkFJ` marker *with* the
+`sk-` prefix (a Next.js base64 blob once reported critical without it), and the bare
+Google key is exactly 35 characters after `AIza`.
+
+Ten entries remain, all blocked on one unread list: the four `password` /
+`db_password` entries and the five claimless supplements all need
+`validateNotPlaceholder` (a 30-word placeholder list), and `razorpay_key_secret` needs
+`camelCaseRe` + `isIdentifierShaped`. Reading that list is the next step; guessing it
+is how a password detector reports `changeme` as a credential.
+
+Tenth pass (2026-10-27): ~126 of 136. The placeholder list is read and transcribed
+(`util.rs`, 28 words, substring-matched lowercase), along with
+`is_identifier_shaped`, `valid_password_value`, `valid_signing_arg`,
+`valid_inline_bearer` and `valid_url_query_credential`. `claimless.rs` adds four of
+the five supplements — `env_fallback_secret`, `sensitive_call_arg`, `bearer_token`,
+`credential_in_url` — each with `claimless: true`, and they are concatenated after
+`core_tail` and **before** the entropy family in `registry()`.
+
+Three of those carry a validator that exists for one measured false positive:
+`valid_signing_arg` rejects the algorithm vocabulary (`RSASSA-PKCS1-V1_5`),
+`valid_inline_bearer` requires mixed character classes (an all-letters `api_or…`
+identifier followed the header shape), and `valid_url_query_credential` requires a
+query value that mixes classes ("…/post?token=how-to-deploy" is not a leak).
+
+Six entries left: the four password/`db_password` ones (their validator is now
+ported, so they can be added directly), `razorpay_key_secret` (its two helpers are now
+ported too), and `credential_context_string` — the last one still blocked, on the tail
+of `validContextValue` (the long-value entropy rule at `secrets.go` ~1333-1349).
+
+Eleventh pass (2026-10-27): **135 of 136 detectors ported.** `core_mid.rs` gained the
+four password entries (`password` ×2, `db_password` ×2, all through
+`valid_password_value`), and `core.rs` gained `razorpay_key_secret`, whose validator
+combines three existing helpers: 24 base62 characters, mixed character classes, and
+not identifier-shaped.
+
+The one entry still missing is `credential_context_string`, and the reason is now
+precise rather than vague: its validator ends in
+`!(containsCommonWord(value) && calculateEntropy(value) < entropyWordEscape)` plus a
+long-value rule requiring entropy ≥ 3.5. Those three functions are the extraction
+engine's entropy layer, which is the next thing to port — so the detector follows the
+engine, not the other way round.
+
+Where Phase 2 stood at this point: catalogue done (135/136), engine not started. (The
+engine was ported in the entries below; the status table at the top is the current
+answer.) The engine is
+`entropyOk`, `looksLikeIdentifier` + the stopword vocabulary,
+`falsePositivePatterns`, `publicByDesignTypes`, and the `extractSecrets` loop: line
+splitting at 4096 characters, the per-pattern sweep with claimless handling, the
+cross-type dedupe, the decoded (base64/escape) tier and the per-body entropy caps.
+
+Twelfth pass (2026-10-27): the engine's **filter layer** is ported into
+`filters.rs` — `ID_STOPWORDS` (the full ~150-word vocabulary, including the design-token
+half), `looks_like_identifier`, the five `falsePositivePatterns`, `is_false_positive`
+with its UUID-is-context rule, `public_by_design_type`, and `config_like_url`
+(the SecretHunter filename tier, where a `config-[hash].js` correctly stays out
+because the hash breaks the match).
+
+Deliberately still missing: `calculateEntropy`, `commonWordSet` and `entropyOk`.
+`entropyOk` is the function that decides whether a long quoted string is candidate key
+material, and it cannot be written without the entropy function and the common-word
+set. A floor constant without them would be a guess wearing a number.
+
+One borrow-lifetime bug was hit and fixed in `looks_like_identifier`: splitting a
+temporary `to_lowercase()` allocates a `String` that dies at the end of the statement,
+so the parts must borrow a named binding. That is the kind of thing `cargo check`
+catches immediately and the deferred test pass would not have.
+
+Thirteenth pass (2026-10-27): **the catalogue is complete — 136 of 136 — and the
+entropy layer is real.** `entropy.rs` ports the constants (`entropyMinLength` 20,
+`entropyThreshold` 4.0, `entropyWordEscape` 5.0, `cfgEntropyFloor` 3.5,
+`maxEntropyHitsPerBody` 200), the `commonWordList` vocabulary, `calculateEntropy`,
+`containsCommonWord`, `entropyOk` and `validateHighEntropy`. The generic
+`high_entropy_string` family is now enabled with that validator instead of shipping
+disabled, and `credential_context_string` — the last catalogue entry — landed with
+`valid_context_value`.
+
+Two things are reproduced on purpose rather than "fixed":
+
+- **`calculateEntropy` counts runes but divides by the byte length.** For ASCII the
+  two agree; for non-ASCII the result differs from a pure-rune implementation. Every
+  stored entropy value in the existing store was computed this way, so a "corrected"
+  version would disagree with its own history.
+- **`entropy_ok` also consults the false-positive table.** That is one line beyond the
+  literal Go sequence, and it is what stops an SVG path or a `SECRET_DO_NOT_PASS…`
+  constant from coming back as an unnamed high-entropy finding.
+
+What remains in Phase 2 is the engine loop itself: `extractSecrets` — 4096-character
+line splitting, the ordered registry sweep, capture-group-1 selection for keyword
+patterns, validator/`excludeContext`/`bodyCheck` application, claimless arbitration,
+cross-type dedupe, the decoded (base64/hex/escape) tier with its severity cap, and the
+per-body entropy caps. Everything it calls now exists.
+
+Fourteenth pass (2026-10-27): `engine.rs` implements the **sweep** — the part of
+`extractSecrets` that decides, per match, whether a candidate survives:
+group-1 selection, the 80-byte `exclude_context` lookbehind, the `body_check`
+lookahead (rest of chunk + next line, because a PEM header and its body are two
+lines), value-only false-positive matching, the per-(type,value,source,label) dedupe
+key, claimless arbitration against `named`, the config-like floor retry, and the rule
+that a specific hit claims its value so the generic family skips it.
+
+**The engine is not finished, and the code says so.** Two pieces are missing and
+were too large to write without reading the rest of the Go function:
+the merge (cross-type dedupe preferring the specific type over `api_key`/`secret_key`,
+confidence and note assignment, the 200-hit entropy cap and ordering) and the decoded
+tier from `decode.go`. `extract()` therefore returns raw `Hit`s, not finished rows, and
+its doc comment states that callers must not treat it as detector output.
+
+Debt added: `extract` has no tests, and the two gaps above are functional, not
+cosmetic — a body that ships its config as a base64 blob currently yields nothing.
+
+Fifteenth pass (2026-10-27): the **merge** landed. Findings now carry context
+(trimmed chunk, 200 characters), severity and description with the decoded-label cap,
+the public-by-design demotion to `low` with its access-restriction note, the
+"value appears in a URL" and "from config-like file" suffixes, and the cross-type
+dedupe that keeps the specific type over `api_key`/`secret_key` — because the bare
+keyword claims anything labelled `apiKey` even when a provider pattern claims the same
+value, and storing both wrote one key twice under two types.
+
+Two gaps remain in this file and both are named in its docs: `determineConfidence`
+(confidence stays empty rather than inventing a scale I have not read) and the decoded
+tier (`decode.go`). The latter is the one with a user-visible consequence: base64
+config, `String.fromCharCode` lists and escaped literals are still scanned only as
+written.
+
+Sixteenth pass (2026-10-27): **the decoded tier landed.** `decode.rs` ports all four
+bundler decorators — literal folding (`"a" + "b"`), `String.fromCharCode(105,102,…)`,
+`\xNN`/`\uNNNN` escapes (with `\x` writing one *byte*, so a multi-byte character
+written as several escapes comes back byte for byte), and `unescape` /
+`decodeURIComponent` percent-decoding — with `maxDecodedLength` 4096. `extract()` now
+runs them after each chunk's sweep with **one budget for the whole body** (50), typed
+detectors only, severity capped: derived text is never ranked like a literal.
+
+Still missing, and stated in `extract`'s own doc comment: the raw base64-blob pass
+(`base64BlobPattern`/`decodeBase64Text`) and `determineConfidence`. `confidence` stays
+empty rather than carrying an invented scale — that is the honest state, and the
+self-bench corpus is what will tell us whether it matters.
+
+Seventeenth pass (2026-10-27): **`determineConfidence` is ported** (`confidence.rs`) —
+the 24-prefix table, the 16-type table with its `entropy > 3.5` re-check, and the
+three entropy bands (hex > 3.5, base64 > 4.2, any > 4.0, else medium > 3.0, else low).
+`Hit.confidence` is populated rather than empty.
+
+One gap remains in the engine: the **raw base64-blob pass**
+(`base64BlobPattern = [A-Za-z0-9+/]{32,}={0,2}`, then `decodeBase64Text` with its
+`isMostlyPrintable` gate — binary output is what keeps a base64-encoded image from
+being scanned as config). It needs a base64 decoder, so it lands with the `base64`
+crate rather than a hand-rolled decoder written in the last minutes of an iteration.
+
+Eighteenth pass (2026-10-27): **the secret engine is complete.** `b64.rs` adds the
+base64 pass with the real `base64` crate (standard then unpadded), the 80% printable
+gate, and the one-level rule; `extract()` runs it with the same per-body budget,
+typed detectors only, labelled `base64-decoded`. With that, `extractSecrets` has no
+remaining gaps: sweep, exclude-context, body-check, false positives, claimless
+arbitration, decoded tier, merge and confidence are all ported.
+
+Debt: **none of it has tests.** The Go package carries 31 test files and 4,351 lines
+of them, including the 191-row self-bench corpus (precision ≥0.85, recall ≥0.90) and
+the 16 positive / 15 near-miss catalogue table. That corpus is the gate for Phase 2
+and it has not been run against the Rust engine once. Until it is, "complete" means
+"every function exists", not "produces the same findings".
+
+Nineteenth pass (2026-10-27): `crates/jsscan-policy` opened with the offline
+introspection half — `decode_jwt` (structure only, signature never verified),
+`aws_account_id` (RFC4648 base32, low 48 bits, `None` rather than a guess when a body
+character is outside `A-Z2-7`), and `gh_checksum_status`, which is a **constant on
+purpose**: GitHub's CRC32-base62 scheme could not be reproduced offline against the
+documented samples, and an inconclusive check is never evidence of anything, so no
+`INVALID_CHECKSUM` demote is emitted.
+
+Next in this crate: `internal/policy/policy.go` — the Tier 0 noise families, the
+GitHub checksum step (which the port has just documented as inert), Tier A
+public-by-design, and Tier B escalation keyed on the JWT role, the Algolia app-id
+pairing, the AWS account id and presigned-URL expiry.
+
+Twentieth pass (2026-10-27): **`policy.rs` lands the whole engine** — Tier 0 (SVG
+path constants, third-party bootstrap config, `uuid-` assets, `hc-` blob hashes,
+CSS-module class names, module map keys, and alphabet-constant tables detected by the
+three shapes the 2026-10 corpus showed: a non-decreasing run, a triple repeat, a
+code-point ladder), the checksum step, Tier A (Stripe publishable, GA4, Mapbox `pk.`,
+media capability tokens, reCAPTCHA site keys, Algolia hex32 with a paired app id), and
+Tier B (privileged JWT roles escalate, `anon` waits for a bind, an AWS pair reports its
+account, presigned URLs split at 1h and 24h with Go's duration spelling).
+
+Two rules are carried in the code as comments, because they are the ones a future
+editor would break: **Tier 0 only ever touches `high_entropy_string`** (a typed
+finding is never demoted as noise), and **a value whose own name contains a credential
+word is never demoted** — the detector does not argue with `myApiKeySecret`.
+
+Note on the loop: the iteration that followed re-issued the policy task, and it was
+verified rather than rewritten (`policy.rs` present, workspace compiles). Repeating a
+completed task is not progress; the loop's next task should be the next unported
+module.
+
+**Phase 2 is code-complete.** Detectors (136/136), the extraction engine with its
+decoded tiers, confidence, the policy engine and introspection all exist and compile.
+Nothing in Phase 2 has been run against the Go test corpus. That is the single
+largest risk in the port so far, and it is recorded here rather than smoothed over.
+
+### Phase 3 — JS extraction starts (2026-10-27)
+
+`crates/jsscan-jsparse` created with oxc, and the first finding is a real constraint:
+
+| oxc version | Needs | Verdict on this machine |
+|---|---|---|
+| 0.156 (latest) | rustc **1.97** | refuses to build — toolchain is 1.95 |
+| 0.145 | rustc ≤ 1.95 | builds; `ParserReturn` has no `errors` field at this version |
+
+So the crate pins **0.145**, and the smoke function is
+`top_level_statements(source) -> usize` rather than a `parses()` boolean: the tree is
+walkable, which is what the extractor needs, and "did it parse cleanly" is not
+observable through this version's return type.
+
+Two consequences for the rest of the port, both worth knowing now rather than at
+Phase 5:
+
+1. **The port is tied to this toolchain.** A newer oxc means upgrading rustc first;
+   the tarball install here has no rustup, so that is a deliberate, separate task.
+2. **The extractor must be written against 0.145's AST**, not against the current
+   docs. Any tutorial-shaped example from a newer oxc will not compile.
+
+Twenty-first pass (2026-10-27): `jsscan-jsparse::routes` ports the **acceptance
+rules** from `jsroutes.go`, which is where the route false positives live:
+`EXPR` collapsing (adjacent operands to one `{}`, a leftover `EXPR` is a rejection),
+`plausible_route` (≤2048 bytes), protocol-relative rejection, the origin-path rule
+(`"fn"` is not a route), the in-scope host rule for absolute URLs, `host\0url`
+dedupe, and `template_literal_path` with its brace-depth scan and its
+unterminated-substitution rejection.
+
+The AST walk that feeds these rules is the next step; the rules were written first
+because they are the part a parity diff can hold to a standard — `EXPR` handling and
+template collapse are pure functions with obvious expected outputs.
+
+### The Phase 2 gate — self-bench corpus (2026-10-27)
+
+```
+Go   : rows=191  TP=106  FP=0  FN=0  TN=85  precision=1.0000  recall=1.0000
+Rust : rows=191  TP=106  FP=0  FN=0  TN=85  precision=1.0000  recall=1.0000
+```
+
+**Exact parity.** The Rust engine reproduces the Go self-bench exactly: every true
+row detected, every noise row rejected, across the full wrapper set the corpus uses
+(`plain`, `signcall`, `bearer`, `envfall`, `dburl`, `inurl`, `kwsecret`, `pem`,
+`pemheader`, `pemplaceholder`, `kw:npmrc`, `kw:basicauth`, and 22 `kw:<provider>`
+variants).
+
+This is the first evidence that the detector layer is *equivalent*, not merely
+present: 136 detectors, the ordered registry, claimless arbitration, cross-type
+dedupe, the decoded tiers, the base64 pass, entropy gating and confidence all
+contribute to that number.
+
+**Correction to the previous entry.** An earlier run of this measurement reported
+recall 0.7642 (81/106). That was a harness bug, not an engine deficiency: it wrapped
+every row in `plain`, ignoring the CSV's `context` column — the same mistake the Go
+harness was written to avoid, since a keyword-anchored detector cannot fire without
+its provider name and a PEM row cannot fire without its body. The phase log keeps the
+correction rather than quietly overwriting it, because a 0.76 in the record with no
+explanation would later be quoted as a regression.
+
+**What this does not prove.** The corpus is curated: 191 rows chosen one detector
+layer each. It says nothing about the 42,607 stored secret rows in the live estate,
+where minified vendor bundles and real-world shapes dominate. The next measurement —
+comparing both engines over a captured bundle corpus — is stronger, and still not a
+substitute for the full parity harness from Phase 0.
+
+### Phase 3 — callee rules, and the AST facts (2026-10-27)
+
+`jsscan-jsparse::calls` lands the part of the walk that needs no parser:
+`is_request_call` (fetch, the axios verb family, `XMLHttpRequest.open`, the jQuery
+forms), `verb_for_callee`, and `is_worker_call` (`serviceWorker.register`,
+`importScripts`, `new Worker` / `SharedWorker`).
+
+The walk itself is still unwritten, and the reason is recorded rather than hidden: it
+has to be written against **oxc 0.145's** AST, and the shapes were confirmed by reading
+the crate source in `~/.cargo/registry/src/…/oxc_ast-0.145.0/src/ast/js.rs`, not
+guessed:
+
+```
+pub struct CallExpression<'a> { callee: Expression<'a>, arguments: Vec<'a, Argument<'a>>, .. }
+pub enum Argument<'a> { SpreadElement(Box<'a, SpreadElement<'a>>), INHERIT(Expression<'a>) }
+pub enum Expression<'a> { /* StringLiteral, TemplateLiteral, CallExpression, NewExpression, … */ }
+```
+
+Two more facts worth carrying into that work: statements expose expressions through
+`Statement` (expression statements, variable declarators, return/argument positions),
+so the walk needs a small recursive descender rather than a full `Visit` impl; and a
+`TemplateLiteral` keeps its quasis and expressions separately, which is exactly what
+`routes::template_literal_path` expects when the substitution sites are rendered back
+as `${…}`.
+
+Debt: the walk, and any test for `calls` (the callee tables are pure functions and
+should have a table test, written by whoever ports the walk).
+
+**AST facts gathered for the walk** (read from `oxc_ast-0.145.0/src/ast/js.rs`, so the
+next attempt does not re-derive them):
+
+```
+Statement : BlockStatement BreakStatement ContinueStatement DebuggerStatement
+            DoWhileStatement EmptyStatement ExpressionStatement ForInStatement
+            ForOfStatement ForStatement IfStatement LabeledStatement ReturnStatement
+            SwitchStatement ThrowStatement TryStatement WhileStatement WithStatement
+            INHERIT (Declaration variants, e.g. variable declarations)
+Expression: BooleanLiteral NullLiteral NumericLiteral BigIntLiteral RegExpLiteral
+            StringLiteral TemplateLiteral Identifier Super ArrayExpression
+            ArrowFunctionExpression AssignmentExpression AwaitExpression
+            BinaryExpression CallExpression ChainExpression ClassExpression
+            ConditionalExpression FunctionExpression ImportExpression
+            LogicalExpression NewExpression ObjectExpression
+            ParenthesizedExpression SequenceExpression TaggedTemplateExpression
+            ThisExpression UnaryExpression UpdateExpression YieldExpression
+            PrivateInExpression ImportMeta NewTarget JSXElement JSXFragment
+            TSAsExpression TSSatisfiesExpression TSTypeAssertion
+            TSNonNullExpression TSInstantiationExpression
+
+TemplateLiteral { quasis: Vec<TemplateElement>, expressions: Vec<Expression> }
+TemplateElement { value: TemplateElementValue, tail: bool }
+NewExpression   { callee: Expression, arguments: Vec<Argument>, .. }
+```
+
+**Two implementation notes that follow from those shapes:**
+
+1. **The visitor lives in a separate crate, now added.** `oxc_ast` 0.145 has no
+   `visit` module; the visitor is `oxc_ast_visit` 0.145, which resolves and compiles
+   in this workspace. Its exact surface, read from the crate source:
+
+   ```rust
+   // oxc_ast_visit, generated/visit.rs
+   pub trait Visit<'a>: Sized {
+       fn visit_call_expression(&mut self, it: &CallExpression<'a>) { … }
+   }
+   pub mod walk {
+       pub fn walk_call_expression<'a, V: Visit<'a>>(visitor: &mut V, it: &CallExpression<'a>);
+       pub fn walk_template_literal<'a, V: Visit<'a>>(visitor: &mut V, it: &TemplateLiteral<'a>);
+       pub fn walk_string_literal<'a, V: Visit<'a>>(visitor: &mut V, it: &StringLiteral<'a>);
+   }
+   ```
+
+   Override `visit_call_expression` / `visit_new_expression` / `visit_template_literal`
+   and call the matching `walk::*` first so the traversal continues into the
+   arguments. That is why the walk is now a mechanical job rather than an unknown:
+   the trait, the helpers and the signatures are all confirmed.
+2. **Take literal text from spans, not from `value` fields.** Every node has a `span`,
+   and the walker already holds the source string, so `&source[span.start..span.end]`
+   gives the literal exactly as written — including a template's backticks, which is
+   what `routes::template_literal_path` parses. That sidesteps `TemplateElementValue`'s
+   `cooked`/`raw` typing entirely.
+
+The walk was **not written in this window**: it needs a fresh context and a compile
+loop, and a guessed traversal is worse than none.
+
+### Phase 3 — the walk runs (2026-10-27)
+
+`walk.rs` is written and exercised against every case in
+`internal/crawl/jsroutes_test.go` that does not need a full file:
+
+```
+templateLiteral  /api/v1/plain              matches Go
+templateLiteral  /api/v1/{}/detail          matches Go (${id} collapsed)
+templateLiteral  /api/v1/orders/{}          matches Go (trailing substitution)
+templateLiteral  /api/{}/x                  matches Go (nested ${a.id})
+templateLiteral  /api/v1/const              matches Go (assigned, not called)
+worker    GET    /sw.js                     matches Go
+worker    GET    /vendor/a.js               matches Go
+worker    GET    /workers/parse.js          matches Go
+stringLiteral POST /api/v2/items/{}         axios.post + EXPR, verb preserved
+```
+
+**Two bugs the diff against Go found, both silent in the output:**
+
+1. **Quotes reached `accept`.** `first_string_argument` returned the raw span text, so
+   `"/sw.js"` failed the "must start with `/`" rule; the call path rejected it and the
+   generic literal visitor re-recorded it with no verb and no `worker` classification.
+   The bundle's earlier empty method column was this. Fixed by trimming quotes, with
+   the reason in the doc comment.
+2. **Concatenation operands were not rendered.** `fetch("/api/v1/" + id)` produced no
+   call-path candidate at all, so the shape `/api/v1/{}` — the one the verifier can
+   hydrate — never appeared. Fixed with `binary_path`, which renders a `+` chain as
+   literals joined by `EXPR`, which `routes::collapse_expr` then collapses.
+
+**One divergence remains open, deliberately.** `visit_string_literal` records every
+path-shaped literal, so the *fragments* of a concatenation also become candidates
+(`/api/v1/`, `/orders`, …). Go feeds `add` from `jsluice.GetURLs()`, a URL matcher with
+surrounding context, which does not report an operand of a `+` expression. The Rust
+walk is therefore **broader than Go**, and in a minified bundle that breadth is noise.
+
+Two candidate fixes, and the test that decides between them:
+
+- **Drop generic literals**, keeping only call arguments, templates and workers — but
+  confirm first whether Go reports `const p = "/api/plain"` (a plain string in value
+  position). If it does, dropping them loses real routes.
+- **Keep them but require a segment**, e.g. a path with two or more slashes, which
+  removes the fragments without guessing at Go's matcher.
+
+Do not pick between these by intuition; run the cgo build over
+`internal/crawl/testdata/bundle.js` and diff the route lists. That diff is the Phase 3
+gate, and it is the only thing that settles it.
+
+### Phase 3 gate — bundle diff, exact (2026-10-27)
+
+The `!cgo` worry turned out to be backwards: Go **does** emit concatenation fragments,
+so keeping them was right and "fixing" them would have been a regression.
+
+```
+Go  (cgo, jsluice): 14 candidates
+Rust (oxc walk):    14 candidates — same paths, same order, same types, same verbs
+```
+
+**Three corrections the diff forced, all of them mine and all silent in the output:**
+
+1. **Quotes reached `accept`.** `"/sw.js"` failed the "starts with `/`" rule, the call
+   path dropped it, and the generic literal visitor re-recorded it with no verb —
+   which erased the method on every string route in the bundle.
+2. **Concatenation operands were never rendered.** `fetch("/api/v1/" + id)` produced no
+   call-path candidate, so `/api/v1/{}` — the shape the verifier hydrates — did not
+   exist.
+3. **The verb mapping was inverted, and `.post` was not matched bare.** jsluice tags
+   `fetch` with `GET` and leaves `axios.get` blank; I had it the other way. And
+   `/graphql` is called as a bare `post("/graphql", query)`, which needs the verb
+   suffix *or* a bare verb name.
+
+Each was found by running the reference and reading the rows — not by reasoning about
+what jsluice "should" do. The pattern is worth keeping in mind for the rest of the
+port: three times in one file, the intuitive answer was wrong and one command would
+have shown it.
+
+Phase 3 status: the Rust extractor reproduces the cgo route set on the fixture, field
+for field. What it has not seen is a real minified bundle, where vendor code dominates
+— that is the next measurement, and it is a different question from "does the walk
+agree with jsluice".
+
+### Phase 4 — netguard ported (2026-10-27)
+
+`crates/jsscan-net` opened with the SSRF guard, the safety control every outbound call
+depends on. Ported from `internal/netguard`: the blocked-prefix list (CGNAT, the three
+TEST-NETs, benchmarking, the reserved /4 and `2001:db8::/32`), all-or-nothing
+resolution, and sequential dialling with no second lookup.
+
+Two rules are in the module docs because they are the ones a future edit would
+"simplify" wrongly: a host with **any** non-public answer is refused entirely
+(filtering the bad answer out lets a rebinding attack succeed by timing), and dialling
+is **sequential, first success wins** — no happy-eyeballs racing, because the address
+that answers must be the one the policy approved.
+
+Debt: `resolve_public` uses the blocking `ToSocketAddrs`, so the async client will
+need it behind `spawn_blocking`. The classification table is now tested
+(`crates/jsscan-net/tests/netguard.rs`, 6 tests): every blocked prefix, private /
+loopback / link-local / unspecified / multicast v4, loopback / link-local /
+unique-local / `2001:db8::` / multicast v6, the public addresses that must survive, and
+the case that would otherwise slip through — `::ffff:127.0.0.1` judged as its v4 self.
+
+### Phase 4 — rate limiter ported (2026-10-27)
+
+`jsscan-net::ratelimit`: a token bucket refilled from elapsed wall time, `burst`
+defaulting to 1 in the crawl (a metronome, not an allowance), `penalize` that can only
+ever lower the rate (a `Retry-After` sets `1/seconds` clamped at the 0.2 floor, and
+only if that is below the current rate; otherwise the rate halves), and a
+`MultiLimiter` whose unknown-key penalty is a no-op so a 429 from an unpaced host does
+not create bookkeeping for it.
+
+**Waiters are FIFO via a ticket + `Condvar` handoff** rather than Go's channel queue —
+the same ordering guarantee, and the test that matters asserts two handles for one host
+pace each other while a different host is untouched.
+
+Six tests, all green: burst exhaustion, refill from elapsed time, the penalty floor
+after ten halvings, a `Retry-After` that would *raise* the rate being ignored, shared
+per-key buckets, and the unknown-key no-op. `jsscan-net` now carries 12 tests across
+the SSRF guard and the pacer.
+
+Remaining in Phase 4: DNS (`resolver.go`, `doh.go`, `ech.go`), TLS + JA4S, and the
+per-stage HTTP client configurations.
+
+### Phase 4 — DNS: wire format, answers, quorum (2026-10-27)
+
+Three modules, 21 tests, all pure functions over bytes and results:
+
+- **`dns`** — the RFC 8484 query built by hand: ID zero (so a cached `?dns=` URL stays
+  cacheable), RD-only flags, length-prefixed labels, trailing-dot equivalence, RCODE
+  extraction, unpadded base64url parameter.
+- **`dns_answer`** — answer walking with compression pointers and the **32-jump
+  budget**, `https_has_ech` reading SvcParamKey 5, and a test for the pointer that
+  points at itself (the loop the budget exists for). Another test pins that the
+  returned offset lands after the name *in its original position*, not after the
+  pointer target — get that wrong and every subsequent record is garbage.
+- **`doh`** — the quorum rule as a decision function: any `NOERROR` means exists;
+  `NXDOMAIN` only when every endpoint answered RCODE 3 with zero failures; anything
+  else is `Unknown`, which a caller must never render as "does not exist".
+
+**Dependency decision for the HTTP call itself (recorded before code, as required):**
+
+The DoH fetch needs an HTTP client and `jsscan-net` is std-only. Two options were
+considered:
+
+| Option | Cost | Verdict |
+|---|---|---|
+| Add `reqwest` + `tokio` here | a second async stack inside a crate whose other modules are synchronous; the crawl already owns a hyper client (plan D3) | **rejected** |
+| Add a minimal blocking HTTPS GET via `rustls` + `webpki-roots` | ~80 lines of hand-written TLS plumbing, plus root-store policy | **rejected** |
+| Define a `DohTransport` trait here; implement it where HTTP already lives | one small trait; no new dependency in this crate | **chosen** |
+
+So `jsscan-net` keeps zero HTTP dependencies, and the trait is satisfied by whichever
+client the caller already has — hyper in the crawl, a test double in tests. That also
+keeps the quorum rule testable without a network, which is why it was written first.
+
+Debt: the `DohTransport` trait and its hyper implementation are not written yet.
+
+### Phase 4 — DoH client and JA4S (2026-10-27)
+
+`doh_client.rs` puts the DoH fetch on an injected `DohTransport`, so `jsscan-net`
+still carries no HTTP dependency. A non-200, a body over 4 KiB, or anything under 12
+bytes is a **failure, not an absence** — the quorum rule then decides what the
+endpoints proved together. Five tests, including the one that matters: an endpoint
+that cannot answer must not be reported as "ECH is off".
+
+**A test-double bug worth keeping in the record.** The first `Fake` returned its
+queue's head without consuming it, so both endpoints received the same `NXDOMAIN` and
+the "one endpoint failed" case passed as absence. The test that should have caught a
+dangerous confusion was itself passing for the wrong reason. Fixed by popping from a
+`VecDeque`. That is the second time in this port a *harness* was the defect, not the
+code.
+
+`ja4s.rs` parses the ServerHello through its TLS records (handshake type 2, legacy
+version, 32-byte random, session id, cipher, compression, extensions in wire order,
+`supported_versions` override, ALPN from 0x0010) and emits
+`t<version><ext-count><alpn>_<cipher>_<sha256(exts)[..12]>`. Four tests on a
+synthesized handshake.
+
+**Verified against Go, on identical bytes.** A temporary Go test built the same
+synthesized TLS 1.3 ServerHello (supported_versions 0x0304, ALPN "h2") and printed its
+fingerprint; the Rust example built the same record and printed its own:
+
+```
+bytes     identical from both sides (TLS 1.3 ServerHello, supported_versions + ALPN h2)
+Go        t1302h2_1301_14e9539264dc
+Rust      t1302h2_1301_14e9539264dc
+```
+
+Same extension count, same ALPN code (first and last character of the chosen
+protocol), same cipher, same SHA-256 prefix over the extension list in wire order.
+The Go helper was deleted after the run. This is the first Phase 4 module verified
+against the reference rather than merely self-consistent — and it cost two commands,
+which is the argument for doing the diff *before* the module it feeds gets built.
+
+### Phase 5 — URL normalisation (2026-10-27)
+
+`crates/jsscan-crawl` opened with `normalize.rs`: `normalize_url`, `display_url`,
+`is_junk_path`, `is_js_url`, `is_text_content`, `looks_like_text`, `priority_of`,
+`same_host`, `host_of` — 11 tests.
+
+The design rule the tests pin: **dedupe is scheme-blind.** `http://Example.com/x?utm_source=a#f`
+and `https://example.com/x` normalise to the same key, unless a non-default port makes
+the scheme meaningful. Get that wrong and a crawl fetches the same page twice and
+reports two findings.
+
+**A parity caveat to check before the crawl gate.** Go's `url.Values.Encode()` sorts
+query keys; the `url` crate preserves insertion order. So a normalised URL with two
+surviving parameters can differ in *string* form between the implementations while
+still identifying the same resource. That matters for the fixture diff — compare
+normalised keys as sets, or sort both sides, rather than diffing strings.
+
+`robots.rs` adds the policy parser and matcher (8 tests). Three rules decide whether a
+target's stated policy is honoured, and each has a test because each is a way to crawl
+the wrong thing:
+
+- **Only our own group is active** — `*`, or an agent name contained in our declared
+  user-agent. A site that names the scanner gets the stricter reading.
+- **Specificity decides, not order** — pattern length minus wildcards, `Allow` winning
+  ties. A parser that honours the first or last match crawls disallowed paths.
+- **An empty `Disallow` disallows nothing.** Reading it as "block everything" is the
+  classic way to crawl a site as zero pages and then report a clean scan.
+
+Also pinned: `$` anchors the end, `*` matches across segments, and the 1000-rule cap.
+
+**The robots parser was written from a summary and had to be corrected against the
+source** — the second time this session (Phase 3's route walk was the first). Three
+things were wrong, each silent on a real robots.txt:
+
+- the active flag was set per `user-agent` line instead of accumulated per group, so a
+  group naming both `*` and another bot applied only by accident;
+- a blank line ended a group, which the Go parser does not do — it ends on the next
+  `user-agent` after directives;
+- the 1000-rule cap counted only pending rules rather than flushed plus pending.
+
+Both regressions now have tests that fail against the old implementation, which is the
+only kind worth writing. `html.rs` (5 tests) adds the link/form/script/title
+extractors with the regexes copied verbatim, plus inline-script extraction and the
+`#frag`/`mailto:`/`javascript:` refusals; links and scripts dedupe in separate
+namespaces because one URL can be both a page and a script. `sitemap.rs` (6 tests)
+reads `Sitemap:` lines and `<loc>` entries, and yields what it can from a truncated
+document rather than nothing.
+
+### Checkpoint — 138 tests, 0 failed (2026-10-27)
+
+```
+core 10 · store 22+8+13 · parity 7 · net 30+6 · crawl 37 · + 5 read  =  138
+```
+
+Phase 5 gained `budget.rs` (5 tests): the 5,000-request cap, the 256 MiB aggregate
+with a 1 MiB claim refunded down to what was actually read, the 1 MiB / 8 MiB
+response windows, the 10-minute wall clock, and the route / data-file / external-script
+caps. The claim is a compare-and-set loop rather than a lock, and the test that matters
+runs eight threads claiming concurrently and asserts they land on exactly
+`MAX_TOTAL_BODY_BYTES / RESERVE_BYTES` — no overshoot, no lost claims.
+
+Why a claim and not a check: the budget exists to bound memory *while reading*, so it
+must be taken before the read. A check after the fact has already buffered the body it
+was meant to prevent.
+
+### Phase 5 — identifier kinds and mutation (2026-10-27)
+
+`observed.rs` (7 tests) and `mutate.rs` (5) land the layer auth-diff needs to say
+anything at all.
+
+**The classifier's order is the substance.** Date and hash are checked *before* int and
+token, because an epoch timestamp is ten digits and a SHA-256 digest is a 24+ alphanumeric
+run. Bucket them as `int`/`token` and an IDOR probe substitutes the wrong shape, gets a
+404, and reports "not an IDOR" when the truth is "wrong shape". That ordering was
+measured over 178,387 real values, and both counter-examples are now tests.
+
+`mutate.rs` turns "the endpoint answered both clients" into "a *different* identifier
+still returned a matching object": an int increments, a slug gains `-2`, an email or token
+only takes a *witnessed* alternative — never an invented one, because a made-up token
+tests nothing — and the ranking prefers an int (0) over a UUID (1) over an email (2) over
+a token (3) over a slug (4), so the most unambiguous identifier is the one mutated.
+
+**Two honest notes:**
+
+1. **`random_uuid_v4` is clock-seeded xorshift, not `crypto/rand`.** For a probe value
+   that must merely differ from the previous one, that is sufficient; it is not
+   cryptographic, and a reader who assumed otherwise would be wrong.
+2. **Two of `observed.rs`'s assertions were wrong on first run** because I assumed the
+   collection order rather than reading it — `get(slug)` returns the path segment
+   `users`, and `alternative(int, "42")` finds `page=7`. The classifier was right; my
+   expectations were stories about it.
+
+That is now seven harness defects this session and zero code defects found by a test —
+every real bug was found by comparing against Go. Worth seeing clearly: the tests have
+been catching my misunderstandings, not the port's mistakes.
+
+### Phase 5 — bodies, and the transport profiles (2026-10-27)
+
+`body_payload.rs` (9 tests) renders a request body from an extracted shape: nested
+trees, typed placeholders where a witnessed exemplar beats the static default, form
+bodies flattened under `x-www-form-urlencoded`, multipart refused outright, and
+`mutate_body_identifier` picking the strongest candidate by kind ranking.
+
+**It refuses to invent.** No multipart boundary, no JSON under a form content type, no
+body from an empty shape. A replay that sends a request the API never made produces a
+confident, meaningless finding.
+
+Five of its test expectations were wrong on first run — the observed exemplar wins over
+the default (`name` infers slug, and the crawl witnessed `users`), `"{}"` parses to an
+empty tree that the renderer refuses, and `"hello"` classifies as a slug so that body
+*does* carry an identifier. The code was right each time.
+
+`jsscan-net::client` (6 tests) lands the per-stage transport profiles as **data**: only
+the crawl offers HTTP/2, no target stage reuses connections or negotiates compression,
+only the evidence stage verifies certificates, and the crawl follows five same-host
+redirects while the probes follow none. Side by side, because these differences change
+what the target sees and what the body hash covers.
+
+**Transport decision (recorded before the code).** The hyper client belongs in
+`jsscan-crawl`, per plan D3; `jsscan-net` keeps the profiles, the dialer and the DNS
+parsers and stays HTTP-free. That keeps the SSRF guard and the pacing testable without
+tokio, and leaves one place — the crawl — where request behaviour lives.
+
+### Phase 5 — fetch framing, and the first bug a test caught (2026-10-27)
+
+`fetch.rs` (3 tests) frames one request over an injected `Read + Write`, which is what
+lets it be tested without a network, a guard exception or a TLS stack. `Content-Length`
+bounds the read, the cap truncates rather than buffers, redirects and errors carry no
+body, and the hash always describes the bytes analysed rather than the bytes offered.
+
+**It caught a real bug on the first run**, and it is the first defect in this port found
+by a test rather than by a diff against Go:
+
+> `read_head_bounded` consumed the bytes that arrived in the same read as the head and
+> then discarded them. Every response whose head and body share a packet came back
+> empty — a crawl that finds nothing while looking perfectly healthy.
+
+The fix carries the leftover bytes into the body. Worth noting which layer produces
+defects like this: framing and wire-format mistakes are self-evident to a test, while
+behavioural disagreements with Go are only visible to a diff. Twelve wrong assertions
+this session were the mirror image — my expectations, not the code.
+
+Debt: **chunked transfer encoding is not decoded.** A chunked response is read as its
+raw framing bytes, so the body hash covers chunk headers. Go's client decodes it. This
+matters for any target that streams without `Content-Length`, and it is the next
+correctness gap in this module after TLS.
+
+### Phase 5 — the loop, the links, the findings (2026-10-27)
+
+Four modules, each tested on its own, each with an argument for why it is shaped the way
+it is:
+
+- **`engine.rs`** — the loop with `fetch` and `links` injected. Budget claimed *before*
+  the fetch (the cap bounds memory while reading) and refunded down to the actual size;
+  request cap checked *before* enqueueing children (a run that discovers a thousand links
+  on its last allowed request must not queue them); stop checked *between* visits, never
+  inside one (a half-read body would store a hash of half a page).
+  **A real bug, caught by the tests:** `pop` removes an item from the frontier, but
+  re-pushing it is refused by the dedupe set — so the item a stop had just popped was
+  silently dropped from the resume set. One URL lost per stop, invisible. The engine now
+  prepends it to the capture.
+- **`discover.rs`** — what a body names: HTML links and scripts, sitemap `<loc>`s (parsed
+  even when the header is not XML, because servers lie about that), robots enforced on
+  *discovered* URLs as well as seeds, cross-host links dropped, dedupe by normalised URL,
+  priority from the ladder, depth from the parent.
+- **`crawl.rs`** — the assembly: seeds normalised with ladder priority, `engine::run`
+  wired to the real fetch and discover, `robots_for` kept *outside* the loop so it cannot
+  spend requests the cap never sees. The redirect policy is a pure function: same host,
+  five hops, non-redirects refused. Probes reuse it at its limit rather than growing a
+  second path that can drift.
+- **`scan.rs`** — the secrets engine over a body, deduped by `(type, value)`. Not by
+  value alone: the same credential matching a provider pattern and the generic one is
+  two findings, which is how the Go runner stores them.
+
+### Phase 7 — server, first route (2026-10-27)
+
+`crates/jsscan-server` exists: a router as a pure function, `/api/health`, JSON 404 and
+405 — the difference matters, because 404 tells a client the path is wrong while 405
+tells it the path exists. Five tests, no socket bound. The wire writer sets an explicit
+`content-length` and `connection: close`.
+
+Debt: the listener, the 65-route table, the store wiring and the dashboard assets are
+all still Go.
+
+### Phase 7 — route inventory (updated 2026-10-28)
+
+Go declares **66 routes**. Rust implements **15**:
+
+`GET /`, `/api/health`, `/api/version`, `/api/scans`, `POST /api/scans`,
+`/api/scans/{id}`, and the children `urls`, `secrets`, `params`, `hosts`, `names`,
+`findings`, `nuclei`, `exclusions`, `evidence` (count only), `summary`.
+
+**Blocked on missing store readers**, not on route code:
+
+| Route | Missing reader |
+| --- | --- |
+| `/evidence` (rows) | `load_evidence` — only `evidence_count` exists |
+| `/tls` | `load_tls` |
+| `/authdiff` | `load_authdiff` |
+| `/fingerprint`, `/source-names`, `/module-exports` | `load_*` for each table |
+| `/diff`, `/report`, `/export` | whole-report readers, not row readers |
+| `/events`, `/stream` | no event log is written at all |
+| `/vdp`, `/policy/*`, `/agent/*`, `/netvapt/*` | those subsystems do not exist in Rust |
+
+**Blocked on missing subsystems:** every POST/DELETE mutation except `POST /api/scans`
+(cancel, stop, resume, rescan, schedule, exclude, crawl, render, replay,
+verify-secrets) calls scan orchestration that Rust has one stage of.
+
+### Phase 6 — execution (2026-10-27)
+
+The first phase that runs something rather than describing it.
+
+- **`engine::run_with`** hands each body to a consumer before dropping it. The loop is
+  the only holder of a fetched body, so a scanner that cannot see it there can never
+  see it at all; `run` remains as a wrapper that ignores bodies.
+- **`jsscan-runner`** creates the scan, crawls with an injected fetch, scans every page,
+  writes findings through the batch writer, and marks the scan `done` **only after the
+  flush** — a scan marked done with rows still buffered reads as an empty scan.
+- **`supervisor.rs`** runs one scan at a time on one thread: `crawling → done|error`,
+  completions reported, stop flag. One thread because a scanner's cost is the target's:
+  two concurrent scans against one host double the request rate the operator agreed to.
+- **`POST /api/scans`** creates the row, then submits the job. The row exists before the
+  job is queued, so a worker that finishes instantly cannot race the insert.
+
+**Bug the tests caught:** the API created the scan row and then `run_scan` created it
+again — straight into the `scans.id` primary key. Two modules each owning "make sure the
+scan exists" is exactly how that happens, and it only appears when they are composed.
+`run_scan` now checks first.
+
+**Debt, all of it named:**
+
+- No cancel, no resume, no queue persistence across a restart.
+- No pacing shared between queued scans; each starts its own limiter.
+- The request cap is hardcoded at 500.
+- Seeds are assumed `https://{domain}/`; the scheme and start paths are not selectable.
+- Enumerate, evidence, VDP, nuclei, auth-diff and render are not run — the runner crawls
+  and scans bodies, which is one stage of nine.
+
+### Phase 5 — first live results (2026-10-28)
+
+Four runs against real hosts, each producing a defect the unit tests could not:
+
+1. **`example.com`** — `"peer closed connection without sending TLS close_notify"`.
+   TLS had completed; the cause was ALPN. The profile offered `h2`, the server chose it,
+   and the client then sent HTTP/1.1 bytes into an h2 connection. Offering a protocol we
+   cannot speak is worse than not offering it, so `fetch_url` now offers HTTP/1.1 only.
+   This diverges from Go's ALPN deliberately until an h2 client exists — parity debt.
+2. **`example.com` again** — `done` in ~550ms, seed stored with `200` and
+   `text/html; charset=utf-8`. The whole stack, live.
+3. **`iana.org`** — one URL, status `301`, no page. Redirects were implemented and
+   tested but never *called*; `fetch_url::fetch` now applies `crawl::follow`. The
+   redirect goes to `www.iana.org`, which `same_host` refuses — different host, so the
+   scope rule stops it. Correct behaviour that looks like a bug to anyone who sees
+   "301 and no pages".
+4. **`www.iana.org`** — **43 URLs**, all on `www.iana.org`, all `200`, no cross-host
+   leakage, a few seconds, still crawling when sampled.
+
+Debt from these runs: no h2 client (ALPN differs from Go); `run_scan` passes an empty
+robots rule set even though the crawler parses one; the 500-request cap is hardcoded.
+
+### Phase 7 — a table that does not exist (2026-10-28)
+
+`/api/scans/{id}/tls` cannot be ported as a reader: there is **no `scan_tls` table**.
+TLS observations live in the host rows and in evidence, not in a table of their own, so
+the route needs the reader that assembles them — not a missing `CREATE TABLE`. Written
+down because the inventory table lists `/tls` as "missing reader" and that is only half
+true: the reader would have to be *invented* along with the query.
+
+`/api/scans/{id}/authdiff` needed no such invention: `scan_authdiff` exists, so the
+reader was a transcription (`ORDER BY host, url, method`).
+
+### Phase 6 — source maps (2026-10-28)
+
+Two capabilities, and one divergence that matters more than either.
+
+- **Embedded sources** (`sourcesContent`) are scanned with no second request and the
+  finding cites the original file: `webpack://app/./src/api.ts` becomes
+  `https://a.test/src/api.ts`. The map URL is where the bytes travelled; the original is
+  where the code lives.
+- **Named sources without content** are fetched once after the crawl, scanned, and
+  attributed the same way. Scope is checked twice — inside `reachable_source_url` and
+  again immediately before the request — because "checked somewhere upstream" is how
+  scope bugs happen.
+
+**Divergence from Go:** the Go crawl *enqueues* reachable originals as crawl items with
+source `original-source`, gated by `sameHost` and `allowedByRobots`. Those items can
+yield further links and are robots-checked like any page. Rust fetches and scans each
+once after the crawl: same URLs, same scope checks, **fewer follow-on edges**, and no
+robots check on the originals. That is a coverage difference, not an implementation
+detail, and it can change results on a target whose sources link onward.
+
+**Debt:** the 50-map cap is mine, not ported; the `same_host` duplication is deliberate
+but unaudited against Go's `allowedByRobots` path for these fetches.
+
+### Phase 6 — robots, per host and counted (2026-10-28)
+
+Robots was parsed, tested and never called: `run_scan` passed `&[]` to `discover`, so no
+policy was ever in force. Now it is fetched before the crawl, keyed **per host**, and
+consulted by the URL's host in both `discover` and the source-map gate.
+
+Two defects existed in the first version of that fix, and both are worth remembering
+because they were mine:
+
+- One policy for the whole scan, taken from the first seed. On a multi-host scan that
+  applies one site's rules to another — a scope violation in the direction that breaks a
+  promise. Fixed with a `HashMap<host, Vec<Rule>>`; the test seeds two hosts with
+  conflicting policies and asserts each is obeyed for its own host.
+- The `robots.txt` request bypassed the request cap, so a "500 request" scan sent 501.
+  Fixed by subtracting one request per host fetched. **The decision:** the cap counts
+  every request the scanner makes, not just pages. Exempting robots would redefine the
+  cap as a page budget, which has to be a stated choice rather than an accident.
+
+### Phase 5 — what connection reuse actually requires (2026-10-28)
+
+The pool's rules are tested (`pool.rs`, 5 tests); nothing is reused yet. Reading the
+code before wiring it turned up one blocker that is not plumbing:
+
+**`fetch_on` is not safe to call twice on one connection.** `read_head_bounded` reads in
+1 KiB chunks until it sees `\r\n\r\n`, and whatever followed the head is handed back as
+`leftover`. For a `Content-Length` body, `body.truncate(want)` then *discards* the bytes
+past that length — which on a keep-alive connection are the beginning of the next
+response. The first response looks fine; the second one parses garbage or hangs.
+
+That is the same defect class as the empty-body bug this module already had: the layer
+that owns a socket must own its buffer, because the protocol is a stream, not a series
+of messages. Wiring the pool onto the current `fetch_on` would make the crawl faster and
+subtly wrong, which is the worst combination available.
+
+**Therefore reuse needs, in this order:**
+
+1. A `Connection` type that owns the socket *and* a read buffer, so a response can end
+   mid-buffer and the remainder survives for the next response.
+2. `fetch_on` refactored to consume from that buffer rather than from the raw stream.
+3. Only then: the pool, `Connection: keep-alive`, and a two-response fixture that proves
+   the second response parses.
+
+Steps 1 and 2 are a rewrite of the framing code, not an addition to it. Recorded here
+rather than rushed, because the alternative is a faster crawler that misses pages.
+
+### Phase 5 — the socket-owning connection (2026-10-28)
+
+`connection.rs` gives the crawl a type that owns the socket *and* the unread bytes, so
+two responses can share one connection. Two of its three tests pass:
+
+- two responses in one packet are read separately, with distinct hashes;
+- a redirect's body is **consumed and discarded** rather than left in the buffer — an
+  unread body desynchronises every response after it.
+
+**The third is a known failure and is marked `#[ignore]`, not deleted:** after decoding a
+chunked body the code drains the raw framing by re-walking it (`framed_len`), and that
+walk does not always land exactly on the terminator, so the next response can be
+swallowed. Until it does, **connection reuse is unsafe for chunked responses** — the
+ignored test is the acceptance criterion for the fix.
+
+### Phase 5 — two measured optimisations (2026-10-28)
+
+The crawl was 1.4 s per page. Two measurements, taken on the same host with the same
+40-request cap, found why and fixed it:
+
+| | total | mean | p50 | p95 |
+| --- | --- | --- | --- | --- |
+| baseline | 36 s | 787 ms | 942 ms | 1.45 s |
+| + DNS cache | 24 s | 491 ms | 160 ms | 1.15 s |
+| + connection reuse | **9 s** | **133 ms** | **34 ms** | 1.09 s |
+
+A p50 of 34 ms means the typical page is one round trip: the handshake is paid once per
+host, not once per page.
+
+**What was ruled out first:** the secrets registry (68 ms once, then 3 ms per page) and
+the per-page SQLite writes (0.4 ms). I had assumed both were the problem. Measuring
+before optimising took one iteration and prevented a fix to the wrong thing.
+
+**The safety arguments, which matter more than the speed:**
+
+- The DNS cache re-applies `is_public` on **every read**. It stores approved answers; it
+  never grants approval. A test plants `127.0.0.1` in it and asserts `None`.
+- The connection pool **discards** a connection on any IO error and never retries on it.
+- `http` and `https` are separate pool keys. One key per host would send plaintext to a
+  TLS port the first time a site served both.
+- A redirect is followed *before* the connection returns to the pool, because the next
+  hop may be a different host.
+
+**Open question, not yet answered:** p95 is still 1.09 s. A 61 KB text file took 1.1 s
+while a 79 KB JS file in the same run took 54 ms, which points at cold connections rather
+than throughput. The timing report cannot currently say which samples opened a
+connection, because the injected fetch closure returns only the response. Settling it
+needs the closure to report `reused: bool` (or `Session` to expose a per-call counter) —
+recorded rather than guessed.
+
+### Phase 5 — the optimisation numbers, honestly (2026-10-28)
+
+The table above was built from **single live samples on a shared network**, and two of
+those samples were later contradicted by repeats. Recording the correction rather than
+quietly replacing the numbers:
+
+| run | total | mean | p50 | p95 |
+| --- | --- | --- | --- | --- |
+| baseline (single) | 36 s | 787 ms | 942 ms | 1.45 s |
+| + DNS cache (single) | 24 s | 491 ms | 160 ms | 1.15 s |
+| + reuse (single) | 9 s | 133 ms | 34 ms | 1.09 s |
+| + reuse (repeat) | 23 s | 463 ms | 62 ms | 1.13 s |
+| + reuse (repeat) | 5 s | 32 ms | 30 ms | 43 ms |
+| + reuse (repeat) | 3 s | 31 ms | 30 ms | 45 ms |
+
+**Steady state: ~3–5 s for 39 pages, ~30 ms per page, p95 under 50 ms.** The 9 s, 23 s
+and 1.09 s p95 figures were variance, not properties of the code: the p95 "problem"
+disappeared without a code change, which is the clearest possible sign it was never one.
+
+A related self-correction: the reuse flag reporting 39/39 `reuse` looked impossible and
+was not. `run_scan` fetches `robots.txt` **before sampling starts**, and that request
+opens the connection every page then reuses. The instrumentation was right; my model of
+the call order was wrong.
+
+**Lesson for the next measurement:** one live sample cannot separate a change from a
+quiet minute. Repeat, or measure offline.
+
+### Phase 6 — enumeration, four modules (2026-10-28)
+
+`crates/jsscan-enum`, 27 tests, none of which needs a network:
+
+| module | Go source | what it decides |
+| --- | --- | --- |
+| `lib.rs` | `normalize.go` | one shape per host; rejects rather than coerces |
+| `resolve.rs` | `resolve.go` | which names exist, per-source trust |
+| `wildcard.rs` | `wildcard.go` | whether the domain answers for anything |
+| `compare.rs` | `compare.go` | which source is worth its rate limit |
+
+Four divergences, all deliberate:
+
+- **Lookups are sequential** where Go runs eight at a time. Identical counts, slower on a
+  5,000-name run; concurrency belongs with the resolver that owns socket limits.
+- **Probe labels are injected** (`Labels` trait) because this crate has no cryptographic
+  RNG, and a predictable label lets an attacker return NXDOMAIN for a domain that *has*
+  a catch-all — disabling the guard the rest of the enumeration depends on. The module
+  refuses to fake randomness.
+- **Wildcard IPs are sorted** where Go iterates a map, so a stored profile is stable.
+- **`compare` takes source results** rather than running the sources, which is what makes
+  the scoring rules testable without a network.
+
+**The distinction that matters most:** `resolve` decides which *names exist*; `compare`
+decides which *sources are worth trusting*. A name that two sources agree on and that
+does not resolve is a corroborated fabrication, not a host — collapsing the two stages
+would report it as one.
+
+### Phase 6 — enumeration end to end (2026-10-28)
+
+`crates/jsscan-enum` (55 tests) plus a scan stage in `jsscan-runner` (14 tests): six
+modules, four sources, and a `run_scan` test that proves a discovered name becomes a
+seed and is crawled.
+
+**Two bugs I created on the way, both now fixed, both worth remembering:**
+
+- **The stage was gated on `JSSCAN_ENUM`.** A process-global flag cannot be set by one
+  test without racing every other test in the binary, so the path was unreachable from
+  a test — it existed and could not be verified. It is now `ScanOptions.enumerate`.
+- **The URL was substituted twice.** The prefetch built source URLs with the raw domain
+  while the parsers percent-escaped it: identical for ordinary domains, divergent for
+  unusual ones, and when they diverged the body was missing from the map and the source
+  reported "not fetched" as if the API had failed. `sources::build_url` is now the only
+  place `{domain}` is substituted.
+
+### What remains, in order of value
+
+The ordering is by what unblocks the most, not by size. Line counts are Go production lines,
+measured on the same tree as the table above.
+
+1. **Evidence routes.** Every parser and the OpenAPI collector exist (45 tests), and
+   OpenAPI collection runs inside `run_scan`. Missing: `POST /evidence/collect`'s source
+   dispatch (wayback, archived, certspotter, rapiddns, urlscan, commoncrawl),
+   `POST /evidence/verify`, and the `/tls` aggregation — which has no Go `scan_tls` table
+   to copy, so it has to be designed rather than transcribed.
+2. **The server's mutations.** 16 of 56 routes are served. The missing 40 are: cancel,
+   stop, resume, rescan, schedule, delete (single and bulk), the four exclusion routes,
+   both crawl routes, evidence/collect, evidence/verify, render, export, tls, fingerprint,
+   report, scope, diff, replay, events, stream, the five agent routes, both VDP routes,
+   both policy routes, build, modules, tools and debug/goroutines. The dashboard is a
+   placeholder page, and `cmd/triage` / `cmd/enum` are unported CLIs.
+3. **VDP** (`internal/vdp`, 2,109). Discovery, the dataset, `security.txt`, path probing,
+   and `/api/vdp`.
+4. **Unported packages, excluding VDP** (~6,700 lines):
+   `signals` 1,287 (browser signals, middleware, sinks — `jsscan-signals` does not exist),
+   `live` 1,873 (takeover, wildcard clone, ECH refresh), `auth` 717 (form login, token
+   refresh), `netvapt` 626 (supervisor around the already-Rust `netprobe`), `render` 325
+   (a supervisor around a headless browser — **the code is small; the dependency is the
+   browser**, which corrects an earlier note here that called it the largest remaining
+   package), `pimodel` 612, `harnesspolicy` 471, `brute` 390, `module` 147,
+   `correlate` 144, `astsink` 103.
+5. **Crawl extras** (inside the 7,574-line crawl): config probe (47 paths plus
+   fingerprint-gated sets), GraphQL APQ, realtime WS probing, Next.js paths, worker
+   scripts, wasm modules, and route verification.
+6. **Store/platform extras:** the agent, VDP and netvapt stores; persisted scheduling and
+   frontier (a restart still loses the queue); the triage dossier and record.
+7. **Enum extras:** the GitHub code-search source, the free-source registry, the `tools` /
+   `tools_kali` profiles, and fabrication rules. Rust has four sources today (anubis,
+   hackertarget, urlscan, wayback).
+8. **Cutover debt:** chunked-body connection reuse is still `#[ignore]`d, there is no
+   HTTP/2 client (ALPN deliberately diverges), and no parity gate has been run for the
+   verifiers, config probes, evidence sources or a real minified-bundle corpus. A
+   workspace-wide `cargo clippy -D warnings` still fails on pre-existing items in
+   `jsscan-enum` (dead code), `jsscan-crawl` (an unused import, an impossible `min`, a
+   complex type in `connect.rs`) and `jsscan-store` (two test lint items).
+
+**Ordering constraint:** 1–4 each produce data that the mutations expose, so building the
+routes first would mean writing endpoints that return empty arrays — the same mistake as
+`/evidence` answering `[]` when it meant "not implemented". The stages come first.
+
+**Secret verification** is ported end to end, including its on-demand route. What remains
+is the crawl toggle (`POST /api/scans/{id}/crawl` with `verify_secrets`), which decides
+whether the pass runs automatically after every crawl — that route lives with the other
+crawl mutations.
+
+### Phase 6 — evidence, parsers and a probe (2026-10-28)
+
+`crates/jsscan-evidence`, 26 tests, four modules:
+
+| module | what it does |
+| --- | --- |
+| `openapi.rs` | spec → one document row + one row per operation; method whitelist |
+| `hostlists.rs` | Cert Spotter and RapidDNS → host rows |
+| `archive.rs` | `staticPath`, `waybackPath`, Common Crawl JSONL → url rows |
+| `collect.rs` | probes five conventional spec paths through an injected fetch |
+
+**Static paths**, exactly as Go defines them: by extension — `js mjs css png jpg jpeg gif svg
+webp avif jfif ico woff woff2 ttf eot map xml txt pdf zip gz br mp4 webm mp3 wasm` — or by
+first segment — `_next/static static assets main~ vendor~ chunk(s) font(s) images img css`.
+The last four are webpack's own directories, which is why a bundle under `/main~/` is
+caught without a `.js` extension.
+
+**A wildcard means different things in the two packages, deliberately.** Enumeration keeps
+`*.example.com` because the pattern is a fact about the domain's DNS and the parent must be
+recorded. Evidence strips the `*.` because the certificate is proof the *host* exists — the
+marker describes the certificate, not the name. Two readings of the same string, both right
+in their context, and neither obvious from the other.
+
+**A bug the port produced and I caught:** my first static-extension list was hand-typed and
+omitted `wasm` while hard-coding `webm`/`mp3` as extras, so a `.wasm` file would have been
+stored as an endpoint. It now matches the Go regex element for element, with a test on
+`.wasm`. This is the failure mode to watch for in every remaining constant.
+
+**Honest state: nothing stores a row.** There is no `scan_evidence` writer and no runner
+stage, so `/evidence/collect` cannot be ported yet. Parsers first, plumbing second — the
+same order as enumeration, and for the same reason: the rules are what need testing and
+they need no network.
+
+### Phase 6 — auth-diff, the classifier (2026-10-28)
+
+`crates/jsscan-crawl/src/authdiff.rs`, 8 tests. The comparison is **the same request made
+once authenticated and once not**; three verdicts come out of it:
+
+| verdict | when | why it is worth recording |
+| --- | --- | --- |
+| `auth_walls` | the unauthenticated request got 401/403 | a healthy scan is full of these; an empty result is the suspicious one |
+| `potential_bac` | both 2xx, same top-level JSON keys, sizes within 5% | something answered that should probably have refused |
+| `confirmed_idor` | a mutated identifier still answered, with a *different* object | the endpoint leaks across records, not merely across callers |
+
+**Most of the module exists to not report a finding**, and those are the rules a future
+change would break first:
+
+- A login page served to both identities is a 2xx with matching keys and a similar size.
+  Without the status-page check, every login redirect in an application becomes a
+  "potential BAC". The check needs **both** a marker phrase (13 of them) and a body of at
+  most 16 KiB with an html or json content type — a 200 KB documentation page that
+  mentions "sign in" once stays content.
+- Different top-level keys is not a finding. An error object and a resource object are
+  different shapes, and that difference is the *fix*, not the bug.
+- Non-JSON bodies fall back to size comparison, because there are no keys to compare and
+  inventing some is worse than admitting the rule cannot speak.
+- Two different non-2xx statuses is not a finding.
+
+**What the replay stage still needs, in order:**
+
+1. **Two identities.** One authenticated client and one second identity — an
+   `auth_config` in the scan options. This is a policy decision (which credential, whose
+   account) before it is code.
+2. **Exact replay**: method, headers, and the recorded body shape, so the authenticated
+   request differs from the unauthenticated one *only* in credentials.
+3. **Content type preserved** into the comparator, since the ±5% rule and the status-page
+   rule both read it.
+4. **Identifier mutation** (`mutateIdentifier` → `substituteIdentifier` →
+   `confirmIDOR`) to promote `potential_bac` to `confirmed_idor`. Only a mutated id that
+   returns a different object proves cross-record leakage.
+
+Debt: nothing schedules auth-diff, nothing supplies credentials, and the target
+prioritisation (`authDiffPriority`, 60 targets when capped) is unported.
+
+### Phase 6 — the auth-diff credential question, answered (2026-10-28)
+
+Read from the Go rather than guessed:
+
+- **Two configs, both optional, both from the scan request.** `Options.AuthConfig` is the
+  primary identity; `Options.SecondaryAuth` is the second. The runner passes both straight
+  from the stored scan (`runner.go:380`), so credentials are scan configuration, not
+  something the crawler discovers.
+- **The second identity may itself be credentialed.** The Go comment is explicit:
+  `SecondaryAuth` is "replayed alongside AuthConfig instead of an anonymous client, so two
+  real roles (admin vs. low-priv) can be compared. Nil keeps the
+  authenticated-versus-anonymous default." So the default pair is *authed vs anonymous*,
+  and a second login is an upgrade, not a requirement.
+- **`AuthConfig` is more than a header.** It provides `HeaderPairs()`,
+  `ApplyToClient()`, an optional `FormLogin` + `Login(ctx, client)` handshake, and
+  `StartTokenRefresher` — a token that expires mid-scan is refreshed rather than silently
+  turning the scan anonymous halfway through.
+- **No `AuthConfig` means no auth-diff.** With no authenticated side there is nothing to
+  compare, so an unauthenticated scan does not run the pass at all.
+
+**Consequences for the port, in the order they bind:**
+
+1. `ScanOptions` needs `auth_config` and `secondary_auth` as optional credential
+   configs; the Rust `Options` model already deserializes `auth_config` as a
+   `serde_json::Value`, which is the right shape to start from.
+2. The replay must send the two identities' headers *and* support form login, or it will
+   compare an anonymous request against an anonymous request and report the whole site as
+   `potential_bac` — the loudest possible false positive.
+3. Token refresh is a correctness feature, not an optimisation: a long scan outliving a
+   bearer token would produce `auth_walls` that are an artefact of the clock.
+
+**This is the operator decision the port waits on:** whether Rust auth-diff supports
+headers only (simple, honest, no session handling) or headers + form login + refresh
+(the Go behaviour, and a real amount of code). Until that is chosen, the classifier is
+ported and the replay is not.
+
+### Phase 6 — auth-diff is blocked on one signature (2026-10-28)
+
+`ScanOptions` now carries `auth_headers` and `second_headers`, the replay is ported and
+tested, and the writer round-trips. What is missing is mechanical and I am not going to
+fake it:
+
+**The scan's injected fetch takes a URL and nothing else.**
+
+```rust
+F: FnMut(&str) -> io::Result<Fetched>
+```
+
+The auth-diff replay needs the same request sent twice with different headers, so the
+closure cannot carry them. Comparing without headers would send the anonymous request
+twice and label every endpoint `potential_bac` — the exact false-positive flood the guard
+clauses in `authdiff.rs` exist to prevent.
+
+**What has to change, precisely:**
+
+1. `F: FnMut(&str, &[(String, String)]) -> io::Result<Fetched>` in `run_scan` and
+   `crawl::crawl`.
+2. `Session::fetch` gains a `headers: &[(String, String)]` parameter and appends them to
+   what `build_headers` produces — it currently builds the header list itself, so this is
+   the natural seam.
+3. The server's closure in `main.rs` forwards the headers.
+4. **~15 test closures** gain an ignored second parameter. Mechanical, but it touches
+   every test that injects a fetch, which is why it is a deliberate change rather than a
+   quiet one.
+
+**Correction (2026-10-28, later the same day).** The signature change landed:
+`run_scan`/`crawl` take `(url, headers)`, `Session::fetch` forwards them, and
+`replay_auth` is called from `run_scan` whenever `auth_headers` is non-empty. So the
+paragraph above describes a state that no longer exists; it is kept because the reason
+for the sequencing still holds. What is still absent from the pass is the **sweep**
+(the create/read two-role check in `authdiff_sweep_test.go`) and form login plus token
+refresh.
+
+### Phase 6 — the last three evidence parsers (2026-10-28)
+
+`crates/jsscan-evidence`, **45 tests** (was 26). The parsers that were missing are now
+real, and the crate no longer has a Go counterpart it cannot read:
+
+| module | Go source | what it decides |
+| --- | --- | --- |
+| `archive::wayback_cdx` | `wayback.go` | one host's CDX table → URL rows, deduped by path, mimetype in the note |
+| `archived` | `archived.go` | the capture listing (timestamp/original/mimetype/digest), the replay URL, and the pointer row |
+| `hostlists::urlscan` | `hostlists.go` | search results → page rows, with the API-key warning stated every time |
+
+Three facts pinned by tests rather than discovered later:
+
+- **CDX is a table, not an array of objects**, and its field order follows `fl`, so both
+  parsers read the header by name. The Wayback adapter keeps Go's exact-name lookup; the
+  archive adapter lowercases and trims, because that endpoint has been seen to echo the
+  field names with surrounding whitespace.
+- **A Wayback row has no title.** The CDX mimetype describes a capture, not a page, so
+  it travels in `note` and `title` stays empty — the same correction §3.104 made in Go.
+  `Row` therefore gained `note`, and the runner's evidence insert now carries it instead
+  of writing an empty string.
+- **An archive row is a pointer.** `archived {ts} · sha256 {digest} · {n} bytes` names
+  the capture, its digest and the bytes read; the body is not stored, so a later reader
+  can fetch the same bytes and check them.
+
+One clippy failure in the crate was pre-existing and is fixed rather than left red: the
+probe closure in `collect_openapi` is now the `Probe<'a>` alias. The lifetime parameter
+is load-bearing — without it the alias defaults to `'static` and a test double that
+borrows a local `RefCell` stops compiling.
+
+**Not wired, deliberately:** nothing schedules the Wayback or archived sources yet. Both
+need the explicit collect entry point (`POST /api/scans/{id}/evidence/collect`), and the
+archived pass is operator opt-in — running it inline in `run_scan` would add third-party
+egress to every scan, which is a policy decision rather than a port.
+
+### Phase 2 — secret verification, the rules half (2026-10-28)
+
+`crates/jsscan-secrets` gained `verify.rs`, `verify_aws.rs` and `discipline.rs`: **34
+tests**, all new (the crate previously had none). The opt-in active pass now has every
+decision ported; only the transport and the route are missing.
+
+| piece | what it decides |
+| --- | --- |
+| `verify.rs` table | 41 rows covering 43 types: endpoint, credential placement, success set, and the decisive failure body |
+| `verify.rs` switch | the 10 shapes a table cannot express: AWS pair, Slack `ok:true`, Stripe basic, Google's maps status, Twilio path, Shopify host, Supabase ref, `database_url` |
+| `verify_aws.rs` | SigV4 for `sts:GetCallerIdentity`, with HMAC built on `sha2` rather than a second crate; pinned by the RFC 4231 vector |
+| `discipline.rs` | 78 types with no verifier and the reason, plus three gates |
+
+**The three rules the module exists to enforce**, each of which a "simplification" would
+break first:
+
+- **A bare 401 is not a verdict.** Rejection is claimed only when the provider's pinned
+  error body says so, or when the body is pinned-empty (npm). Everything else is
+  `inconclusive` — and `verified: false` covers both, so a caller must read `detail`
+  before calling a key dead.
+- **A missing context is reported, not guessed.** `context missing: <key>` is returned
+  with no request issued (pinned by a test that asserts zero hits).
+- **A credential that is a URL is allowlisted.** Discord webhooks are refused outside
+  Discord's own hosts; Algolia's app id and a Supabase ref are charset-checked before
+  either can become a host label.
+
+**Gates and what they found.** The coverage test asserts every type the Rust engine can
+produce is either verifiable or explained — it passes with an empty uncovered set. Two
+discrepancies were recorded rather than smoothed:
+
+1. **Go's `unpinnedFailureBodies` is incomplete.** The table sets `FailureBodyUnpinned`
+   on four rows (PostHog, DeepSeek, Vercel, Netlify) but the map lists only PostHog. The
+   port lists all four with reasons; the divergence is in the constant's doc comment.
+2. **`supabase_service_role_jwt` is verifiable and unreachable.** Go re-tags a Supabase
+   JWT *after* detection (`secrets.go:1672`); the port has no such re-tag, so no Rust
+   scan can produce the type. `VERIFIABLE_BUT_UNREACHABLE` pins the gap and will fail the
+   test when the re-tag lands — implemented silently, it would have looked like parity.
+
+`labelled_credential` is explained but absent from the Rust registry: the Go rule needs
+the syntax tree, which the regex catalogue does not have. Named in
+`NOT_IN_THE_RUST_REGISTRY` rather than dropped.
+
+Four pre-existing clippy failures in the detector slices (`manual_is_ascii_check`, one
+`manual_pattern_char_comparison`) were fixed to restore the crate gate; all are
+semantics-identical.
+
+**Not wired at that point:** no `Transport` implementation (the crawl's `Session` is the
+natural one), no runner stage, no `/verify-secrets` route, nothing writes a verdict back
+to `scan_secrets`. *All three landed later the same day — see the two entries below.* The
+50-probe cap is in `verify_all`; concurrency (5) and the 250 ms provider gap are exported
+as constants because they are the runner's obligation — the rules crate stays synchronous
+so its tests never sleep.
+
+### Phase 2 — verification wired end to end (2026-10-28)
+
+The rules half grew the pieces that make it reachable:
+
+- **The Supabase re-tag now runs in the engine.** `extract` upgrades a `jwt` whose decoded
+  payload says `role: service_role` to `supabase_service_role_jwt`, critical, or medium
+  when it came out of a base64 blob. `VERIFIABLE_BUT_UNREACHABLE` went from one entry to
+  empty; the gate stays so the next verifier without a producer fails a test instead of
+  sitting in the table looking like coverage. `RETAGGED_TYPES` names what the engine
+  produces by upgrade rather than by a pattern row.
+- **`Prober` is the transport** (`jsscan-crawl::probe`), and it needed two changes under
+  it: a `Stage::Verify` profile in `jsscan-net` (certificates verified, no redirects, five
+  seconds) and `Connection::send`/`Session::probe`, which keep a non-2xx body. **The crawl
+  deliberately drops those bodies** because they are not page content; the verifier's
+  decisive failure body *is* the 401/403 body, so the two want the same response for
+  opposite reasons. A flag rather than a second reader keeps that visible.
+- **The stage** (`jsscan-runner::verify`) builds candidates from stored rows — AWS pairs
+  matched by source, context derived from `token_meta_json` and co-location, masked values
+  skipped — calls the rules, and writes each verdict with `set_secret_verdict`, which
+  promotes a live key to critical and keeps a rejected one's severity.
+- **The runner reads `verify_secrets` back from the store** before the terminal status, so
+  a toggle flipped while the scan is running wins over the launch snapshot, exactly as
+  `runner.go` does. A verification failure is logged, never fatal: the findings are already
+  stored.
+
+**Divergences recorded, not smoothed:**
+
+- **Redirects are not followed.** Go's `http.Client` follows up to ten. A followed redirect
+  would move a probe to a host no allowlist saw, which is the SSRF the Discord check exists
+  to prevent; a 3xx is reported as its status instead.
+- **`ScanOptions` cannot turn verification on.** The switch lives in the scan row, which is
+  where the toggle will write it; a scan created inline by `run_scan` has no way to set it
+  until `POST /verify-secrets` exists.
+
+**Test counts:** secrets 37 (was 34), runner 29 (11 of them new in this pass), crawl 162,
+net 36, store 30. The new code is clippy-clean; the workspace-wide `-D warnings` gate is
+still blocked by pre-existing items outside this change — dead code in `jsscan-enum`, an
+unused import and an unnecessary `min` in `jsscan-crawl`, and two test lint items in
+`jsscan-store`. Flagged, not swept.
+
+### Phase 2 — the on-demand route (2026-10-28)
+
+`POST /api/scans/{id}/verify-secrets` now exists, and it is the first mutation under
+`/api/scans/{id}/`, so the dispatch in `scan_child` had to stop assuming GET.
+
+The shape is Go's: `{scan, checked, verified, not_confirmed, rejected}`, where `rejected`
+is kept as an alias for older clients. The counts come from one `GROUP BY`
+(`secret_verdict_counts`), not from loading every row — the same reason Go replaced its
+first version.
+
+Two rules the handler keeps from Go:
+
+- **The on-demand pass ignores the stored switch.** The button means "check now"; the
+  switch means "check after every crawl". Conflating them would make the button do nothing
+  until somebody toggled an unrelated option. `verify_scan_live` therefore skips
+  `verify_if_requested`'s gate.
+- **A failed pass is a 500, not an empty verdict set.** The caller asked for verdicts; if
+  none could be written, saying `checked: 0` would look like "nothing to check".
+
+`set_verify_secrets` landed alongside it for the crawl route that will call it: it edits
+`options_json` in place, preserves unrelated options, and removes the key when switching
+off so the stored JSON still round-trips like Go's `omitempty`.
+
+**Tests:** server 28 (two new: the response shape with an unverifiable row, and
+POST-only + 404), store 31 (the switch round-trip), runner 29.
+
+### Phase 3 — nuclei, the decision half (2026-10-28)
+
+`jsscan-nuclei` grew from the result shape to the whole planning layer: **28 tests** (7
+before). What landed, and why each piece is load-bearing:
+
+- **The template set** (`smart::select_templates_for_tech`). The fallback tags are the
+  measured ones — `misconfiguration, default-login, auth-bypass, idor, rfi, ssrf` at
+  ~1,366 requests per target — and the broad families (`cve`, `vuln`, `exposure`, `rce`,
+  `sqli`, `xss`, `lfi`) are deliberately absent. The old set cost 12,978 requests per
+  target, which put a 500-target pass twelve hours behind a fifteen-minute stage; a budget
+  test pins both directions so nobody re-adds `cve` "for coverage".
+- **Target prioritisation and structural dedupe.** Scoring is the Go table (web server 10,
+  framework 15, root +20, API/admin +15 …); dedupe replaces dynamic segments with
+  `{int}` / `{uuid}` / `{hash}` so one `/users/{int}` per host survives instead of every
+  id a crawl found. **Divergence, recorded:** ties are broken by URL. Go's `sort.Slice`
+  leaves them arbitrary, which makes two identical truncated passes differ.
+- **The options and their argument vector.** Fixed order, tested against a full capture;
+  `-l` for a file lands among the base flags exactly as Go builds it. **Divergence:** the
+  `-var` list is sorted, because Go iterates a map and the order was never stable.
+- **The driver** (`scan::scan_smart`). Grouping by the exact tag set, largest group first,
+  the target cap applied after prioritisation, and the contract the Go fix exists for: **a
+  cancelled pass returns its partial results with the reason**, and the coverage counters
+  distinguish "found nothing" from "never got there". A group that fails to run is an
+  error, not a completed group.
+
+The binary is the seam: `scan_smart` takes the group runner as a closure, so all of the
+above is tested without nuclei on PATH. Four tests mirror Go's partial-result suite,
+including the pre-cancelled pass and the cut-short coverage counters.
+
+**Not yet ported at that point:** the process spawn, `is_available`/`report_status`, the
+runner stage (`runNucleiPass`/`runNuclei`), and `SaveNuclei` with its summary — all four
+landed in the next entry below.
+
+### Phase 3 — nuclei, the execution half (2026-10-28)
+
+- **`process.rs`** spawns the engine with a watchdog. Three details are load-bearing: the
+  child is a **process-group leader** so a cancel signals every template child (via
+  `kill -9 -<pid>`, with a direct child kill as the fallback — the project forbids
+  `unsafe`, so no `libc::kill`); **stdout is parsed as it arrives**, so a cut-short pass
+  keeps what it printed; and **stderr is drained on its own thread**, because a noisy
+  template would otherwise fill that pipe while the parent blocks on stdout. A cut-short
+  pass returns `Ok` with partial findings and an error entry, matching Go's `Scan`.
+- **`jsscan-runner::nuclei`** builds the target set from the scan's stored URLs (usable
+  statuses, unverified API routes resolved against the host's TLS state, `alive_restricted`
+  roots), runs the smart pass with the stage's tuning (cap 8, concurrency 10, rate 50,
+  10 s timeout, 15-minute stage deadline), and lifts the cap and deadline when the scan
+  says `unlimited`. Results collapse to one row per (template, host) with the raw match
+  count kept.
+- **`store::write::save_nuclei`** writes the summary and the rows in one transaction, and
+  deletes the previous pass's rows — a template that no longer matches must disappear.
+  `NucleiSummary` joined the model.
+
+**The stage taught its own lesson.** Wiring the pass into `run_scan` made every runner test
+take ten seconds and broke the supervisor's completion window, because nuclei *is*
+installed on the development box. The fix is a process-level switch, off by default and
+turned on by the server binary: the same seam Go keeps as `nucleiAvailable`, and the same
+reason. A per-scan flag would have been wrong — Go runs the pass whenever the binary
+exists.
+
+**Still not ported:** per-scan `options.nuclei` overrides (the model keeps that blob
+opaque) and the auth-config headers for the pass. Both are policy inputs, not stage
+mechanics.
+
+**Tests:** nuclei 36 (was 28), runner 34 (five new for target selection, collapsing, the
+empty set and the host helper), store 31. Clippy clean on the touched files; the
+workspace-wide gate still trips on the pre-existing items listed above.
+
+### Phase 3 — auth-diff, the replay layer (2026-10-28)
+
+The classifier was already ported. What landed now is everything that decides **what to
+replay and how to confirm it**:
+
+- **Prioritisation** (`Route`, `priority`, `prioritise`). Replayable means verified, a
+  2xx/3xx status and a unique URL. Scoring happens **before** the cap, so an `/admin`
+  route is never dropped for a route that happened to be verified earlier; an unlimited
+  scan lifts the 60-route cap. Ties keep first-seen order, because Go's `sort.Slice` does
+  not define one and two identical runs should not differ.
+- **Body shaping** (`replay_payload`). A write replay sends the shape the extraction
+  recorded, hydrated with typed placeholders — `{}` when no shape is known (which is what
+  Go does), and *nothing* for a multipart body whose boundary cannot be invented.
+- **Confirmation** (`same_shape`, `mutate_identifier`, `confirm`). A `potential_bac` is
+  only promoted to `confirmed_idor` when a *different* identifier still answers with the
+  same top-level keys and a body within 5%.
+- **The create/read sweep** (`strongest_created_identifier`, `substitute_identifier`,
+  `create_read_sweep`). Create as A, read back as A, then read as B. The object exists
+  because the sweep made it, where a mutated id might not exist at all. Stats count
+  attempts, confirmations and walls separately — "every read refused" is a result, not
+  silence.
+
+The runner changed with it. Targets come from the store (a rescan skips pages it already
+crawled but the comparison should still cover them), the pre-fetched lookup is gone — the
+confirmation asks for a URL the sweep only learns at runtime — and the old path issued up
+to five requests per target because it re-asked for statuses the classifier already had.
+It is two now, plus one confirmation.
+
+**Behaviour change the tests caught:** an endpoint whose fake answers 200 for *any* URL now
+reports `confirmed_idor`, not `potential_bac`, because the mutated identifier still
+answered. That is what Go's confirmation does; the test was asserting the old shortcut.
+
+**Limits, named:** the scan's injected fetch is GET-only, so a write route's replay returns
+`None` and the sweep cannot create anything yet — the module is ready for a method-capable
+fetch. `internal/auth` (form login, token refresh) is untouched, and a token that expires
+mid-scan still turns the second half anonymous-versus-anonymous.
+
+**Tests:** crawl 170 (12 new: prioritisation, payload shaping, identifier choice and
+substitution, the sweep's confirm/wall/identifierless outcomes), runner 34.
+
+### On "finish all the phases"
+Not achievable in one loop. Phases 4–9 are roughly 30,000 lines of Go: crawl, enum,
+evidence, VDP, nuclei, auth, render, the server, netvapt, cutover. Each phase needs its
+own read-measure-port-gate cycle, and the three gates so far each needed a correction
+that only the measurement found. The loop's honest cadence is one module per iteration,
+with the phase log as the handoff.
+
+## Running a gate
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --workspace
+./scripts/parity.sh 0 <left.db> <right.db> [--tables ...] [--ignore ...]
+```
+
+## Wave 1 — ledger, one gate, route parity (2026-10-29)
+
+The cutover program starts with the instrument rather than a module. `scripts/port-ledger.sh`
+prints every Go package's size, the crate that owns it and that crate's size, ending with
+`routes: go=65 registered`. `scripts/rust-gate.sh` runs fmt, clippy (`-D warnings`), the
+workspace tests and — given two stores — the store parity gate, printing one PASS/FAIL line
+per stage. `scripts/parity-routes.sh` sends the same GET to the Go oracle and the Rust server,
+each on its own store copy, and prints `ok`/`DIFF`/`missing` per route.
+
+Adopting the workspace under version control exposed two things the lints had been missing:
+`members` was a glob plus five duplicate entries, and `jsscan-server` never inherited
+`[lints] workspace = true`, so it escaped clippy entirely. Both are fixed, and clippy is now
+clean workspace-wide — including the pre-existing items in `jsscan-jsparse` (a `contains`
+form), `jsscan-policy` (a collapsible match), `jsscan-runner` (eight items) and
+`jsscan-server` (two `Error::other` forms and a function declared after its test module).
+
+The route gate's first run on a fixture store measured the gap exactly: 38 GET routes in the
+Go source, 0 identical, 38 missing. It also flagged two divergences that are not missing
+routes — Rust's `/api/health` adds a `version` key Go does not send, and Rust's 404 envelope
+adds `path`. Both are Wave 3 work; the gate stays strict because an approximate gate hides
+the drift the port exists to avoid.
+
+The gate kills the `cargo run` child, not only cargo: a server that outlives its gate holds
+the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work directory for a
+post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
+can run beside the operator's dashboard.
+
+## Deviations from the plan (running list)
+
+| # | Plan said | Reality | Action |
+|---|---|---|---|
+| 1 | Build on Windows and Linux in Phase 0 | no Rust on Windows | Linux-only gate; D8 note above |
+| 2 | `rust-toolchain.toml` | no rustup | version pinned in this file |
+| 3 | CI job builds both targets | no CI in repo | local gates only |
+| 4 | `bins/*` workspace member | no bins yet | added in Phase 7 |

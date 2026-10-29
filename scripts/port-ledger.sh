@@ -95,8 +95,9 @@ for cmd in cmd/*/; do
     "cmd/$name" "$files" "$lines" "jsscan-server" "-" "-" "see routes"
 done
 
-go_routes="$(grep -hoE '"(GET|POST|PUT|PATCH|DELETE) /' \
-  cmd/serve/server.go cmd/serve/handlers_admin.go cmd/serve/modules_netvapt.go 2>/dev/null | wc -l)"
+# Route registrations, not path literals: the netvapt module builds its patterns from
+# the base the host hands it, so a literal-only count would under-report by five.
+go_routes="$(grep -hoE 'mux\.(HandleFunc|Handle)\(' cmd/serve/*.go 2>/dev/null | wc -l)"
 # Rust: declared path literals outside the test modules. The child-route dispatch in
 # app.rs adds its kinds by hand, so this is a floor, not a ceiling.
 rust_routes="$( { sed '/#\[cfg(test)\]/,$d' crates/jsscan-server/src/lib.rs 2>/dev/null
