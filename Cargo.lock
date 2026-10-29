@@ -869,6 +869,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "jsscan-render"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+]
+
+[[package]]
 name = "jsscan-runner"
 version = "0.1.0"
 dependencies = [

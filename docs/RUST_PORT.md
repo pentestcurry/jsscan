@@ -1963,6 +1963,23 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 8 — render (2026-10-29)
+
+`jsscan-render` ports the browser pass and the canary search. `find` honours
+`JSSCAN_BROWSER` (checked as a readable file), then the usual binaries on PATH, then the
+Windows install paths WSL2 can reach. `render` runs headless Chrome with `--dump-dom`, a
+temporary profile, an 8 MiB output cap and a per-URL deadline, and returns partial DOM when
+the deadline fires — a page that never answered and a page that had nothing in it are
+different facts. Canary hits carry a ±100-byte snippet and a structural context
+(`text node of <div>`, `attribute <img>`, `script body`, `template content`, `textarea`,
+`style body`).
+
+The Go kill signals the process group through `syscall.Kill`. Rust cannot do that without
+`unsafe`, which the workspace forbids, so the group is signalled with the `kill` utility and
+a negative pid. The timeout test proves the deadline preempts a hanging stub browser.
+
+The ledger is down to five missing packages: auth, harnesspolicy, live, netvapt and vdp.
+
 ## Wave 7 — the agent's model choice (2026-10-29)
 
 `jsscan-pimodel` reads and writes the Pi agent's three files: `settings.json` (provider and

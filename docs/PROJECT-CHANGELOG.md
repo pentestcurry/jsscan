@@ -4478,4 +4478,18 @@ because Pi's built-in ollama points at localhost and inside WSL that is WSL.
 client and a live endpoint, and nothing calls them yet. The ledger is down to six missing
 packages.
 
+### 3.122 Rust cutover, wave 8: render and the canary search (2026-10-29)
+
+`jsscan-render` brings the browser pass across: discovery through `JSSCAN_BROWSER`, PATH and
+the WSL-reachable Windows installs; headless Chrome with `--dump-dom`, a temporary profile,
+an 8 MiB output cap and a per-URL deadline that returns the partial DOM (a page that never
+answered is not a page with nothing in it). The canary search reports up to twenty hits with
+a ±100-byte snippet and a structural context, never an execution claim.
+
+The Go kill signals the process group with `syscall.Kill`; the workspace forbids `unsafe`, so
+the group is signalled through `kill -KILL -<pid>` instead, and the timeout test proves a
+hanging stub browser is preempted. All canary tests and the portable render tests are
+transcribed. The ledger is down to five missing packages: auth, harnesspolicy, live, netvapt
+and vdp.
+
 
