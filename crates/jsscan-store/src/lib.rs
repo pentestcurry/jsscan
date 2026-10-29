@@ -8,7 +8,9 @@
 //! risk: it would have to prove it upgrades 65 real scans, and this one only
 //! has to prove it produces the same bytes.
 
+pub mod agent;
 pub mod migrate;
+pub mod netvapt;
 pub mod read_authdiff;
 pub mod read_evidence;
 pub mod read_findings;
@@ -18,12 +20,16 @@ pub mod read_table;
 pub mod read_url_page;
 pub mod read_urls;
 pub mod scans;
+pub mod schedule;
 pub mod schema;
 pub mod scope;
 pub mod store;
 pub mod text;
+pub mod vdp;
 pub mod write;
 
+pub use agent::{AgentEvent, AGENT_EVENT_LOG_CAP};
+pub use netvapt::{NetHost, NetPort, NetRun};
 pub use read_authdiff::load_authdiff;
 pub use read_evidence::load_evidence;
 pub use read_findings::load_findings;
@@ -40,6 +46,8 @@ pub use read_urls::{
     url_exclusion_parts,
 };
 pub use scans::{delete_scan, SCAN_SCOPED_TABLES};
+pub use schedule::MAX_CRAWL_FRONTIER_ITEMS;
 pub use scope::{apply_host_exclusions, host_summary};
 pub use store::{Db, ReadPool, Store};
+pub use vdp::{StoredVdpRecord, VdpRecordSummary};
 pub use write::{BatchWriter, DEFAULT_BATCH_SIZE, DEFAULT_FLUSH_INTERVAL};

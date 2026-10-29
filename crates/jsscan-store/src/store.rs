@@ -387,6 +387,39 @@ mod tests {
     }
 
     #[test]
+    fn reopening_a_store_with_a_leftover_wal_finds_the_latest_commit() {
+        let dir = TestDir::new();
+        let source = dir.path().join("source.db");
+        let dest = dir.path().join("dest.db");
+
+        // The writer stays open while the snapshot is taken, so the newest commit lives
+        // in the WAL and not in the main file — exactly the state a SIGTERM stop leaves,
+        // because the documented graceful path only listens for SIGINT.
+        let store = Store::open(&source).expect("open");
+        store
+            .db()
+            .execute(
+                "INSERT INTO scans (id, domain, status, created_at, options_json)
+                 VALUES ('s1','example.com','done','2026-01-01T00:00:00Z','{}')",
+                [],
+            )
+            .expect("insert");
+
+        for suffix in ["", "-wal", "-shm"] {
+            let from = sidecar(&source, suffix);
+            let to = sidecar(&dest, suffix);
+            fs::copy(&from, &to).unwrap_or_else(|error| panic!("copy {}: {error}", from.display()));
+        }
+
+        let recovered = Store::open(&dest).expect("reopen");
+        let count: i64 = recovered
+            .read_db()
+            .query_row("SELECT COUNT(*) FROM scans", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(count, 1, "recovery is the point, not an inconvenience");
+    }
+
+    #[test]
     fn evacuate_is_a_no_op_without_redirection() {
         let dir = TestDir::new();
         let store = Store::open(dir.db_path()).expect("open");

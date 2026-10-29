@@ -4372,4 +4372,26 @@ work; the gate stays exact on purpose. `JSSCAN_ADDR` lets the Rust server listen
 `cargo run` child as well as cargo — a server that outlives its gate holds the port and
 makes the next run lie.
 
+### 3.116 Rust cutover, wave 2: the store is complete (2026-10-29)
+
+The Rust store now covers every table the platform already writes: the agent-activity log
+(insert with the 5,000-row prune, newest window returned oldest-first, clear by session),
+VDP records (byte-identical round-trip, upsert by domain, list without bodies), netvapt
+runs/hosts/ports with their own cascade and terminal stamping, and scheduling (the
+`scheduled_at` stamp, the options-preserving monitor rewrite, and the 50k-capped crawl
+frontier). `FrontierItem` gained serde derives so a captured queue round-trips in the Go
+wire shape.
+
+Two existing pins were checked rather than reinvented — the schema-derived
+`every_table_with_a_scan_id_is_in_the_cascade` (14 tables) and the delete-covers-every-
+table test — and one gap was closed: a store reopened from a main file plus a leftover
+`-wal`/`-shm` must find the newest commit, which is the state a SIGTERM stop leaves.
+
+Migration parity was measured on the live estate (858 MB, 21 tables). The Go server and
+the Rust store each opened a copy of the same backup and `store-diff` reported no
+differences. The first run compared the live copy with the Rust-migrated copy and did
+differ: the live file is one migration behind (no `net_runs.duration_ms`), so both
+binaries add it on open. The check that means something compares the two migrations. The
+suite is 541 tests; fmt, clippy and tests green.
+
 

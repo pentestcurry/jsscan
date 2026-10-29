@@ -1963,6 +1963,33 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 2 — store completion (2026-10-29)
+
+Four modules on the existing `Store` close the tables the platform already writes:
+`agent` (insert with the 5,000-row prune, the newest window returned oldest-first, clear
+one session), `vdp` (byte-identical record round-trip, upsert by domain, list without
+bodies), `netvapt` (runs/hosts/ports with their own cascade, terminal stamping, the routed
+flag) and `schedule` (`scheduled_at`, the options-preserving monitor rewrite, the
+50k-capped crawl frontier). `FrontierItem` gained serde derives so the captured queue
+round-trips in the Go wire shape; `jsscan-store` now depends on `jsscan-crawl` for that
+type, mirroring `internal/platform` importing `internal/crawl`.
+
+Two pins the wave owns already existed and were checked rather than re-added: the
+schema-derived cascade test (`every_table_with_a_scan_id_is_in_the_cascade`, 14 tables)
+and the delete-covers-every-table test. One was missing and is new: reopening a store from
+a main file plus a leftover `-wal`/`-shm` must find the newest commit — the SIGTERM state,
+because the documented graceful path only listens for SIGINT.
+
+Migration parity was measured on the live estate (858 MB, 21 tables): the Go server and the
+Rust store each opened a copy of the same backup and `store-diff` reported no differences.
+The first comparison — live copy versus Rust-migrated copy — did differ, and the difference
+is real: the live file is one migration behind (no `net_runs.duration_ms`), so both
+binaries add the column on open. Comparing the two migrations, not the live file against
+one of them, is the check that means something.
+
+The suite is 541 tests, fmt/clippy/tests green. Deferred: `cmd/triage/dossier.go` is an
+operator CLI report, not a store primitive; it lands with the CLIs at cutover.
+
 ## Deviations from the plan (running list)
 
 | # | Plan said | Reality | Action |

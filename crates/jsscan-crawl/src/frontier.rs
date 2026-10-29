@@ -15,10 +15,12 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::normalize::normalize_url;
 
 /// One pending URL, with the provenance a resume needs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrontierItem {
     pub url: String,
     pub host: String,
