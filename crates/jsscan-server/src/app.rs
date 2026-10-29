@@ -83,6 +83,8 @@ impl App {
             "/api/scans/{}/authdiff" => self.authdiff(&params[0]),
             "/api/scans/{}/tls" => self.tls(&params[0]),
             "/api/scans/{}/fingerprint" => self.fingerprint(&params[0]),
+            "/api/scans/{}/findings" => self.findings(&params[0]),
+            "/api/scans/{}/evidence" => self.evidence(request, &params[0]),
             "/api/scans/{}/module-exports" => self.module_exports(request, &params[0]),
             "/api/scans/{}/source-names" => self.source_names(&params[0]),
             "/api/scans/{}/verify-secrets" => self.verify_secrets(request, &params[0]),
@@ -493,6 +495,88 @@ impl App {
             Ok(None) => scan_not_found(),
             Err(error) => internal(error),
         }
+    }
+
+    /// `GET /api/scans/{id}/findings` — collapsed rows plus the estate rollup.
+    fn findings(&self, id: &str) -> Response {
+        let Some(store) = &self.store else {
+            return scan_not_found();
+        };
+        let domain = match jsscan_store::scan_domain(store, id) {
+            Ok(Some(domain)) => domain,
+            Ok(None) => return scan_not_found(),
+            Err(error) => return internal(error),
+        };
+        match jsscan_store::load_findings_with_rollup(store, id) {
+            Ok((findings, rollup)) => Response::json(
+                200,
+                json!({
+                    "scan_id": id,
+                    "domain": domain,
+                    "findings": findings,
+                    "rollup": rollup,
+                    "count": findings.len(),
+                }),
+            ),
+            Err(error) => internal(error),
+        }
+    }
+
+    /// `GET /api/scans/{id}/evidence` — one filtered page plus the roll-up.
+    fn evidence(&self, request: &Request, id: &str) -> Response {
+        let Some(store) = &self.store else {
+            return scan_not_found();
+        };
+        match jsscan_store::scan_domain(store, id) {
+            Ok(Some(_)) => {}
+            Ok(None) => return scan_not_found(),
+            Err(error) => return internal(error),
+        }
+
+        let filter = jsscan_store::EvidenceFilter {
+            source: query_text(request, "source")
+                .unwrap_or_default()
+                .trim()
+                .to_lowercase(),
+            host: query_text(request, "host")
+                .unwrap_or_default()
+                .trim()
+                .to_lowercase(),
+            kind: query_text(request, "kind")
+                .unwrap_or_default()
+                .trim()
+                .to_lowercase(),
+            query: query_text(request, "q").unwrap_or_default(),
+            // The handler echoes the requested bounds; the store clamps what it uses.
+            limit: query_i64(request, "limit", 200),
+            offset: query_i64(request, "offset", 0),
+            include_detail: matches!(query_text(request, "detail").as_deref(), Some("1"))
+                || matches!(query_text(request, "raw").as_deref(), Some("1")),
+            only_unverified: false,
+        };
+
+        let (rows, total) = match jsscan_store::get_evidence(store, id, &filter) {
+            Ok(page) => page,
+            Err(error) => return internal(error),
+        };
+        let summary = match jsscan_store::get_evidence_summary(store, id) {
+            Ok(summary) => summary,
+            Err(error) => return internal(error),
+        };
+        let auth_configured = jsscan_store::auth_configured(store, id).unwrap_or(false);
+
+        Response::json(
+            200,
+            json!({
+                "scan_id": id,
+                "summary": summary,
+                "rows": rows,
+                "total": total,
+                "offset": filter.offset,
+                "limit": filter.limit,
+                "auth_configured": auth_configured,
+            }),
+        )
     }
 
     /// `GET /api/scans/{id}/module-exports` — structure facts, bounded at the read.

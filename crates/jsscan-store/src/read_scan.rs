@@ -442,6 +442,45 @@ pub fn get_scan_shell(store: &Store, scan_id: &str) -> Result<ScanShell> {
     })
 }
 
+/// The scan's domain, or `None` when the id does not exist.
+///
+/// The tab reads that only need the domain (nuclei, tls, findings, evidence) use this
+/// instead of the shell: building the whole shell to read one string would parse every
+/// host and summarise every secret to answer a 404 check.
+pub fn scan_domain(store: &Store, scan_id: &str) -> Result<Option<String>> {
+    Ok(store
+        .read_db()
+        .query_row("SELECT domain FROM scans WHERE id=?1", [scan_id], |row| {
+            read_text(row, 0)
+        })
+        .optional()?)
+}
+
+/// Whether the scan was created with operator credentials.
+///
+/// The Evidence tab shows it, because a 401 from a collection run means "your token is
+/// stale" when this is true and "the page is not public" when it is not.
+pub fn auth_configured(store: &Store, scan_id: &str) -> Result<bool> {
+    let raw: Option<String> = store
+        .read_db()
+        .query_row(
+            "SELECT options_json FROM scans WHERE id=?1",
+            [scan_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let configured = raw
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|options| {
+            options
+                .get("auth_config")
+                .map(|value| !value.is_null())
+                .or(Some(false))
+        })
+        .unwrap_or(false);
+    Ok(configured)
+}
+
 /// `ScopeStats`: alive hosts after out-of-scope removal, plus the two exclusion counts
 /// that mean different things — patterns written and hosts actually matched.
 fn scope_stats(hosts: &[HostRow], excluded_patterns: usize) -> Value {

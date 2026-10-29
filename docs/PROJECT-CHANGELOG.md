@@ -4435,4 +4435,18 @@ the agent model route, and `brute`'s DNS collector needs a resolver client the R
 does not have yet. Each moves with its dependency; the permutation behaviour, which is the
 part with the logic, is pinned now.
 
+### 3.119 Rust cutover, wave 5: findings and evidence (2026-10-29)
+
+The last two store-only GET routes are ported. Findings answer with the per-host collapsed
+rows — one row per (kind, host, param, evidence) for header/cookie/jwt/waf, annotated with
+the URL count — plus the estate rollup: patterns on at least three hosts, ordered by blast
+radius then score, with `delta` excluded. Both views are computed from the same raw read,
+because collapsing first would under-count a rollup that spans hosts.
+
+Evidence answers with Go's filters, page bounds, total and detail suppression, plus the
+roll-up (source/kind maps, verified split, unique path/operation/spec counts, collection
+history) and `auth_configured` from the stored options. The route gate is 24/24 with 11
+deferred, and a value comparison on the live estate matched Go exactly for `/findings`,
+`/evidence` and `/evidence?detail=1&limit=5`.
+
 

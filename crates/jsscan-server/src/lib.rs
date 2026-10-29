@@ -164,6 +164,8 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/api/scans/{}/authdiff", &["GET"]),
     ("/api/scans/{}/tls", &["GET"]),
     ("/api/scans/{}/fingerprint", &["GET"]),
+    ("/api/scans/{}/findings", &["GET"]),
+    ("/api/scans/{}/evidence", &["GET"]),
     ("/api/scans/{}/module-exports", &["GET"]),
     ("/api/scans/{}/source-names", &["GET"]),
     ("/api/scans/{}/verify-secrets", &["POST"]),

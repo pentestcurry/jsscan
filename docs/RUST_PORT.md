@@ -1963,6 +1963,25 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 5 — the aggregation reads (2026-10-29)
+
+The Findings and Evidence tabs now answer as Go does, closing the last two store-only GET
+routes. `collapse_findings` keeps one row per (kind, host, param, evidence) for `header`,
+`cookie`, `jwt` and `waf`, annotating the URL count; `rollup_findings` produces one entry
+per (kind, evidence) seen on at least three hosts, ordered by blast radius then score and
+excluding `delta`. `load_findings_with_rollup` computes both from the same raw read, as Go
+does — collapsing first would under-count a pattern that spans three hosts.
+
+Evidence is the filtered, paged read with detail suppressed unless asked for, plus the
+roll-up: source and kind maps, the verified split, unique path/operation/spec counts and
+the collection history that separates "never collected" from "collected and found
+nothing". `auth_configured` comes from the stored options, because a 401 means different
+things with and without operator credentials.
+
+The route gate is 24/24 with 11 deferred. A value comparison on the live estate matched Go
+exactly for `/findings`, `/evidence` and `/evidence?detail=1&limit=5` — rollup, summary
+maps and the omitted detail on the list read included.
+
 ## Wave 4 — the registry and the leaf crates (2026-10-29)
 
 `jsscan-module` ports `internal/module`: the descriptor (wire field `home_href`), the
