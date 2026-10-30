@@ -1963,6 +1963,23 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 35 — passive signals in the crawl (2026-10-29)
+
+Every fetched response is now analysed for what its headers, cookies, WAF and body say. The
+crate existed with its rules and tests; the stage was never joined, so a Rust scan's
+`/findings` held only auth-diff and canary rows. That is fixed.
+
+The stage runs on each response the crawl already holds, so it issues no request. Header
+findings are **per host**: a missing HSTS header is a property of the host, and one page is
+enough — the seen map is shared across the crawl, which is why the caller owns it rather than
+the module. Rows are scored once (`signals::score`) before writing, as the Go emitter does.
+
+Test coverage: a session cookie without `Secure`/`HttpOnly`/`SameSite` produces two rows, and
+a second page of the same host adds nothing.
+
+**Still missing from the pipeline:** the config probe, module exports, GraphQL introspection,
+source-map scanning of the original code, and the archived-bundle pass.
+
 ## Wave 34 — parameter binding (2026-10-29)
 
 The scan now stores the parameters a bundle's requests carry, bound to the call that names

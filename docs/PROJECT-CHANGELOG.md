@@ -4679,6 +4679,14 @@ machine's DNS. TTL, CNAME chains, the port sweep, TLS validity and tech hints ar
 rather than guessed: they need a DNS client that reports record data and a certificate
 verifier.
 
+### 3.147 Rust cutover, wave 35: passive signals in the crawl (2026-10-29)
+
+The crawl now analyses every response it holds — headers, cookies, WAF fingerprints, leaked
+text, OpenAPI bodies and JWTs — and stores the findings, so a Rust scan's findings table is
+populated by the scan itself rather than only by auth-diff and the canary. Header findings are
+per host, with a shared seen map across the crawl, and nothing here issues a request.
+
+
 ### 3.146 Rust cutover, wave 34: parameter binding (2026-10-29)
 
 A Rust scan now stores the parameters its bundles send, bound to the call that names them:

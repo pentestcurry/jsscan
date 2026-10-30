@@ -56,6 +56,8 @@ pub struct ScanReport {
     pub routes: usize,
     /// Query and body parameters bound to requests in JavaScript.
     pub params: usize,
+    /// Passive signal findings (headers, cookies, WAF, body shape).
+    pub findings: usize,
     pub evidence: usize,
     pub authdiff: usize,
     /// Verdicts written by the opt-in verification stage.
@@ -421,6 +423,9 @@ where
     let mut urls = 0usize;
     let mut route_rows = 0usize;
     let mut param_rows = 0usize;
+    let mut finding_rows = 0usize;
+    // Header findings are per host; the map is shared across the crawl.
+    let mut signal_seen: std::collections::HashMap<String, ()> = std::collections::HashMap::new();
     // The crawl's own host set: an absolute URL naming another host is a URL the
     // application mentions, not one of its routes.
     let scope_hosts: Vec<String> = seeds
@@ -466,6 +471,15 @@ where
             // written here rather than from the visits afterwards.
             urls += store_url(store, scan_id, url, fetched);
             secrets += scan_and_store(store, scan_id, url, &fetched.body);
+            // Passive: no extra request is issued, so this runs for every response.
+            finding_rows += crate::signals_stage::store_signals(
+                store,
+                scan_id,
+                url,
+                &fetched.headers,
+                &fetched.body,
+                &mut signal_seen,
+            );
 
             let javascript = url.ends_with(".js")
                 || fetched
@@ -715,6 +729,7 @@ where
     report.urls = urls;
     report.routes = route_rows;
     report.params = param_rows;
+    report.findings = finding_rows;
     report.nuclei = nuclei_rows;
 
     // Bodies are re-fetched? No: the loop discards them after extracting links, so the
@@ -1084,6 +1099,7 @@ pub mod live;
 pub mod nuclei;
 pub mod params;
 pub mod routes;
+pub mod signals_stage;
 pub mod supervisor;
 pub mod verify;
 pub use hub::{Hub, Publisher, StreamEvent, Subscription};
@@ -1877,6 +1893,44 @@ mod tests {
             .expect("body row");
         assert_eq!(body.param_type, "body_json");
         assert!(body.bound);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_passive_finding_reaches_the_findings_table_during_the_crawl() {
+        let (store, path) = temp_store("signals");
+        let options = ScanOptions {
+            domain: "a.test".to_string(),
+            max_requests: 5,
+            enumerate: false,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+        };
+        let seeds = vec!["https://a.test/".to_string()];
+
+        let report = run_scan(&store, "scan-signals", &options, &seeds, |_url| {
+            Ok(Fetched {
+                status: 200,
+                headers: jsscan_crawl::http1::Head {
+                    status: 200,
+                    headers: vec![
+                        ("content-type".to_string(), "text/html".to_string()),
+                        (
+                            "set-cookie".to_string(),
+                            "jsessionid=abc; Path=/".to_string(),
+                        ),
+                    ],
+                },
+                body: b"<html>hi</html>".to_vec(),
+                body_hash: "hash".to_string(),
+            })
+        })
+        .expect("scan");
+
+        assert!(report.findings >= 2, "the weak cookie is two findings");
+        let rows = jsscan_store::load_findings(&store, "scan-signals").expect("read");
+        assert!(rows.iter().any(|row| row.kind == "cookie"));
 
         let _ = std::fs::remove_file(&path);
     }
