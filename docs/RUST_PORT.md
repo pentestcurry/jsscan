@@ -1963,6 +1963,21 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 39 — the chunks a bundle loads lazily (2026-10-29)
+
+Webpack chunk manifests, chunk maps and Vite asset/dynamic-import paths are read from every
+bundle the crawl fetches, and the chunk files are fetched and analysed after the crawl: URL
+row, secrets, signals, routes, parameters. That is where a feature's own API calls live, and a
+crawl that stops at the entry bundle never sees them.
+
+A `__webpack_require__.e(5)` names an id with no path. It is counted as
+`webpack-chunk:5` and never turned into a guessed URL — a placeholder is honest, an invented
+path spends a request on nothing and records a row that cannot be true.
+
+**Divergence, recorded:** Go enqueues chunks into the crawl, so a chunk can name further
+chunks and its links are followed. This follows one level, bounded at 200 chunks per scan.
+Same bodies, same analysis, fewer follow-on edges.
+
 ## Wave 38 — the original code a source map carries (2026-10-29)
 
 A map's `sourcesContent` is unminified code the bundle never contained: `import`/`export` and

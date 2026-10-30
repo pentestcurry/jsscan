@@ -64,6 +64,8 @@ pub struct ScanReport {
     pub module_bindings: usize,
     /// Original identifiers persisted from source maps.
     pub source_names: usize,
+    /// Lazy chunks fetched after the crawl.
+    pub chunks: usize,
     pub evidence: usize,
     pub authdiff: usize,
     /// Verdicts written by the opt-in verification stage.
@@ -458,6 +460,8 @@ where
     // its whole run, and a map is a second request that should not be able to change
     // what the crawl visits.
     let mut map_urls: Vec<String> = Vec::new();
+    // Lazy chunks named by the bundles, fetched after the crawl.
+    let mut chunk_urls: Vec<String> = Vec::new();
     // `JSSCAN_TIMING=1` prints where a real crawl spends its time. A standalone timing
     // harness measures a fetch in isolation; only the crawl knows about the pages that
     // are slow because of their size, their host, or their timeout.
@@ -517,6 +521,14 @@ where
                 }
                 // Routes the application names in its own code, stored unverified: the
                 // server confirms them, the bundle only declares them.
+                if let Some(host) = url::Url::parse(url)
+                    .ok()
+                    .and_then(|parsed| parsed.host_str().map(|host| host.to_string()))
+                {
+                    for chunk in crate::chunk_stage::collect_chunks(&body, url, &host) {
+                        chunk_urls.push(chunk);
+                    }
+                }
                 route_rows += crate::routes::store_routes(store, scan_id, url, &body, &scope_hosts);
                 param_rows += crate::params::store_params(store, scan_id, url, &body);
                 let (exports, imports) =
@@ -765,6 +777,21 @@ where
         }
     }
 
+    // The lazy chunks the bundles named. One level only: a chunk is fetched and analysed,
+    // not followed further — a recorded divergence from Go, which enqueues them into the
+    // crawl itself.
+    let chunk_requests = if !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        let fetched_chunks = chunk_stage::run(store, scan_id, &chunk_urls, |url| fetch(url, &[]));
+        urls += fetched_chunks.urls;
+        secrets += fetched_chunks.secrets;
+        finding_rows += fetched_chunks.findings;
+        route_rows += fetched_chunks.routes;
+        param_rows += fetched_chunks.params;
+        fetched_chunks.requested
+    } else {
+        0
+    };
+
     // The config-path probe runs after the crawl: nothing links to these files, so the
     // crawl cannot reach them, and the responses are analysed exactly like a fetched page.
     // Only a 200 is recorded — a 404 on `/.env` is not a finding.
@@ -814,6 +841,7 @@ where
     report.findings = finding_rows;
     report.probes = probe_requests;
     report.source_names = source_names;
+    report.chunks = chunk_requests;
 
     // The one-hop export→import bindings the crawl resolved. They are facts the modules
     // stated, so they persist even when the run stopped early and the crawl is partial.
@@ -1200,6 +1228,7 @@ pub fn scan_and_store(store: &Store, scan_id: &str, url: &str, body: &[u8]) -> u
     written
 }
 
+pub mod chunk_stage;
 pub mod config_stage;
 /// A tiny result alias so this crate does not pull in a dependency for one type.
 pub mod enumerate;
@@ -2193,6 +2222,48 @@ mod tests {
             route.discovered_from, "https://a.test/src/app.ts",
             "the finding cites the original file, not the map"
         );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_lazy_chunk_is_followed_and_its_own_route_is_recorded() {
+        let (store, path) = temp_store("chunks");
+        let options = ScanOptions {
+            domain: "a.test".to_string(),
+            max_requests: 10,
+            enumerate: false,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+        };
+        let seeds = vec!["https://a.test/app.js".to_string()];
+
+        let report = run_scan(&store, "scan-chunks", &options, &seeds, |url| {
+            let body: Vec<u8> = if url.ends_with("app.js") {
+                br#"import("/assets/lazy-1.js");"#.to_vec()
+            } else if url.ends_with("lazy-1.js") {
+                br#"fetch("/api/lazy");"#.to_vec()
+            } else {
+                b"<html>nothing</html>".to_vec()
+            };
+            Ok(Fetched {
+                status: 200,
+                headers: jsscan_crawl::http1::Head {
+                    status: 200,
+                    headers: vec![("content-type".to_string(), "text/javascript".to_string())],
+                },
+                body,
+                body_hash: "hash".to_string(),
+            })
+        })
+        .expect("scan");
+
+        assert_eq!(report.chunks, 1, "the lazy chunk was fetched");
+        let rows = jsscan_store::read_urls::load_urls(&store, "scan-chunks").expect("urls");
+        assert!(rows
+            .iter()
+            .any(|row| row.url == "https://a.test/assets/lazy-1.js"));
+        assert!(rows.iter().any(|row| row.url == "/api/lazy"));
 
         let _ = std::fs::remove_file(&path);
     }

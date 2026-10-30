@@ -4679,6 +4679,14 @@ machine's DNS. TTL, CNAME chains, the port sweep, TLS validity and tech hints ar
 rather than guessed: they need a DNS client that reports record data and a certificate
 verifier.
 
+### 3.151 Rust cutover, wave 39: the chunks a bundle loads lazily (2026-10-29)
+
+Webpack manifests, chunk maps and Vite dynamic imports are read from every bundle, and the
+chunk files are fetched and analysed after the crawl — URL row, secrets, signals, routes and
+parameters. A chunk id with no resolvable path is counted, never guessed into a URL. One
+level only, bounded at 200 chunks per scan.
+
+
 ### 3.150 Rust cutover, wave 38: the original code a source map carries (2026-10-29)
 
 A source map's embedded original sources are now read for secrets, routes, parameters and

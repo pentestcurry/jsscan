@@ -29,6 +29,7 @@ pub mod session;
 pub mod sitemap;
 pub mod sourcemap;
 pub mod tls;
+pub mod webpack;
 
 pub use authdiff::{
     classify, len_diff_within, looks_like_status_page, Probe, AUTH_WALL, CONFIRMED_IDOR,
