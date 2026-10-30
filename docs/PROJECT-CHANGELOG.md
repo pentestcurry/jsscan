@@ -4679,6 +4679,14 @@ machine's DNS. TTL, CNAME chains, the port sweep, TLS validity and tech hints ar
 rather than guessed: they need a DNS client that reports record data and a certificate
 verifier.
 
+### 3.153 Rust cutover, wave 41: path parameters from route templates (2026-10-29)
+
+Route templates now yield `path` parameters with their containing template as the endpoint and
+the verb a router-style declaration gives them; an undeclared template stays verb-less rather
+than guessed. The reference boundary rule is preserved: a `:id` at the end of a literal is not
+a path parameter.
+
+
 ### 3.152 Rust cutover, wave 40: GraphQL operations as parameters (2026-10-29)
 
 GraphQL operations found in a bundle are stored as parameters with their declared variables,

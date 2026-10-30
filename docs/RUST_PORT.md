@@ -1963,6 +1963,21 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 41 — path parameters from route templates (2026-10-29)
+
+`/api/users/:id` and `/api/users/{id}` are now stored as `path` parameters, with the containing
+template as the endpoint and the verb taken from a router-style declaration in the same file
+(`router.get("/users/:id", …)`). An undeclared template leaves the verb empty rather than
+guessing one — the active verifier learns the rest.
+
+The placeholder pattern is the reference one, including its boundary rule: a `:id` at the end
+of a literal is **not** a path parameter, because the reference expression requires `/` or `}`
+after the name. My first test expected otherwise and failed; the test was wrong, not the port.
+
+The supervisor test's completion wait was raised from two seconds to twenty. The pipeline now
+runs the probe and chunk passes after the crawl, so a fixed short wait became a race under a
+loaded test runner rather than a check.
+
 ## Wave 40 — GraphQL operations as parameters (2026-10-29)
 
 A bundle's GraphQL operations are now stored as `graphql` parameters: the operation name, the

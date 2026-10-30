@@ -84,6 +84,7 @@ pub fn extract(source: &str, source_url: &str) -> Vec<ParamCandidate> {
     let mut out = walker.query;
     out.extend(walker.body);
     out.extend(graphql_params(source, source_url));
+    out.extend(path_params(source, source_url));
 
     // The unbound pass, gated exactly as Go gates it: only a file with no bound query
     // reaches it, because otherwise minified one-letter variables dominate.
@@ -691,6 +692,97 @@ fn graphql_variables(var_list: &str) -> String {
     out.join(",")
 }
 
+/// Path parameters from route templates: `/api/users/:id` and `/api/users/{id}`.
+///
+/// Ported from `extractPathParams`. The containing template is kept as the endpoint so a
+/// skeleton can carry it verbatim; the verb is bound from a router-style declaration in the
+/// same file (`router.get("/users/:id", …)`) and left empty when nothing declares it — the
+/// active verifier learns the rest.
+pub fn path_params(body: &str, source_url: &str) -> Vec<ParamCandidate> {
+    // The reference pattern is `/[:{](name)[}/]`; the trailing class is checked by hand
+    // because a placeholder at the end of a literal is not a path parameter in Go either.
+    let Ok(pattern) = regex::Regex::new(r"/[:{]([a-zA-Z_][a-zA-Z0-9_]*)") else {
+        return Vec::new();
+    };
+    let verbs = path_verb_declarations(body);
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+
+    for captures in pattern.captures_iter(body) {
+        let matched = captures.get(0).expect("whole match");
+        let name = &captures[1];
+        if name.is_empty() {
+            continue;
+        }
+        let terminator = body.as_bytes().get(matched.end()).copied();
+        if !matches!(terminator, Some(b'/') | Some(b'}')) {
+            continue;
+        }
+        let endpoint = route_template_around(body, matched.start(), matched.end());
+        let key = format!("{name}\u{0}{}", endpoint_path(&endpoint));
+        if !seen.insert(key) {
+            continue;
+        }
+        out.push(ParamCandidate {
+            name: name.to_string(),
+            param_type: "path",
+            source_url: source_url.to_string(),
+            method: verbs.get(endpoint.trim()).cloned().unwrap_or_default(),
+            bound: !endpoint.is_empty(),
+            value_kind: kind_from_name(name),
+            endpoint,
+            body_shape: String::new(),
+            content_type: String::new(),
+            occurrences: 1,
+        });
+    }
+    out
+}
+
+/// Literal route paths and the verb a framework-style receiver gives them.
+fn path_verb_declarations(body: &str) -> std::collections::HashMap<String, String> {
+    let Ok(pattern) = regex::Regex::new(
+        r#"(?i)\.(get|post|put|patch|delete|head|options)\s*\(\s*["'`]([^"'`]{1,150})["'`]"#,
+    ) else {
+        return std::collections::HashMap::new();
+    };
+    let mut out = std::collections::HashMap::new();
+    for captures in pattern.captures_iter(body) {
+        let verb = captures[1].to_uppercase();
+        if !matches!(
+            verb.as_str(),
+            "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+        ) {
+            continue;
+        }
+        let path = captures[2].trim();
+        if path.is_empty() {
+            continue;
+        }
+        out.entry(path.to_string()).or_insert(verb);
+    }
+    out
+}
+
+/// Extend a placeholder match to the nearest string boundary, capped.
+///
+/// Minified bundles put literals tight together, so a whitespace stop is the honest limit.
+fn route_template_around(body: &str, start: usize, end: usize) -> String {
+    const MAX_SPAN: usize = 200;
+    let bytes = body.as_bytes();
+    let boundary = |byte: u8| matches!(byte, b'"' | b'\'' | b'`' | b'\n' | 0x0b);
+
+    let mut left = start;
+    while left > 0 && start - left < MAX_SPAN && !boundary(bytes[left - 1]) {
+        left -= 1;
+    }
+    let mut right = end;
+    while right < bytes.len() && right - end < MAX_SPAN && !boundary(bytes[right]) {
+        right += 1;
+    }
+    body.get(left..right).unwrap_or("").to_string()
+}
+
 /// The placeholder kind a name implies.
 ///
 /// Ported from `KindFromPlaceholderName`. It is a guess by design: the verifier hydrates a
@@ -909,4 +1001,41 @@ fn the_variable_list_is_capped_and_deduplicated() {
     assert_eq!(graphql_variables(list), "a,b");
     let long = "( $v1:Int $v2:Int $v3:Int $v4:Int $v5:Int $v6:Int $v7:Int $v8:Int $v9:Int $v10:Int $v11:Int )";
     assert_eq!(graphql_variables(long).split(',').count(), 10);
+}
+
+#[test]
+fn a_route_template_yields_a_path_parameter_with_its_verb() {
+    // The reference pattern requires a `/` or `}` after the name; a `:id` at the end of a
+    // literal is not read as a path parameter in Go either.
+    let body = r#"router.get("/api/users/:id/posts", handler);"#;
+    let params = path_params(body, "https://a.test/app.js");
+    assert_eq!(params.len(), 1);
+    assert_eq!(params[0].name, "id");
+    assert_eq!(params[0].param_type, "path");
+    assert_eq!(params[0].endpoint, "/api/users/:id/posts");
+    assert_eq!(params[0].method, "GET", "the declaration names the verb");
+    assert!(params[0].bound);
+    assert_eq!(params[0].value_kind, "int");
+}
+
+#[test]
+fn an_undeclared_template_leaves_the_verb_empty() {
+    let params = path_params(
+        r#"fetch("/api/orders/{orderId}");"#,
+        "https://a.test/app.js",
+    );
+    assert_eq!(params.len(), 1);
+    assert_eq!(params[0].name, "orderId");
+    assert_eq!(params[0].endpoint, "/api/orders/{orderId}");
+    assert_eq!(params[0].method, "", "no declaration, so no claim");
+}
+
+#[test]
+fn the_same_name_in_two_templates_is_two_parameters() {
+    let body = r#"const a = "/users/:id/x"; const b = "/orders/:id/y";"#;
+    let params = path_params(body, "https://a.test/app.js");
+    assert_eq!(params.len(), 2, "{params:?}");
+    let endpoints: Vec<&str> = params.iter().map(|param| param.endpoint.as_str()).collect();
+    assert!(endpoints.contains(&"/users/:id/x"));
+    assert!(endpoints.contains(&"/orders/:id/y"));
 }

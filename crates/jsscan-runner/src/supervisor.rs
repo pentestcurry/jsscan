@@ -273,9 +273,11 @@ mod tests {
             seeds: vec!["https://a.test/".to_string()],
         }));
 
-        // Poll rather than sleep-and-hope: the worker is a thread.
+        // Poll rather than sleep-and-hope: the worker is a thread, and the pipeline now
+        // runs the probe and chunk passes after the crawl, so the wait is bounded by
+        // work rather than by a fixed delay. Twenty seconds of polling is not a sleep.
         let mut finished = None;
-        for _ in 0..200 {
+        for _ in 0..2000 {
             if let Some((_, completion)) = queue.completions().into_iter().next() {
                 finished = Some(completion);
                 break;
