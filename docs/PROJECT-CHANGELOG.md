@@ -4679,6 +4679,13 @@ machine's DNS. TTL, CNAME chains, the port sweep, TLS validity and tech hints ar
 rather than guessed: they need a DNS client that reports record data and a certificate
 verifier.
 
+### 3.155 Rust cutover, wave 43: inline scripts on a page (2026-10-29)
+
+Inline script blocks are now read for routes, parameters and module bindings, attributed to the
+page that served them, capped at fifty blocks. Secrets were already covered by the body scan;
+this is the code-shaped half.
+
+
 ### 3.154 Rust cutover, wave 42: WebAssembly string tables (2026-10-29)
 
 WASM modules are scanned through their printable string runs: endpoint paths become unverified

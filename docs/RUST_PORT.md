@@ -1963,6 +1963,22 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 43 — inline scripts on a page (2026-10-29)
+
+A page's inline `<script>` blocks are code the browser runs, and they often hold the
+application's own API calls. The body was already scanned as text for secrets; this reads the
+scripts for routes, parameters and module bindings, attributed to the page that served them.
+At most fifty blocks per page.
+
+That closes the last parse-shaped stage. The pipeline now reads: every fetched body for
+secrets, headers/cookies/body shape for signals, JavaScript for routes and parameters, module
+graphs for bindings, source maps for original code, config paths nothing links to, lazy
+chunks, inline scripts, WASM string tables, and the probe's fingerprint-selected extras.
+
+Still open in the pipeline itself: the active GraphQL introspection probe, the archived-bundle
+pass, and the cross-host external-script pass (a recorded divergence — external scripts are
+recorded as candidates, not fetched).
+
 ## Wave 42 — WebAssembly string tables (2026-10-29)
 
 A WASM module's data section is a string table: endpoint paths and, occasionally, a provider

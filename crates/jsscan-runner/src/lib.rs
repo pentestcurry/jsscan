@@ -543,6 +543,32 @@ where
                     module_exports.insert(url.to_string(), exports);
                     module_imports.insert(url.to_string(), imports);
                 }
+            } else {
+                // Inline <script> blocks on a page are code the browser runs, and often
+                // hold the app's own API calls. The body is scanned as text for secrets
+                // already; this reads the scripts for routes, parameters and modules,
+                // attributed to the page that served them.
+                let is_html = fetched
+                    .header("content-type")
+                    .unwrap_or("")
+                    .contains("html");
+                if is_html {
+                    let body = String::from_utf8_lossy(&fetched.body);
+                    for script in jsscan_crawl::html::extract_inline_scripts(&body)
+                        .into_iter()
+                        .take(50)
+                    {
+                        route_rows +=
+                            crate::routes::store_routes(store, scan_id, url, &script, &scope_hosts);
+                        param_rows += crate::params::store_params(store, scan_id, url, &script);
+                        let (exports, imports) =
+                            jsscan_crawl::module_binding::extract(script.as_bytes());
+                        if !exports.is_empty() || !imports.is_empty() {
+                            module_exports.insert(url.to_string(), exports);
+                            module_imports.insert(url.to_string(), imports);
+                        }
+                    }
+                }
             }
         },
     );
@@ -2271,6 +2297,47 @@ mod tests {
             .iter()
             .any(|row| row.url == "https://a.test/assets/lazy-1.js"));
         assert!(rows.iter().any(|row| row.url == "/api/lazy"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_inline_script_is_read_for_its_routes_and_parameters() {
+        let (store, path) = temp_store("inline");
+        let options = ScanOptions {
+            domain: "a.test".to_string(),
+            max_requests: 5,
+            enumerate: false,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+        };
+        let seeds = vec!["https://a.test/".to_string()];
+
+        let report = run_scan(&store, "scan-inline", &options, &seeds, |_url| {
+            Ok(Fetched {
+                status: 200,
+                headers: jsscan_crawl::http1::Head {
+                    status: 200,
+                    headers: vec![("content-type".to_string(), "text/html".to_string())],
+                },
+                body: br#"<html><script>fetch("/api/inline", { method: "POST", body: JSON.stringify({ id: 1 }) });</script></html>"#
+                    .to_vec(),
+                body_hash: "hash".to_string(),
+            })
+        })
+        .expect("scan");
+
+        assert!(report.routes >= 1, "the inline fetch is a route");
+        assert!(
+            report.params >= 1,
+            "the inline body key is bound to its call"
+        );
+        let rows = jsscan_store::read_urls::load_urls(&store, "scan-inline").expect("urls");
+        let route = rows
+            .iter()
+            .find(|row| row.url == "/api/inline")
+            .expect("route row");
+        assert_eq!(route.discovered_from, "https://a.test/");
 
         let _ = std::fs::remove_file(&path);
     }
