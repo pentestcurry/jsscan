@@ -281,8 +281,10 @@ fn lookup(name: &str) -> Option<String> {
 }
 
 pub mod interfaces;
+pub mod probe;
 
 pub use interfaces::{from_helper as interfaces_from_helper, interfaces, InterfaceInfo};
+pub use probe::{budget as probe_budget, probe, ProbeFailure, ProbeOutcome};
 
 /// An IPv4 network, always masked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -26,6 +26,8 @@ pub struct App {
     policy_path: String,
     /// The latest agent heartbeat and when it arrived.
     agent: crate::agent::SharedAgentState,
+    /// One in-flight slot per LAN segment.
+    net_guard: crate::netvapt_module::RunGuard,
 }
 
 impl App {
@@ -37,6 +39,7 @@ impl App {
             hub: jsscan_runner::Hub::new(),
             policy_path: default_policy_path(),
             agent: crate::agent::shared(),
+            net_guard: crate::netvapt_module::RunGuard::default(),
         }
     }
 
@@ -49,6 +52,7 @@ impl App {
             hub: jsscan_runner::Hub::new(),
             policy_path: default_policy_path(),
             agent: crate::agent::shared(),
+            net_guard: crate::netvapt_module::RunGuard::default(),
         }
     }
 
@@ -106,7 +110,13 @@ impl App {
             "/api/build" => Response::json(200, json!({ "build": ui::build_stamp() })),
             "/api/modules" => self.module_list(),
             "/api/m/netvapt/interfaces" => crate::netvapt_module::interfaces(),
-            "/api/m/netvapt/runs" => crate::netvapt_module::list_runs(self.store.as_ref(), request),
+            "/api/m/netvapt/runs" => {
+                if method == "POST" {
+                    crate::netvapt_module::start_run(&self.net_guard, self.store.as_ref(), request)
+                } else {
+                    crate::netvapt_module::list_runs(self.store.as_ref(), request)
+                }
+            }
             "/api/m/netvapt/runs/{}" => {
                 if method == "DELETE" {
                     crate::netvapt_module::delete_run(self.store.as_ref(), &params[0])
@@ -2774,5 +2784,42 @@ mod tests {
                 .status,
             404
         );
+    }
+
+    #[test]
+    fn the_lan_start_refuses_what_the_helper_would_only_refuse_after_a_spawn() {
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let app = App::new(Some(store.clone()));
+
+        let empty = app.handle(&Request::new("POST", "/api/m/netvapt/runs"));
+        assert_eq!(empty.status, 400);
+        assert!(String::from_utf8_lossy(&empty.body).contains("invalid JSON body"));
+
+        let no_iface = app.handle(
+            &Request::new("POST", "/api/m/netvapt/runs")
+                .with_body(br#"{"cidr":"192.168.1.0/24"}"#.to_vec()),
+        );
+        assert_eq!(no_iface.status, 400);
+        assert!(String::from_utf8_lossy(&no_iface.body).contains("iface is required"));
+
+        let public = app.handle(
+            &Request::new("POST", "/api/m/netvapt/runs")
+                .with_body(br#"{"iface":"eth0","cidr":"8.8.8.0/24"}"#.to_vec()),
+        );
+        assert_eq!(public.status, 400);
+        assert!(
+            String::from_utf8_lossy(&public.body).contains("private"),
+            "a public network is refused by the scope rule, not probed"
+        );
+
+        let unknown = app.handle(&Request::new("POST", "/api/m/netvapt/runs").with_body(
+            br#"{"iface":"definitely-not-an-interface","cidr":"192.168.1.0/24"}"#.to_vec(),
+        ));
+        assert_eq!(unknown.status, 400);
+        assert!(String::from_utf8_lossy(&unknown.body).contains("no interface named"));
+
+        // Nothing above reached the helper, so no row was created.
+        assert!(store.list_net_runs(10).expect("list").is_empty());
     }
 }

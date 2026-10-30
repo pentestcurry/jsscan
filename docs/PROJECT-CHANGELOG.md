@@ -4679,6 +4679,17 @@ machine's DNS. TTL, CNAME chains, the port sweep, TLS validity and tech hints ar
 rather than guessed: they need a DNS client that reports record data and a certificate
 verifier.
 
+### 3.142 Rust cutover, wave 30: starting a LAN run (2026-10-29)
+
+`POST /api/m/netvapt/runs` answers from the Rust server: it validates the request before a
+spawn, claims one in-flight slot per network, stores a queued row, and runs the helper under a
+budget derived from the passive window, the host count, the port count and the rate. A probe
+that outlives its budget is killed and recorded as cancelled rather than empty.
+
+Reverse DNS is stated as a gap: the helper reports no hostnames and std has no resolver API,
+so the inventory keeps the field empty rather than inventing names.
+
+
 ### 3.141 Rust cutover, wave 29: the LAN module's read surface (2026-10-29)
 
 `/api/m/netvapt/interfaces`, `/runs`, `/runs/{id}` and `DELETE /runs/{id}` answer from the

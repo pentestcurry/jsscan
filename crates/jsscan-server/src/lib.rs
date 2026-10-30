@@ -154,7 +154,7 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/api/build", &["GET"]),
     ("/api/modules", &["GET"]),
     ("/api/m/netvapt/interfaces", &["GET"]),
-    ("/api/m/netvapt/runs", &["GET"]),
+    ("/api/m/netvapt/runs", &["GET", "POST"]),
     ("/api/m/netvapt/runs/{}", &["GET", "DELETE"]),
     ("/api/tools", &["GET"]),
     ("/api/policy/proposal", &["GET"]),

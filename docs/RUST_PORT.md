@@ -1963,6 +1963,23 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 30 — starting a LAN run (2026-10-29)
+
+`POST /api/m/netvapt/runs` validates everything the helper would refuse — so a bad request is
+a 400 here rather than a helper that exits after the operator has waited for a spawn — claims
+one in-flight slot per network, stores a queued row, and runs the probe in a worker thread.
+
+The budget is derived, not fixed: passive window + hosts × ports ÷ rate × 1.3 + 45 seconds,
+capped at 25 minutes. A probe that outlives it is killed; a killed probe writes no `done`
+event, so the run ends `cancelled` rather than empty. The watchdog checks a finished flag
+before killing, because a pid that has already been reaped may belong to another process.
+
+Still stated rather than faked: reverse DNS. The helper reports no hostnames and std exposes
+no resolver API, so the field stays empty and the option is off. The alternative — a fake
+reverse lookup — would put invented names in the device inventory.
+
+Mutation gate: fourteen requests, identical, including the `iface is required` refusal.
+
 ## Wave 29 — the LAN module's read surface (2026-10-29)
 
 The netvapt prefix answers from Rust: `/interfaces`, `/runs`, `/runs/{id}` and

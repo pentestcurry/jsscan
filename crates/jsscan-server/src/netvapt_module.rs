@@ -115,6 +115,252 @@ pub fn delete_run(store: Option<&Store>, id: &str) -> Response {
     }
 }
 
+/// One in-flight slot per network. Two sweeps of the same segment would double the packet
+/// rate the operator asked for.
+#[derive(Default, Clone)]
+pub struct RunGuard {
+    running: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+}
+
+impl RunGuard {
+    fn claim(&self, key: &str) -> bool {
+        match self.running.lock() {
+            Ok(mut set) => set.insert(key.to_string()),
+            Err(_) => true,
+        }
+    }
+
+    fn release(&self, key: &str) {
+        if let Ok(mut set) = self.running.lock() {
+            set.remove(key);
+        }
+    }
+}
+
+const DEFAULT_PASSIVE_MS: i32 = 30_000;
+const MIN_PASSIVE_MS: i32 = 5_000;
+const MAX_PASSIVE_MS: i32 = 120_000;
+const DEFAULT_RATE_PPS: f64 = 50.0;
+const MAX_RATE_PPS: f64 = 200.0;
+const MAX_PORTS: usize = 64;
+
+/// `POST /api/m/netvapt/runs` — validate, claim the segment, and let the helper run.
+///
+/// Ported from `handleNetStart`. The handler validates everything the helper would refuse,
+/// so a bad request is a 400 here rather than a helper that exits with a usage error after
+/// the operator has waited for a spawn.
+pub fn start_run(guard: &RunGuard, store: Option<&Store>, request: &Request) -> Response {
+    let Some(store) = store else {
+        return Response::json(500, json!({ "error": "no store configured" }));
+    };
+    if request.body.len() > 64 * 1024 {
+        return Response::json(400, json!({ "error": "invalid JSON body" }));
+    }
+    let body: Value = match serde_json::from_slice(&request.body) {
+        Ok(body) => body,
+        Err(_) => return Response::json(400, json!({ "error": "invalid JSON body" })),
+    };
+
+    let iface = body["iface"].as_str().unwrap_or("").trim().to_string();
+    if iface.is_empty() {
+        return Response::json(400, json!({ "error": "iface is required" }));
+    }
+    let raw_cidr = body["cidr"].as_str().unwrap_or("").trim().to_string();
+    let prefix = match jsscan_netvapt::validate_cidr(&raw_cidr) {
+        Ok(prefix) => prefix,
+        Err(error) => return Response::json(400, json!({ "error": error.to_string() })),
+    };
+    let routed = body["routed"].as_bool().unwrap_or(false);
+
+    let attached = match attached_to(&iface, &prefix) {
+        Ok(attached) => attached,
+        Err(message) => return Response::json(400, json!({ "error": message })),
+    };
+    if !attached && !routed {
+        return Response::json(
+            400,
+            json!({
+                "error": format!(
+                    "netvapt: {prefix} is not configured on {iface} — enable routed scan to reach it through the default gateway"
+                ),
+            }),
+        );
+    }
+
+    let mut passive_ms = body["passive_ms"].as_i64().unwrap_or(0) as i32;
+    if passive_ms == 0 {
+        passive_ms = DEFAULT_PASSIVE_MS;
+    }
+    passive_ms = passive_ms.clamp(MIN_PASSIVE_MS, MAX_PASSIVE_MS);
+    let mut rate_pps = body["rate_pps"].as_f64().unwrap_or(0.0);
+    if rate_pps <= 0.0 {
+        rate_pps = DEFAULT_RATE_PPS;
+    }
+    rate_pps = rate_pps.min(MAX_RATE_PPS);
+
+    let ports = match normalize_ports(&body) {
+        Ok(ports) => ports,
+        Err(message) => return Response::json(400, json!({ "error": message })),
+    };
+
+    let key = prefix.to_string();
+    if !guard.claim(&key) {
+        return Response::json(
+            409,
+            json!({ "error": format!("a run for {key} is already in flight") }),
+        );
+    }
+
+    let run_id = new_run_id();
+    let run = NetRun::queued(&run_id, &key, &iface, routed);
+    if let Err(error) = store.create_net_run(&run) {
+        guard.release(&key);
+        return Response::json(500, json!({ "error": error.to_string() }));
+    }
+
+    let options = jsscan_netvapt::Options {
+        iface: iface.clone(),
+        cidr: key.clone(),
+        passive_ms,
+        rate_pps,
+        ports,
+        // Reverse DNS needs a resolver API std does not expose; the helper reports no
+        // hostnames, so the field stays empty rather than being invented.
+        reverse_dns: false,
+        routed,
+    };
+    let guard_key = key.clone();
+    let worker = store.clone();
+    let worker_guard = guard.clone();
+    let worker_run = run_id.clone();
+    std::thread::spawn(move || {
+        run_probe(&worker, &worker_run, &options);
+        // The claim is released by the run itself: a request that has already answered
+        // cannot know when the helper finished.
+        worker_guard.release(&guard_key);
+    });
+    Response::json(202, json!({ "id": run_id }))
+}
+
+fn run_probe(store: &Store, run_id: &str, options: &jsscan_netvapt::Options) {
+    let _ = store.set_net_run_status(run_id, "running", "");
+    match jsscan_netvapt::probe(options) {
+        Ok(outcome) if outcome.timed_out => {
+            let _ = store.set_net_run_status(
+                run_id,
+                "cancelled",
+                "netvapt: the run exceeded its derived budget",
+            );
+        }
+        Ok(outcome) => {
+            for host in &outcome.result.hosts {
+                if let Err(error) = store.add_net_host(&jsscan_store::netvapt::NetHost {
+                    run_id: run_id.to_string(),
+                    ip: host.ip.clone(),
+                    mac: host.mac.clone(),
+                    vendor: host.vendor.clone(),
+                    hostnames: host.hostnames.join(","),
+                    os_hint: host.os_hint.clone(),
+                    ttl: host.ttl as i64,
+                    sources: host.sources.join(","),
+                }) {
+                    let _ = store.set_net_run_status(run_id, "error", &error.to_string());
+                    return;
+                }
+                for port in &host.ports {
+                    if let Err(error) = store.add_net_port(&jsscan_store::netvapt::NetPort {
+                        run_id: run_id.to_string(),
+                        ip: host.ip.clone(),
+                        port: port.port as i64,
+                        state: port.state.clone(),
+                        ..Default::default()
+                    }) {
+                        let _ = store.set_net_run_status(run_id, "error", &error.to_string());
+                        return;
+                    }
+                }
+            }
+            let _ = store.set_net_run_counts(
+                run_id,
+                outcome.result.hosts.len() as i64,
+                outcome.result.packets_sent,
+                outcome.result.duration_ms,
+            );
+            let _ = store.set_net_run_status(run_id, "done", "");
+        }
+        Err(failure) => {
+            let _ = store.set_net_run_status(run_id, "error", &failure.to_string());
+        }
+    }
+}
+
+/// Whether one of `iface`'s own addresses sits inside `prefix`.
+fn attached_to(iface: &str, prefix: &jsscan_netvapt::Cidr) -> Result<bool, String> {
+    let interfaces = jsscan_netvapt::interfaces();
+    let Some(found) = interfaces.iter().find(|entry| entry.name == iface) else {
+        return Err(format!("netvapt: no interface named {iface:?}"));
+    };
+    let address = found.address.split('/').next().unwrap_or("");
+    let octets: Vec<u8> = address
+        .split('.')
+        .filter_map(|part| part.parse::<u8>().ok())
+        .collect();
+    if octets.len() != 4 {
+        return Ok(false);
+    }
+    Ok(prefix.contains([octets[0], octets[1], octets[2], octets[3]]))
+}
+
+fn normalize_ports(body: &Value) -> Result<Vec<i32>, String> {
+    let list = match body["ports"].as_array() {
+        Some(list) => list,
+        None => return Ok(Vec::new()),
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for value in list {
+        let port = value.as_i64().unwrap_or(0);
+        if !(1..=65535).contains(&port) {
+            return Err(format!("port {port} is out of range"));
+        }
+        if seen.insert(port) {
+            out.push(port as i32);
+        }
+    }
+    if out.len() > MAX_PORTS {
+        return Err(format!("at most {MAX_PORTS} ports per run"));
+    }
+    out.sort_unstable();
+    Ok(out)
+}
+
+/// Sixteen random bytes as hex. `/dev/urandom` is the only randomness std can reach; when
+/// it is unavailable the id falls back to time and pid, which is unique enough for a run id
+/// and never used as a secret.
+fn new_run_id() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        if file.read_exact(&mut bytes).is_ok() {
+            return hex(&bytes);
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let seed = format!("{nanos}-{}", std::process::id());
+    let mut bytes = [0u8; 16];
+    for (index, byte) in seed.bytes().enumerate() {
+        bytes[index % 16] ^= byte;
+    }
+    hex(&bytes)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 fn run_view(run: &NetRun) -> Value {
     json!({
         "id": run.id,

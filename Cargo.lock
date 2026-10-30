@@ -961,6 +961,7 @@ dependencies = [
  "jsscan-harnesspolicy",
  "jsscan-module",
  "jsscan-net",
+ "jsscan-netvapt",
  "jsscan-pimodel",
  "jsscan-render",
  "jsscan-runner",
