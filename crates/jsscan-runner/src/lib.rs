@@ -58,6 +58,8 @@ pub struct ScanReport {
     pub params: usize,
     /// Passive signal findings (headers, cookies, WAF, body shape).
     pub findings: usize,
+    /// Config paths requested by the probe pass.
+    pub probes: usize,
     pub evidence: usize,
     pub authdiff: usize,
     /// Verdicts written by the opt-in verification stage.
@@ -424,8 +426,12 @@ where
     let mut route_rows = 0usize;
     let mut param_rows = 0usize;
     let mut finding_rows = 0usize;
+    let mut probe_requests = 0usize;
     // Header findings are per host; the map is shared across the crawl.
     let mut signal_seen: std::collections::HashMap<String, ()> = std::collections::HashMap::new();
+    // Root responses feed the config-probe fingerprint; the crawl discards bodies, so
+    // this map is the only place the root's headers survive.
+    let mut root_fingerprints = config_stage::RootFingerprints::default();
     // The crawl's own host set: an absolute URL naming another host is a URL the
     // application mentions, not one of its routes.
     let scope_hosts: Vec<String> = seeds
@@ -469,6 +475,7 @@ where
             // the body, so this is the one place a finding can be made — and the only
             // place the response headers still exist, which is why the URL row is
             // written here rather than from the visits afterwards.
+            root_fingerprints.observe(url, fetched);
             urls += store_url(store, scan_id, url, fetched);
             secrets += scan_and_store(store, scan_id, url, &fetched.body);
             // Passive: no extra request is issued, so this runs for every response.
@@ -709,6 +716,32 @@ where
         }
     }
 
+    // The config-path probe runs after the crawl: nothing links to these files, so the
+    // crawl cannot reach them, and the responses are analysed exactly like a fetched page.
+    // Only a 200 is recorded — a 404 on `/.env` is not a finding.
+    if !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut probe_hosts: Vec<String> = Vec::new();
+        for visit in &outcome.visits {
+            if let Some(host) = url::Url::parse(&visit.url)
+                .ok()
+                .and_then(|parsed| parsed.host_str().map(|host| host.to_string()))
+            {
+                if !probe_hosts.contains(&host) {
+                    probe_hosts.push(host);
+                }
+            }
+        }
+        let probed = config_stage::run(store, scan_id, &probe_hosts, &root_fingerprints, |url| {
+            fetch(url, &[])
+        });
+        urls += probed.urls;
+        secrets += probed.secrets;
+        finding_rows += probed.findings;
+        route_rows += probed.routes;
+        param_rows += probed.params;
+        probe_requests = probed.requested;
+    }
+
     // The post-crawl vulnerability pass runs over the scan's whole stored URL set, not just
     // this run's crawl output: a rescan skips pages it already has, and the scan can still
     // hold thousands of URLs worth testing. Off unless the process enabled it.
@@ -730,6 +763,7 @@ where
     report.routes = route_rows;
     report.params = param_rows;
     report.findings = finding_rows;
+    report.probes = probe_requests;
     report.nuclei = nuclei_rows;
 
     // Bodies are re-fetched? No: the loop discards them after extracting links, so the
@@ -1092,6 +1126,7 @@ pub fn scan_and_store(store: &Store, scan_id: &str, url: &str, body: &[u8]) -> u
     written
 }
 
+pub mod config_stage;
 /// A tiny result alias so this crate does not pull in a dependency for one type.
 pub mod enumerate;
 pub mod hub;
@@ -1931,6 +1966,53 @@ mod tests {
         assert!(report.findings >= 2, "the weak cookie is two findings");
         let rows = jsscan_store::load_findings(&store, "scan-signals").expect("read");
         assert!(rows.iter().any(|row| row.kind == "cookie"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_config_probe_reaches_a_file_nothing_links_to() {
+        let (store, path) = temp_store("probe");
+        let options = ScanOptions {
+            domain: "a.test".to_string(),
+            max_requests: 10,
+            enumerate: false,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+        };
+        let seeds = vec!["https://a.test/".to_string()];
+
+        let report = run_scan(&store, "scan-probe", &options, &seeds, |url| {
+            let (status, body) = if url.ends_with("/.env") {
+                (
+                    200,
+                    b"API_KEY=sk-live-abcdefghijklmnopqrstuvwxyz012345".to_vec(),
+                )
+            } else if url.ends_with('/') || url.ends_with("a.test") {
+                (200, b"<html>hello</html>".to_vec())
+            } else {
+                (404, b"not found".to_vec())
+            };
+            Ok(Fetched {
+                status,
+                headers: jsscan_crawl::http1::Head {
+                    status,
+                    headers: vec![("content-type".to_string(), "text/html".to_string())],
+                },
+                body,
+                body_hash: "hash".to_string(),
+            })
+        })
+        .expect("scan");
+
+        assert_eq!(
+            report.probes,
+            jsscan_crawl::config_probe::CONFIG_PROBE_PATHS.len(),
+            "a plain host pays for the base list"
+        );
+        let rows = jsscan_store::read_urls::load_urls(&store, "scan-probe").expect("urls");
+        assert!(rows.iter().any(|row| row.url == "https://a.test/.env"));
+        assert!(report.secrets >= 1, "the served body is scanned");
 
         let _ = std::fs::remove_file(&path);
     }

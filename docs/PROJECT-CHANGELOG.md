@@ -4679,6 +4679,14 @@ machine's DNS. TTL, CNAME chains, the port sweep, TLS validity and tech hints ar
 rather than guessed: they need a DNS client that reports record data and a certificate
 verifier.
 
+### 3.148 Rust cutover, wave 36: the config-path probe (2026-10-29)
+
+The scan asks each host for the config and secret files nothing links to, with the base list
+plus a stack-specific set when the root page names the stack. Bounded per host and per scan.
+Only a 200 is recorded: a 404 on `/.env` is not a finding, and recording misses would bury the
+pages that matter. A served body is analysed exactly like a fetched page.
+
+
 ### 3.147 Rust cutover, wave 35: passive signals in the crawl (2026-10-29)
 
 The crawl now analyses every response it holds — headers, cookies, WAF fingerprints, leaked

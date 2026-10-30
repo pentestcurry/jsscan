@@ -2,6 +2,7 @@ pub mod authdiff;
 pub mod body_payload;
 pub mod budget;
 pub mod chunked;
+pub mod config_probe;
 pub mod connect;
 pub mod connection;
 pub mod const_prop;

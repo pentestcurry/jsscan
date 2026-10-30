@@ -1963,6 +1963,24 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 36 — the config-path probe (2026-10-29)
+
+The scan asks each host for the config and secret files nothing links to — 47 base paths, plus
+a stack's own set when the root page's headers or body name it. Bounded at 64 per host and
+600 per scan; a plain host pays for the base list only.
+
+Only a **200** is recorded. A 404 on `/.env` is not a finding, and writing four hundred misses
+per scan into the URI table would bury the pages that matter. A served body goes through the
+same analysis as any fetched page: URL row, secrets, signals, and route/parameter extraction
+when it is JavaScript.
+
+The root response is captured during the crawl (`RootFingerprints`, 200 hosts, 256 KiB each)
+because the engine discards bodies and the root is the only response that carries the stack
+fingerprint. That is a deliberate small retention, not a second HTTP client.
+
+**Correction to an earlier note:** this module was listed as ported in wave 33's estimate. It
+was not — the file did not exist in the crate. It exists now.
+
 ## Wave 35 — passive signals in the crawl (2026-10-29)
 
 Every fetched response is now analysed for what its headers, cookies, WAF and body say. The
