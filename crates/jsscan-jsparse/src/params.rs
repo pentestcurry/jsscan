@@ -1,0 +1,776 @@
+//! Parameter binding: which names a request actually carries.
+//!
+//! Ported from the binder half of `internal/crawl/ast.go`. The tree buys three things the
+//! regex pass could not:
+//!
+//! - **the verb**, from the callee (`axios.post`) or from the options object (`fetch`'s
+//!   `method`);
+//! - **the endpoint**, from the argument that names one;
+//! - **body keys told apart from options keys**, by argument position and by the RequestInit
+//!   keys themselves — so `headers`, `method` and `body` stop being reported as body
+//!   parameters.
+//!
+//! A name the tree cannot tie to a request is still kept, but only through the gated
+//! unbound pass: it runs only when the file produced **no** bound query at all, because a
+//! minified bundle's one-letter variables otherwise top the list. A one-character name is
+//! dropped only when its value is a concatenation (`"?r="+e`); `?q=dsf` is a real query
+//! parameter and stays.
+
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{
+    Argument, CallExpression, Expression, ObjectExpression, ObjectPropertyKind, PropertyKey,
+};
+use oxc_ast_visit::{walk, Visit};
+use oxc_parser::Parser;
+use oxc_span::{GetSpan, SourceType, Span};
+
+use crate::calls::is_request_call;
+
+/// Keys that mark an object as a request's options rather than its body.
+const REQUEST_INIT_KEYS: &[&str] = &[
+    "method",
+    "headers",
+    "body",
+    "mode",
+    "credentials",
+    "cache",
+    "redirect",
+    "referrer",
+    "referrerpolicy",
+    "integrity",
+    "keepalive",
+    "signal",
+    "window",
+    "params",
+    "timeout",
+    "withcredentials",
+    "responsetype",
+    "baseurl",
+    "auth",
+];
+
+/// One parameter, as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParamCandidate {
+    pub name: String,
+    /// query | body_json | graphql | path
+    pub param_type: &'static str,
+    pub source_url: String,
+    pub method: String,
+    pub endpoint: String,
+    pub body_shape: String,
+    pub content_type: String,
+    /// True when the name is tied to a request target.
+    pub bound: bool,
+    /// The placeholder kind the name implies (int, uuid, token…).
+    pub value_kind: &'static str,
+    pub occurrences: i32,
+}
+
+/// Extract the bound query and body parameters of one bundle.
+pub fn extract(source: &str, source_url: &str) -> Vec<ParamCandidate> {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, SourceType::mjs()).parse();
+    let mut walker = ParamWalker {
+        source,
+        source_url,
+        query: Vec::new(),
+        body: Vec::new(),
+        query_index: std::collections::HashMap::new(),
+        body_index: std::collections::HashMap::new(),
+    };
+    walker.visit_program(&parsed.program);
+
+    let mut out = walker.query;
+    out.extend(walker.body);
+
+    // The unbound pass, gated exactly as Go gates it: only a file with no bound query
+    // reaches it, because otherwise minified one-letter variables dominate.
+    if out.iter().all(|param| param.param_type != "query") {
+        for name in unbound_query_names(source) {
+            push_unique(&mut out, name, source_url);
+        }
+    }
+    out
+}
+
+fn push_unique(out: &mut Vec<ParamCandidate>, name: String, source_url: &str) {
+    if out
+        .iter()
+        .any(|param| param.param_type == "query" && param.name == name)
+    {
+        return;
+    }
+    let value_kind = kind_from_name(&name);
+    out.push(ParamCandidate {
+        name,
+        param_type: "query",
+        source_url: source_url.to_string(),
+        method: String::new(),
+        endpoint: String::new(),
+        body_shape: String::new(),
+        content_type: String::new(),
+        bound: false,
+        value_kind,
+        occurrences: 1,
+    });
+}
+
+/// `?name=` occurrences anywhere in the bundle.
+fn unbound_query_names(source: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = source.as_bytes();
+    let mut index = 0;
+    while let Some(offset) = source[index..].find('?') {
+        let at = index + offset;
+        let rest = &source[at + 1..];
+        let name: String = rest
+            .chars()
+            .take_while(|ch| {
+                ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '-' || *ch == '[' || *ch == ']'
+            })
+            .collect();
+        let after = &rest[name.len()..];
+        if !name.is_empty() && after.starts_with('=') {
+            // A one-character name whose value is a concatenation is minified noise.
+            let value = after[1..].trim_start();
+            let concatenated = value.starts_with('"') && {
+                // `"?r="+e`: the literal closes immediately and a `+` follows.
+                let closing = value[1..].find('"').map(|pos| pos + 2);
+                match closing {
+                    Some(end) => value[end..].trim_start().starts_with('+'),
+                    None => false,
+                }
+            };
+            if !(name.chars().count() == 1 && concatenated) {
+                out.push(name);
+            }
+        }
+        index = at + 1;
+        if index >= bytes.len() {
+            break;
+        }
+    }
+    out
+}
+
+struct ParamWalker<'a> {
+    source: &'a str,
+    source_url: &'a str,
+    query: Vec<ParamCandidate>,
+    body: Vec<ParamCandidate>,
+    query_index: std::collections::HashMap<String, usize>,
+    body_index: std::collections::HashMap<String, usize>,
+}
+
+impl<'a> ParamWalker<'a> {
+    fn text(&self, span: Span) -> &'a str {
+        let start = span.start as usize;
+        let end = (span.end as usize).min(self.source.len());
+        self.source.get(start..end).unwrap_or("")
+    }
+
+    fn add_query(&mut self, name: &str, verb: &str, endpoint: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        let key = format!("{name}\u{0}{verb}\u{0}{}", endpoint_path(endpoint));
+        if let Some(index) = self.query_index.get(&key).copied() {
+            self.query[index].occurrences += 1;
+            return;
+        }
+        self.query_index.insert(key, self.query.len());
+        self.query.push(ParamCandidate {
+            name: name.to_string(),
+            param_type: "query",
+            source_url: self.source_url.to_string(),
+            method: verb.to_string(),
+            endpoint: endpoint.to_string(),
+            body_shape: String::new(),
+            content_type: String::new(),
+            bound: !endpoint.is_empty(),
+            value_kind: kind_from_name(name),
+            occurrences: 1,
+        });
+    }
+
+    fn add_body(
+        &mut self,
+        name: &str,
+        verb: &str,
+        endpoint: &str,
+        shape: &str,
+        content_type: &str,
+    ) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        let key = format!("{name}\u{0}{verb}\u{0}{}", endpoint_path(endpoint));
+        if let Some(index) = self.body_index.get(&key).copied() {
+            self.body[index].occurrences += 1;
+            return;
+        }
+        self.body_index.insert(key, self.body.len());
+        self.body.push(ParamCandidate {
+            name: name.to_string(),
+            param_type: "body_json",
+            source_url: self.source_url.to_string(),
+            method: verb.to_string(),
+            endpoint: endpoint.to_string(),
+            body_shape: shape.to_string(),
+            content_type: content_type.to_string(),
+            bound: !endpoint.is_empty(),
+            value_kind: kind_from_name(name),
+            occurrences: 1,
+        });
+    }
+}
+
+impl<'a> Visit<'a> for ParamWalker<'a> {
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        let callee = self.text(it.callee.span()).to_string();
+        if is_request_call(&callee) {
+            self.bind_call(&callee, it);
+        }
+        walk::walk_call_expression(self, it);
+    }
+}
+
+impl<'a> ParamWalker<'a> {
+    fn bind_call(&mut self, callee: &str, call: &CallExpression<'a>) {
+        let endpoint = call
+            .arguments
+            .iter()
+            .find_map(|argument| stringy(self, argument))
+            .unwrap_or_default();
+        let lower = callee.to_lowercase();
+
+        // The options object: an object literal carrying a RequestInit key.
+        let options = call
+            .arguments
+            .iter()
+            .filter_map(|argument| match argument {
+                Argument::ObjectExpression(object) => Some(object),
+                _ => None,
+            })
+            .find(|object| is_options_object(self, object));
+
+        let mut verb = verb_from_callee(&lower);
+        if verb.is_empty() {
+            if let Some(options) = options {
+                verb = property_string(self, options, "method")
+                    .unwrap_or_else(|| "GET".to_string())
+                    .to_uppercase();
+            }
+        }
+        if verb.is_empty() {
+            verb = "GET".to_string();
+        }
+
+        let content_type = call
+            .arguments
+            .iter()
+            .filter_map(|argument| match argument {
+                Argument::ObjectExpression(object) => Some(object),
+                _ => None,
+            })
+            .find_map(|object| headers_content_type(self, object))
+            .unwrap_or_default();
+
+        for name in query_keys_in_url(&endpoint) {
+            self.add_query(&name, &verb, &endpoint);
+        }
+        if let Some(options) = options {
+            if let Some(params) = property_object(self, options, "params") {
+                for key in object_keys(self, params) {
+                    self.add_query(&key, &verb, &endpoint);
+                }
+            }
+        }
+
+        if let Some(options) = options {
+            if let Some(body) = property_expression(self, options, "body") {
+                let keys = body_keys(self, body);
+                let shape = body_shape(self, body, 0);
+                for key in keys {
+                    self.add_body(&key, &verb, &endpoint, &shape, &content_type);
+                }
+            }
+        }
+
+        // An object argument that is not the options object is the body:
+        // `axios.post(url, data)`.
+        for argument in &call.arguments {
+            let Argument::ObjectExpression(object) = argument else {
+                continue;
+            };
+            if options.is_some_and(|options| std::ptr::eq(options, object)) {
+                continue;
+            }
+            if is_options_object(self, object) {
+                continue;
+            }
+            let shape = object_shape(self, object, 0);
+            for key in object_keys(self, object) {
+                self.add_body(&key, &verb, &endpoint, &shape, &content_type);
+            }
+        }
+    }
+}
+
+fn verb_from_callee(lower: &str) -> String {
+    let segment = lower.rsplit('.').next().unwrap_or(lower);
+    match segment {
+        "get" => "GET",
+        "post" => "POST",
+        "put" => "PUT",
+        "patch" => "PATCH",
+        "delete" => "DELETE",
+        "head" => "HEAD",
+        _ => "",
+    }
+    .to_string()
+}
+
+fn stringy<'a>(walker: &ParamWalker<'a>, argument: &Argument<'a>) -> Option<String> {
+    match argument {
+        Argument::StringLiteral(literal) => Some(
+            walker
+                .text(literal.span)
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_string(),
+        ),
+        Argument::TemplateLiteral(template) => {
+            Some(walker.text(template.span).trim_matches('`').to_string())
+        }
+        _ => None,
+    }
+}
+
+fn is_options_object<'a>(walker: &ParamWalker<'a>, object: &ObjectExpression<'a>) -> bool {
+    object_keys(walker, object)
+        .iter()
+        .any(|key| REQUEST_INIT_KEYS.contains(&key.to_lowercase().as_str()))
+}
+
+fn object_keys<'a>(walker: &ParamWalker<'a>, object: &ObjectExpression<'a>) -> Vec<String> {
+    let mut out = Vec::new();
+    for property in &object.properties {
+        let ObjectPropertyKind::ObjectProperty(property) = property else {
+            continue;
+        };
+        match &property.key {
+            PropertyKey::StaticIdentifier(identifier) => {
+                out.push(walker.text(identifier.span).to_string())
+            }
+            PropertyKey::StringLiteral(literal) => out.push(
+                walker
+                    .text(literal.span)
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .to_string(),
+            ),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn property_expression<'a, 'b>(
+    walker: &ParamWalker<'a>,
+    object: &'b ObjectExpression<'a>,
+    wanted: &str,
+) -> Option<&'b Expression<'a>> {
+    for property in &object.properties {
+        let ObjectPropertyKind::ObjectProperty(property) = property else {
+            continue;
+        };
+        let key = match &property.key {
+            PropertyKey::StaticIdentifier(identifier) => walker.text(identifier.span).to_string(),
+            PropertyKey::StringLiteral(literal) => walker
+                .text(literal.span)
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_string(),
+            _ => continue,
+        };
+        if key.eq_ignore_ascii_case(wanted) {
+            return Some(&property.value);
+        }
+    }
+    None
+}
+
+fn property_string<'a>(
+    walker: &ParamWalker<'a>,
+    object: &ObjectExpression<'a>,
+    wanted: &str,
+) -> Option<String> {
+    match property_expression(walker, object, wanted)? {
+        Expression::StringLiteral(literal) => Some(
+            walker
+                .text(literal.span)
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_string(),
+        ),
+        _ => None,
+    }
+}
+
+fn property_object<'a, 'b>(
+    walker: &ParamWalker<'a>,
+    object: &'b ObjectExpression<'a>,
+    wanted: &str,
+) -> Option<&'b ObjectExpression<'a>> {
+    match property_expression(walker, object, wanted)? {
+        Expression::ObjectExpression(inner) => Some(inner),
+        _ => None,
+    }
+}
+
+fn headers_content_type<'a>(
+    walker: &ParamWalker<'a>,
+    object: &ObjectExpression<'a>,
+) -> Option<String> {
+    let headers = property_object(walker, object, "headers")?;
+    for property in &headers.properties {
+        let ObjectPropertyKind::ObjectProperty(property) = property else {
+            continue;
+        };
+        let key = match &property.key {
+            PropertyKey::StaticIdentifier(identifier) => walker.text(identifier.span).to_string(),
+            PropertyKey::StringLiteral(literal) => walker
+                .text(literal.span)
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_string(),
+            _ => continue,
+        };
+        if !key.eq_ignore_ascii_case("content-type") {
+            continue;
+        }
+        if let Expression::StringLiteral(literal) = &property.value {
+            return Some(
+                walker
+                    .text(literal.span)
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .to_string(),
+            );
+        }
+    }
+    None
+}
+
+/// The keys of a request body: an object literal, or `JSON.stringify({...})`.
+fn body_keys<'a>(walker: &ParamWalker<'a>, expression: &Expression<'a>) -> Vec<String> {
+    match expression {
+        Expression::ObjectExpression(object) => object_keys(walker, object),
+        Expression::CallExpression(call) => {
+            let callee = walker.text(call.callee.span()).to_lowercase();
+            if !callee.ends_with("json.stringify") && !callee.ends_with("json.parse") {
+                return Vec::new();
+            }
+            match call.arguments.first() {
+                Some(Argument::ObjectExpression(object)) => object_keys(walker, object),
+                Some(Argument::StringLiteral(literal)) => {
+                    let text = walker
+                        .text(literal.span)
+                        .trim_matches('"')
+                        .trim_matches('\'');
+                    // A stringified body is a JSON string inside the source; read its
+                    // top-level keys without requiring the escapes to be decoded.
+                    let mut keys = Vec::new();
+                    let mut chars = text.chars().peekable();
+                    let mut in_string = false;
+                    let mut current = String::new();
+                    let mut depth = 0i32;
+                    while let Some(ch) = chars.next() {
+                        match ch {
+                            '\\' => {
+                                chars.next();
+                            }
+                            '"' => {
+                                if in_string && depth == 1 {
+                                    let mut lookahead = chars.clone().peekable();
+                                    while lookahead.peek().is_some_and(|c| c.is_whitespace()) {
+                                        lookahead.next();
+                                    }
+                                    if lookahead.peek() == Some(&':') {
+                                        keys.push(std::mem::take(&mut current));
+                                    }
+                                }
+                                in_string = !in_string;
+                                if in_string {
+                                    current.clear();
+                                }
+                            }
+                            '{' | '[' => depth += 1,
+                            '}' | ']' => depth -= 1,
+                            other => {
+                                if in_string && depth == 1 {
+                                    current.push(other);
+                                }
+                            }
+                        }
+                    }
+                    keys
+                }
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The shape a body carries: `{name:string,id:int}` style, nested for objects.
+fn body_shape(walker: &ParamWalker<'_>, expression: &Expression<'_>, depth: usize) -> String {
+    if depth > 2 {
+        return String::new();
+    }
+    let object = match expression {
+        Expression::ObjectExpression(object) => object,
+        Expression::CallExpression(call) => {
+            let callee = walker.text(call.callee.span()).to_lowercase();
+            if !callee.ends_with("json.stringify") {
+                return String::new();
+            }
+            match call.arguments.first() {
+                Some(Argument::ObjectExpression(object)) => object,
+                _ => return String::new(),
+            }
+        }
+        _ => return String::new(),
+    };
+    object_shape(walker, object, depth)
+}
+
+fn object_shape(walker: &ParamWalker<'_>, object: &ObjectExpression<'_>, depth: usize) -> String {
+    if depth > 2 {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    for property in &object.properties {
+        let ObjectPropertyKind::ObjectProperty(property) = property else {
+            continue;
+        };
+        let key = match &property.key {
+            PropertyKey::StaticIdentifier(identifier) => walker.text(identifier.span).to_string(),
+            PropertyKey::StringLiteral(literal) => walker
+                .text(literal.span)
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_string(),
+            _ => continue,
+        };
+        let kind = match &property.value {
+            Expression::ObjectExpression(inner) => object_shape(walker, inner, depth + 1),
+            Expression::ArrayExpression(_) => "array".to_string(),
+            Expression::NumericLiteral(_) => "number".to_string(),
+            Expression::BooleanLiteral(_) => "bool".to_string(),
+            Expression::NullLiteral(_) => "null".to_string(),
+            _ => "string".to_string(),
+        };
+        parts.push(format!("{key}:{kind}"));
+    }
+    format!("{{{}}}", parts.join(","))
+}
+
+/// The query names a URL literal carries.
+pub fn query_keys_in_url(endpoint: &str) -> Vec<String> {
+    let Some((_, query)) = endpoint.split_once('?') else {
+        return Vec::new();
+    };
+    let query = query.split('#').next().unwrap_or(query);
+    query
+        .split('&')
+        .filter_map(|pair| {
+            let name = pair.split('=').next().unwrap_or("");
+            if name.is_empty() {
+                None
+            } else {
+                Some(name.to_string())
+            }
+        })
+        .collect()
+}
+
+/// The placeholder kind a name implies.
+///
+/// Ported from `KindFromPlaceholderName`. It is a guess by design: the verifier hydrates a
+/// path template with a value of this kind, and a wrong guess produces a miss, not a false
+/// finding.
+pub fn kind_from_name(name: &str) -> &'static str {
+    let name = name.to_lowercase();
+    if name.contains("uuid") || name.contains("guid") || contains_uuid(&name) {
+        return "uuid";
+    }
+    if name.contains("hash")
+        || name.contains("sha")
+        || name.contains("md5")
+        || name.contains("digest")
+    {
+        return "hash";
+    }
+    if name == "date"
+        || name == "time"
+        || name == "timestamp"
+        || name == "ts"
+        || name.ends_with("_date")
+        || name.ends_with("_time")
+        || name.ends_with("_ts")
+        || (name.ends_with("at")
+            && (name.contains("creat") || name.contains("updat") || name.contains("expir")))
+    {
+        return "date";
+    }
+    if name.contains("email") || name.contains("mail") {
+        return "email";
+    }
+    if name.contains("token") || name.contains("key") || name.contains("secret") {
+        return "token";
+    }
+    if name.contains("id")
+        || name.contains("num")
+        || name.contains("count")
+        || name.contains("page")
+        || name.contains("limit")
+        || name.contains("size")
+    {
+        return "int";
+    }
+    "slug"
+}
+
+/// `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` anywhere in the name.
+fn contains_uuid(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let mut index = 0;
+    while index + 36 <= bytes.len() {
+        let candidate = &bytes[index..index + 36];
+        let shaped = candidate.iter().enumerate().all(|(offset, byte)| {
+            if matches!(offset, 8 | 13 | 18 | 23) {
+                *byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        });
+        if shaped {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// The endpoint without its query, so `id` in `/users?x=1` and `/users` share a key.
+fn endpoint_path(endpoint: &str) -> &str {
+    endpoint.split('?').next().unwrap_or(endpoint)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn by_name(params: &[ParamCandidate], kind: &str, name: &str) -> Option<ParamCandidate> {
+        params
+            .iter()
+            .find(|param| param.param_type == kind && param.name == name)
+            .cloned()
+    }
+
+    /// Transcribed from `TestASTParamsTellTheOptionsFromTheBody`.
+    #[test]
+    fn the_options_object_is_not_the_body() {
+        let js = r#"
+            fetch("/api/v1/orders?status=open&page=2", {
+                method: "POST",
+                headers: { "X-Auth": "x", "Content-Type": "application/json" },
+                credentials: "include",
+                body: JSON.stringify({ orderId: 1, customer_ref: 2, profile: { name: "n" } })
+            });
+            axios.post("/api/v1/items", { item_name: "widget" }, { headers: { "X-Auth": "x" } });
+        "#;
+        let params = extract(js, "https://example.com/app.js");
+
+        for unwanted in ["headers", "method", "credentials", "body"] {
+            assert!(
+                by_name(&params, "body_json", unwanted).is_none(),
+                "{unwanted} is a request option, not a body parameter: {params:?}"
+            );
+        }
+        for wanted in ["orderId", "customer_ref", "profile", "item_name"] {
+            assert!(
+                by_name(&params, "body_json", wanted).is_some(),
+                "body parameter {wanted} missed: {params:?}"
+            );
+        }
+
+        let customer = by_name(&params, "body_json", "customer_ref").expect("customer_ref");
+        assert_eq!(customer.method, "POST", "the options say so");
+        assert!(customer.endpoint.starts_with("/api/v1/orders"));
+
+        let item = by_name(&params, "body_json", "item_name").expect("item_name");
+        assert_eq!(item.method, "POST", "the callee says so");
+        assert!(item.endpoint.starts_with("/api/v1/items"));
+
+        for name in ["status", "page"] {
+            let param = by_name(&params, "query", name).expect(name);
+            assert_eq!(param.method, "POST");
+            assert!(param.endpoint.starts_with("/api/v1/orders"));
+        }
+    }
+
+    /// Transcribed from `TestASTUnboundQueryPassIsGated`.
+    #[test]
+    fn the_unbound_query_pass_is_gated_on_a_bound_query() {
+        let params = extract(
+            r#"fetch("/api?bound=1"); const noise = "?noise=2";"#,
+            "https://app.example.com/app.js",
+        );
+        let names: Vec<&str> = params
+            .iter()
+            .filter(|param| param.param_type == "query")
+            .map(|param| param.name.as_str())
+            .collect();
+        assert!(
+            names.contains(&"bound"),
+            "the bound query was lost: {names:?}"
+        );
+        assert!(
+            !names.contains(&"noise"),
+            "the global pass ran although a bound query existed: {names:?}"
+        );
+    }
+
+    #[test]
+    fn a_content_type_decides_the_body_encoding() {
+        let js = r#"fetch("/api/x", { method: "PUT", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: "a=1" });"#;
+        let params = extract(js, "https://a.test/app.js");
+        let _ = params;
+        // The body is a string, so no keys are claimed; the content type is still read for
+        // the calls that do carry an object body.
+        let js = r#"fetch("/api/x", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ a: 1 }) });"#;
+        let params = extract(js, "https://a.test/app.js");
+        let param = by_name(&params, "body_json", "a").expect("a");
+        assert_eq!(param.content_type, "application/json");
+        assert_eq!(param.body_shape, "{a:number}");
+    }
+
+    #[test]
+    fn a_placeholder_name_implies_a_value_kind() {
+        assert_eq!(kind_from_name("userId"), "int");
+        assert_eq!(kind_from_name("email"), "email");
+        assert_eq!(kind_from_name("session_token"), "token");
+        assert_eq!(kind_from_name("request_id"), "int");
+        assert_eq!(kind_from_name("name"), "slug");
+        assert_eq!(
+            kind_from_name("550e8400-e29b-41d4-a716-446655440000"),
+            "uuid"
+        );
+    }
+}

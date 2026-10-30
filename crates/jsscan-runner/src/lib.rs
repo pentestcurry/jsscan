@@ -54,6 +54,8 @@ pub struct ScanReport {
     pub urls: usize,
     /// Unverified route candidates extracted from JavaScript.
     pub routes: usize,
+    /// Query and body parameters bound to requests in JavaScript.
+    pub params: usize,
     pub evidence: usize,
     pub authdiff: usize,
     /// Verdicts written by the opt-in verification stage.
@@ -418,6 +420,7 @@ where
     let mut secrets = 0usize;
     let mut urls = 0usize;
     let mut route_rows = 0usize;
+    let mut param_rows = 0usize;
     // The crawl's own host set: an absolute URL naming another host is a URL the
     // application mentions, not one of its routes.
     let scope_hosts: Vec<String> = seeds
@@ -479,6 +482,7 @@ where
                 // Routes the application names in its own code, stored unverified: the
                 // server confirms them, the bundle only declares them.
                 route_rows += crate::routes::store_routes(store, scan_id, url, &body, &scope_hosts);
+                param_rows += crate::params::store_params(store, scan_id, url, &body);
             }
         },
     );
@@ -710,6 +714,7 @@ where
     report.authdiff = authdiff_rows;
     report.urls = urls;
     report.routes = route_rows;
+    report.params = param_rows;
     report.nuclei = nuclei_rows;
 
     // Bodies are re-fetched? No: the loop discards them after extracting links, so the
@@ -1077,6 +1082,7 @@ pub mod enumerate;
 pub mod hub;
 pub mod live;
 pub mod nuclei;
+pub mod params;
 pub mod routes;
 pub mod supervisor;
 pub mod verify;
@@ -1823,6 +1829,54 @@ mod tests {
         assert_eq!(route.kind, "route");
         assert!(route.unverified, "a bundle declares; the server confirms");
         assert_eq!(route.discovered_from, "https://a.test/app.js");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_bundle_body_key_reaches_the_parameters_table_bound_to_its_call() {
+        let (store, path) = temp_store("params");
+        let options = ScanOptions {
+            domain: "a.test".to_string(),
+            max_requests: 5,
+            enumerate: false,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+        };
+        let seeds = vec!["https://a.test/app.js".to_string()];
+
+        let report = run_scan(&store, "scan-params", &options, &seeds, |url| {
+            let body = if url.ends_with("app.js") {
+                br#"fetch("/api/v1/orders?status=open", { method: "POST", body: JSON.stringify({ orderId: 1 }) });"#.to_vec()
+            } else {
+                b"<html>nothing here</html>".to_vec()
+            };
+            Ok(Fetched {
+                status: 200,
+                headers: jsscan_crawl::http1::Head {
+                    status: 200,
+                    headers: vec![("content-type".to_string(), "text/html".to_string())],
+                },
+                body,
+                body_hash: "hash".to_string(),
+            })
+        })
+        .expect("scan");
+
+        assert_eq!(report.params, 2, "one query and one body parameter");
+        let rows = jsscan_store::read_scan::load_params(&store, "scan-params").expect("params");
+        let query = rows
+            .iter()
+            .find(|row| row.param_name == "status")
+            .expect("query row");
+        assert_eq!(query.param_type, "query");
+        assert_eq!(query.http_method, "POST");
+        let body = rows
+            .iter()
+            .find(|row| row.param_name == "orderId")
+            .expect("body row");
+        assert_eq!(body.param_type, "body_json");
+        assert!(body.bound);
 
         let _ = std::fs::remove_file(&path);
     }

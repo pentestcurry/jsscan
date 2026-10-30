@@ -1963,6 +1963,30 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 34 — parameter binding (2026-10-29)
+
+The scan now stores the parameters a bundle's requests carry, bound to the call that names
+them. Ported from the binder half of `internal/crawl/ast.go`, and the two Go tests were
+transcribed rather than paraphrased — both passed on the first run, which is the strongest
+evidence available offline that the tree walk agrees with jsluice on the cases that matter.
+
+Three behaviours the regex pass could not have:
+
+- **The options object is not the body.** `headers`, `method`, `credentials` and `body` stop
+  being reported as body parameters, because the binder identifies the RequestInit object and
+  reads its keys as options while the `body` value's keys become parameters.
+- **The verb comes from the callee or the options.** `axios.post` says POST; `fetch` with
+  `method: "POST"` says POST even though the callee does not.
+- **The unbound pass is gated.** It runs only when the file produced no bound query at all,
+  because minified one-letter variables otherwise dominate the list. A one-character name is
+  dropped only when its value is a concatenation (`"?r="+e`); `?q=dsf` is a real parameter.
+
+`value_kind` is a guess by design: the verifier hydrates a path template with a value of that
+kind, and a wrong guess produces a miss rather than a false finding.
+
+**Still missing from this stage:** GraphQL parameter extraction, path parameters from route
+templates, and the webpack/Vite chunk enqueue.
+
 ## Wave 33 — routes from the application's own code (2026-10-29)
 
 The scan now stores route candidates: every JavaScript body the crawl fetches is parsed for

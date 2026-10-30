@@ -16,6 +16,7 @@
 //! walkable on this toolchain, which is the dependency risk worth retiring first.
 
 pub mod calls;
+pub mod params;
 pub mod routes;
 pub mod walk;
 

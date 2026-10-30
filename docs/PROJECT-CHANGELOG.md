@@ -4679,6 +4679,16 @@ machine's DNS. TTL, CNAME chains, the port sweep, TLS validity and tech hints ar
 rather than guessed: they need a DNS client that reports record data and a certificate
 verifier.
 
+### 3.146 Rust cutover, wave 34: parameter binding (2026-10-29)
+
+A Rust scan now stores the parameters its bundles send, bound to the call that names them:
+query keys from the URL and from an axios `params` object, body keys from the request body
+told apart from the options object, the verb from the callee or the options, and the
+Content-Type when the call states one. The unbound pass is gated on a file with no bound
+query, so minified one-letter variables do not dominate the list. Go's two binding tests were
+transcribed and pass unchanged.
+
+
 ### 3.145 Rust cutover, wave 33: routes from the application's own code (2026-10-29)
 
 The scan stores route candidates from every JavaScript body it fetches, including Next.js
