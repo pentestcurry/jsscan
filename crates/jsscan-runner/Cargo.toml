@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+sha2.workspace = true
 jsscan-signals = { path = "../jsscan-signals" }
 jsscan-jsparse = { path = "../jsscan-jsparse" }
 anyhow.workspace = true

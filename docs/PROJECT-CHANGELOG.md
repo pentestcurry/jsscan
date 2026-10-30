@@ -4679,6 +4679,14 @@ machine's DNS. TTL, CNAME chains, the port sweep, TLS validity and tech hints ar
 rather than guessed: they need a DNS client that reports record data and a certificate
 verifier.
 
+### 3.156 Rust cutover, wave 44: the archived-bundle pass (2026-10-29)
+
+An opted-in scan now asks the public archive for the bundles the site used to serve, fetches a
+bounded number of captures, and analyses them like any other code: URL row, secrets,
+parameters, routes, body-shape findings. The option travels with the scan and survives a
+resume. Rows are sourced `wayback-archive` so a capture is never mistaken for a live page.
+
+
 ### 3.155 Rust cutover, wave 43: inline scripts on a page (2026-10-29)
 
 Inline script blocks are now read for routes, parameters and module bindings, attributed to the

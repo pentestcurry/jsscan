@@ -43,6 +43,9 @@ pub struct ScanOptions {
     /// The second identity. Empty means the default comparison, authenticated against
     /// anonymous.
     pub second_headers: Vec<(String, String)>,
+    /// Ask the public archive for the bundles this domain used to serve. Off unless the
+    /// scan opted in.
+    pub archived_bundles: bool,
 }
 
 /// The result of running one scan.
@@ -66,6 +69,8 @@ pub struct ScanReport {
     pub source_names: usize,
     /// Lazy chunks fetched after the crawl.
     pub chunks: usize,
+    /// Archived bundle captures analysed (only when the scan opted in).
+    pub archived: usize,
     pub evidence: usize,
     pub authdiff: usize,
     /// Verdicts written by the opt-in verification stage.
@@ -824,6 +829,32 @@ where
         0
     };
 
+    // The archived bundles, only when the scan opted in: the archive kept code the site
+    // removed, and a removed bundle is where a stale key still lives.
+    let archived_bundles = if options.archived_bundles
+        && !cancel.load(std::sync::atomic::Ordering::Relaxed)
+        && !options.domain.is_empty()
+    {
+        let mut get = |url: &str, headers: &[(String, String)]| -> Result<(u16, Vec<u8>), String> {
+            match fetch(url, headers) {
+                Ok(fetched) => Ok((fetched.status, fetched.body)),
+                Err(error) => Err(error.to_string()),
+            }
+        };
+        let run = archive_stage::run(store, scan_id, &options.domain, &mut get);
+        urls += run.urls;
+        secrets += run.secrets;
+        finding_rows += run.findings;
+        route_rows += run.routes;
+        param_rows += run.params;
+        for warning in &run.warnings {
+            eprintln!("archive: {warning}");
+        }
+        run.bundles
+    } else {
+        0
+    };
+
     // The config-path probe runs after the crawl: nothing links to these files, so the
     // crawl cannot reach them, and the responses are analysed exactly like a fetched page.
     // Only a 200 is recorded — a 404 on `/.env` is not a finding.
@@ -874,6 +905,7 @@ where
     report.probes = probe_requests;
     report.source_names = source_names;
     report.chunks = chunk_requests;
+    report.archived = archived_bundles;
 
     // The one-hop export→import bindings the crawl resolved. They are facts the modules
     // stated, so they persist even when the run stopped early and the crawl is partial.
@@ -1260,6 +1292,7 @@ pub fn scan_and_store(store: &Store, scan_id: &str, url: &str, body: &[u8]) -> u
     written
 }
 
+pub mod archive_stage;
 pub mod chunk_stage;
 pub mod config_stage;
 /// A tiny result alias so this crate does not pull in a dependency for one type.
@@ -1355,6 +1388,7 @@ mod tests {
             enumerate: false,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
+            archived_bundles: false,
         };
         let seeds = vec!["https://a.test/app.js".to_string()];
 
@@ -1402,6 +1436,7 @@ mod tests {
             enumerate: false,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
+            archived_bundles: false,
         };
 
         let report = run_scan(
@@ -1463,6 +1498,7 @@ mod tests {
             enumerate: false,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
+            archived_bundles: false,
         };
 
         let report = run_scan(
@@ -1517,6 +1553,7 @@ mod tests {
             enumerate: false,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
+            archived_bundles: false,
         };
         let requested = std::cell::RefCell::new(Vec::new());
 
@@ -1569,6 +1606,7 @@ mod tests {
             enumerate: false,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
+            archived_bundles: false,
         };
         let requested = std::cell::RefCell::new(Vec::new());
 
@@ -1629,6 +1667,7 @@ mod tests {
             enumerate: false,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
+            archived_bundles: false,
         };
 
         let requested = std::cell::RefCell::new(Vec::new());
@@ -1691,6 +1730,7 @@ mod tests {
             enumerate: false,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
+            archived_bundles: false,
         };
 
         let result = run_scan(
@@ -1731,6 +1771,7 @@ mod tests {
             enumerate: true,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
+            archived_bundles: false,
         };
         let requested = std::cell::RefCell::new(Vec::new());
 
@@ -1814,6 +1855,7 @@ mod tests {
             enumerate: false,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
+            archived_bundles: false,
         };
         let spec = br#"{"openapi":"3.0.0","info":{"title":"API","version":"1"},
             "paths":{"/v1/items":{"get":{"summary":"List"}}}}"#;
@@ -1923,6 +1965,7 @@ mod tests {
             enumerate: false,
             auth_headers: vec![("authorization".to_string(), "Bearer t".to_string())],
             second_headers: Vec::new(),
+            archived_bundles: false,
         };
 
         let report = run_scan(
@@ -1986,6 +2029,7 @@ mod tests {
             enumerate: false,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
+            archived_bundles: false,
         };
         let seeds = vec!["https://a.test/app.js".to_string()];
 
@@ -2029,6 +2073,7 @@ mod tests {
             enumerate: false,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
+            archived_bundles: false,
         };
         let seeds = vec!["https://a.test/app.js".to_string()];
 
@@ -2077,6 +2122,7 @@ mod tests {
             enumerate: false,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
+            archived_bundles: false,
         };
         let seeds = vec!["https://a.test/".to_string()];
 
@@ -2115,6 +2161,7 @@ mod tests {
             enumerate: false,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
+            archived_bundles: false,
         };
         let seeds = vec!["https://a.test/".to_string()];
 
@@ -2162,6 +2209,7 @@ mod tests {
             enumerate: false,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
+            archived_bundles: false,
         };
         let seeds = vec![
             "https://a.test/src/auth.js".to_string(),
@@ -2207,6 +2255,7 @@ mod tests {
             enumerate: false,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
+            archived_bundles: false,
         };
         let seeds = vec!["https://a.test/app.js".to_string()];
         let map = br#"{
@@ -2268,6 +2317,7 @@ mod tests {
             enumerate: false,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
+            archived_bundles: false,
         };
         let seeds = vec!["https://a.test/app.js".to_string()];
 
@@ -2310,6 +2360,7 @@ mod tests {
             enumerate: false,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
+            archived_bundles: false,
         };
         let seeds = vec!["https://a.test/".to_string()];
 
@@ -2338,6 +2389,74 @@ mod tests {
             .find(|row| row.url == "/api/inline")
             .expect("route row");
         assert_eq!(route.discovered_from, "https://a.test/");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_archive_pass_runs_only_when_the_scan_opts_in() {
+        let (store, path) = temp_store("archive");
+        let seeds = vec!["https://a.test/".to_string()];
+        let listing = br#"[["timestamp","original","mimetype","digest"],["20240101000000","https://a.test/old.js","application/javascript","D1"]]"#;
+
+        // Off: the CDX endpoint is never asked.
+        let quiet = ScanOptions {
+            domain: "a.test".to_string(),
+            max_requests: 5,
+            enumerate: false,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+            archived_bundles: false,
+        };
+        let report = run_scan(&store, "scan-quiet", &quiet, &seeds, |_url| {
+            Ok(Fetched {
+                status: 200,
+                headers: jsscan_crawl::http1::Head {
+                    status: 200,
+                    headers: vec![("content-type".to_string(), "text/html".to_string())],
+                },
+                body: b"<html>hi</html>".to_vec(),
+                body_hash: "h".to_string(),
+            })
+        })
+        .expect("scan");
+        assert_eq!(report.archived, 0);
+
+        // On: the capture is fetched, stored and analysed.
+        let opted_in = ScanOptions {
+            domain: "a.test".to_string(),
+            max_requests: 5,
+            enumerate: false,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+            archived_bundles: true,
+        };
+        let report = run_scan(&store, "scan-archive", &opted_in, &seeds, |url| {
+            let (status, body): (u16, Vec<u8>) = if url.contains("cdx") {
+                (200, listing.to_vec())
+            } else if url.contains("old.js") {
+                (200, br#"fetch("/api/retired");"#.to_vec())
+            } else {
+                (200, b"<html>hi</html>".to_vec())
+            };
+            Ok(Fetched {
+                status,
+                headers: jsscan_crawl::http1::Head {
+                    status,
+                    headers: vec![("content-type".to_string(), "text/html".to_string())],
+                },
+                body,
+                body_hash: "h".to_string(),
+            })
+        })
+        .expect("scan");
+
+        assert_eq!(report.archived, 1);
+        let rows = jsscan_store::read_urls::load_urls(&store, "scan-archive").expect("urls");
+        assert!(rows
+            .iter()
+            .any(|row| row.url == "https://a.test/old.js" && row.source == "wayback-archive"));
+        assert!(rows.iter().any(|row| row.url == "/api/retired"));
 
         let _ = std::fs::remove_file(&path);
     }

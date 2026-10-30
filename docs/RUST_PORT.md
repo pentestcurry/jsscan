@@ -1963,6 +1963,21 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 44 — the archived-bundle pass (2026-10-29)
+
+When a scan opts in, the public archive is asked for the bundles the site used to serve. The
+captures are fetched and analysed like any other code: URL row sourced `wayback-archive`,
+secrets, parameters, routes, and the body-shape findings. A removed bundle is where a stale key
+and a retired endpoint still live, and it is the one source that cannot be reached from the
+live site.
+
+The option travels with the scan: `POST /api/scans` honours `archived_bundles`, and a resume
+follows the stored value rather than defaulting off. Bounded at 200 listed captures and 25
+fetched bodies per scan; a failed listing is a warning, not a failed scan.
+
+The row says `wayback-archive` as its source, so a capture is never mistaken for a live page,
+and carries the mimetype the CDX index stated plus the body's own SHA-256.
+
 ## Wave 43 — inline scripts on a page (2026-10-29)
 
 A page's inline `<script>` blocks are code the browser runs, and they often hold the

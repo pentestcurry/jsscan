@@ -250,6 +250,50 @@ fn collect_commoncrawl(opts: &CollectOptions, get: &mut Get<'_>) -> Collected {
     out
 }
 
+/// The archived-bundle **bodies**, not just their rows.
+///
+/// Ported from `CollectArchivedBundles`. The crawl pass analyses the code the archive kept,
+/// so it needs the bytes; the evidence tab only needs the rows and uses `collect` above.
+pub fn collect_archived_bodies(
+    domain: &str,
+    limit: usize,
+    max_bodies: usize,
+    get: &mut Get<'_>,
+) -> (Vec<(crate::archived::ArchivedItem, Vec<u8>)>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut bundles = Vec::new();
+    let limit = if limit == 0 { 200 } else { limit };
+    let max_bodies = if max_bodies == 0 { 25 } else { max_bodies };
+
+    let endpoint = format!(
+        "{WAYBACK_CDX}?url={}%2F*&output=json&fl=timestamp%2Coriginal%2Cmimetype%2Cdigest&collapse=digest&filter=statuscode%3A200&filter=mimetype%3A%28javascript%7Cjson%29&limit={limit}",
+        domain.trim()
+    );
+    let body = match get(&endpoint, &[("accept".into(), "application/json".into())]) {
+        Ok((200, body)) => body,
+        Ok((status, _)) => {
+            warnings.push(format!("archived: cdx HTTP {status}"));
+            return (bundles, warnings);
+        }
+        Err(error) => {
+            warnings.push(format!("archived: cdx: {error}"));
+            return (bundles, warnings);
+        }
+    };
+    let list = list_archived(limit, &body);
+    warnings.extend(list.warnings);
+
+    for item in list.items.iter().take(max_bodies) {
+        let url = item.replay_url();
+        match get(&url, &[("user-agent".into(), ARCHIVE_USER_AGENT.into())]) {
+            Ok((200, body)) => bundles.push((item.clone(), body)),
+            Ok((status, _)) => warnings.push(format!("archived {}: HTTP {status}", item.original)),
+            Err(error) => warnings.push(format!("archived {}: {error}", item.original)),
+        }
+    }
+    (bundles, warnings)
+}
+
 /// The opt-in archived-bundle pass: list the captures, then fetch a bounded number.
 fn collect_archived(opts: &CollectOptions, get: &mut Get<'_>) -> Collected {
     let mut out = Collected::default();

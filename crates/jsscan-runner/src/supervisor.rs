@@ -269,6 +269,7 @@ mod tests {
                 enumerate: false,
                 auth_headers: Vec::new(),
                 second_headers: Vec::new(),
+                archived_bundles: false,
             },
             seeds: vec!["https://a.test/".to_string()],
         }));

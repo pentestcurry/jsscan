@@ -973,6 +973,8 @@ impl App {
                 enumerate: std::env::var("JSSCAN_ENUM").is_ok(),
                 auth_headers: Vec::new(),
                 second_headers: Vec::new(),
+                // A resume of an opted-in scan keeps asking the archive.
+                archived_bundles: scan.options.archived_bundles,
             },
             seeds,
         };
@@ -1569,6 +1571,11 @@ impl App {
         if body["sources"].is_array() {
             payload["sources"] = body["sources"].clone();
         }
+        // The archive pass is opt-in; a request that asks for it is honoured, and the
+        // default stays off.
+        if body["archived_bundles"].is_boolean() {
+            payload["archived_bundles"] = body["archived_bundles"].clone();
+        }
         let options: jsscan_core::model::Options = match serde_json::from_value(payload) {
             Ok(options) => options,
             Err(error) => return Response::json(400, json!({ "error": error.to_string() })),
@@ -1588,6 +1595,7 @@ impl App {
                             enumerate: std::env::var("JSSCAN_ENUM").is_ok(),
                             auth_headers: Vec::new(),
                             second_headers: Vec::new(),
+                            archived_bundles: options.archived_bundles,
                             max_requests: std::env::var("JSSCAN_MAX_REQUESTS")
                                 .ok()
                                 .and_then(|value| value.parse().ok())
