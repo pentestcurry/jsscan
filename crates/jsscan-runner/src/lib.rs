@@ -496,7 +496,13 @@ where
             // written here rather than from the visits afterwards.
             root_fingerprints.observe(url, fetched);
             urls += store_url(store, scan_id, url, fetched);
-            secrets += scan_and_store(store, scan_id, url, &fetched.body);
+            if jsscan_crawl::wasm::is_wasm_body(&fetched.body) {
+                let wasm = wasm_stage::scan(store, scan_id, url, &fetched.body);
+                secrets += wasm.secrets;
+                route_rows += wasm.routes;
+            } else {
+                secrets += scan_and_store(store, scan_id, url, &fetched.body);
+            }
             // Passive: no extra request is issued, so this runs for every response.
             finding_rows += crate::signals_stage::store_signals(
                 store,
@@ -1240,6 +1246,7 @@ pub mod routes;
 pub mod signals_stage;
 pub mod supervisor;
 pub mod verify;
+pub mod wasm_stage;
 pub use hub::{Hub, Publisher, StreamEvent, Subscription};
 pub use supervisor::{Completion, Job, Queue};
 

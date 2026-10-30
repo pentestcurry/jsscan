@@ -328,6 +328,25 @@ fn value_appears_in_url(chunk: &str, value: &str) -> bool {
     false
 }
 
+/// Typed detectors only: no entropy family and no decoded tiers.
+///
+/// Ported from `ExtractTyped`. The caller is a surface where the generic family is noise —
+/// a WebAssembly string table, or a response header block, where every session id looks
+/// high-entropy — and where a real credential carries a provider prefix.
+pub fn extract_typed(body: &[u8], source_url: &str) -> Vec<Hit> {
+    let text = String::from_utf8_lossy(body);
+    let mut state = State::new(source_url);
+    for (index, line) in text.split('\n').enumerate() {
+        for chunk in chunks(line) {
+            // `skip_generic` is the typed-only switch; the floor is unused when it is set.
+            state.scan_chunk(chunk, index + 1, "", state.entropy_floor, "", true);
+        }
+    }
+    state.merge();
+    state.retag_supabase_service_role();
+    state.hits
+}
+
 /// Split a line into chunks the engine will scan.
 fn chunks(line: &str) -> Vec<&str> {
     if line.len() <= MAX_CHUNK {

@@ -4679,6 +4679,14 @@ machine's DNS. TTL, CNAME chains, the port sweep, TLS validity and tech hints ar
 rather than guessed: they need a DNS client that reports record data and a certificate
 verifier.
 
+### 3.154 Rust cutover, wave 42: WebAssembly string tables (2026-10-29)
+
+WASM modules are scanned through their printable string runs: endpoint paths become unverified
+route candidates, and provider-prefixed credentials are found by the typed detectors alone —
+the entropy family over binary strings is pure noise. Budgets are per module, 2,000 strings
+and 200 routes.
+
+
 ### 3.153 Rust cutover, wave 41: path parameters from route templates (2026-10-29)
 
 Route templates now yield `path` parameters with their containing template as the endpoint and

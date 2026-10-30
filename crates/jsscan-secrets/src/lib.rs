@@ -25,7 +25,7 @@ pub use b64::{base64_blob_pattern, decode_base64_text};
 pub use confidence::determine_confidence;
 pub use decode::{decode_chunk, DecodedBlob};
 pub use discipline::{no_verifier_reason, NO_VERIFIER};
-pub use engine::{extract, Hit};
+pub use engine::{extract, extract_typed, Hit};
 pub use entropy::{
     calculate_entropy, contains_common_word, entropy_ok, validate_high_entropy, CFG_ENTROPY_FLOOR,
     ENTROPY_THRESHOLD, ENTROPY_WORD_ESCAPE,

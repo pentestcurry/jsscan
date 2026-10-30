@@ -1963,6 +1963,24 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 42 — WebAssembly string tables (2026-10-29)
+
+A WASM module's data section is a string table: endpoint paths and, occasionally, a provider
+key. The text scanner cannot see them, so the printable runs are extracted and scanned, with
+the runs that look like an endpoint recorded as unverified route candidates.
+
+The typed detectors only — no entropy family. Over an arbitrary binary's strings the generic
+family is noise: every opcode run looks random, while a real key in wasm carries a provider
+prefix. That needed a new public entry point (`extract_typed`) because the engine had the
+switch internally and no way to ask for it.
+
+Budgets are per module: 2,000 strings read, 200 routes recorded. A bare file (`/app.wasm`) is
+not an endpoint, and the magic (`\0asm`) is the only marker — a content type would be a guess
+about a body we already have.
+
+**Divergence recorded:** Go enqueues the discovered route strings so the crawl fetches them.
+This records them as candidates; the verifier is what asks.
+
 ## Wave 41 — path parameters from route templates (2026-10-29)
 
 `/api/users/:id` and `/api/users/{id}` are now stored as `path` parameters, with the containing
