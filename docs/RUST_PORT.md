@@ -23,61 +23,95 @@ prerequisite, and it is not part of any phase.
 **No CI exists in this repo.** The plan mentions a CI job; there is none to extend. Gates run
 locally via `scripts/parity.sh` plus the four cargo commands below.
 
-## Phase status
+## Current status (2026-10-30)
 
-Measured against the tree on 2026-10-28, not against the plan. **Done** means the whole
-scope is ported; every other row names exactly what is missing, because a phase that
-compiles is not a phase that is finished.
+Measured on the tree, not against the plan. The wave log below is the history; this section is
+the state.
 
-| Phase | Scope | State |
+| Thing | Value |
+|---|---|
+| Go production lines | **44,977** (`cmd/` + `internal/`, tests excluded) |
+| Go test lines | 25,248 |
+| Rust lines | **57,029** across 25 crates (tests inline) |
+| Rust tests | **791** `#[test]`s |
+| API routes | **60 of 60 registered**. One mutation missing (`POST /api/scans/{id}/replay`); one route deferred on purpose (`/api/debug/goroutines`) |
+| Route gate | **33/34 value-identical, 0 differing**, 1 deferred. The "missing" line is export/report, which time out identically on both servers for the estate's largest scan |
+| Mutation gate | **15 requests, all value-identical** |
+| Sweep | `cargo fmt`, `clippy -D warnings`, `cargo test --workspace` all pass |
+
+### The scanner now does
+
+- **Crawl**: HTTP/1.1 client with pool, byte budget, frontier, robots, sitemaps, source maps,
+  lazy chunks, config paths, inline scripts, WASM string tables, archived bundles (opt-in).
+- **Read**: secrets (full engine), passive signals (headers, cookies, WAF, leaks, OpenAPI,
+  JWT), routes from JavaScript and Next.js manifests, bound query/body/path/GraphQL
+  parameters, one-hop module bindings, source-map original code and symbol names.
+- **Resolve and check**: enumeration over six passive sources, liveness with a resolver
+  parameter, auth-diff replay with placeholders, secret verification.
+- **Server**: the full read surface with value parity, the mutation surface except replay,
+  evidence collect/verify, render, the LAN module (reads and start), tools, exports, policy,
+  agent state, SSE and stream.
+
+### What remains
+
+Ordered by what a Rust-only deployment would miss first. Line counts are Go production lines.
+
+| Area | Go lines | Missing |
 |---|---|---|
-| 0 | Workspace, testtemp, parity harness | **done** |
-| 1 | Store | **read + write ported** (57 tests). Missing: agent/VDP/netvapt stores, persisted scheduling/frontier, triage dossier |
-| 2 | Secrets/policy/triage cores | **secrets and policy cores ported**; verification wired end to end (37 tests). Missing: triage dossier/record |
-| 3 | JS extraction (oxc) | **ported** (`jsscan-jsparse`); corpus parity not run |
-| 4 | Network primitives | **ported** (42 tests); no HTTP/2 client, chunked connection reuse still `#[ignore]`d |
-| 5 | Crawl | **core ported** (170 tests). Missing: config probe, GraphQL APQ, realtime WS, Next.js, worker scripts, wasm, route verification |
-| 6 | Enum/evidence/vdp/nuclei/auth/render | **enum (55), evidence parsers (45), nuclei (36) done**. Missing: VDP, auth, render |
-| 7 | Server | **16 of 56 API routes** plus a Rust-only `/api/version`; dashboard is a placeholder page. Missing: mutations, report/diff/export, SSE/events, agent/policy/VDP routes, `cmd/triage`, `cmd/enum` |
-| 8 | netvapt | **not started**; the `netprobe` helper exists and speaks JSONL |
-| 9 | Cutover | **not started** |
+| `live::Check` | ~1,281 | DNS, TLS and pinned-HTTP probe pipeline; takeover and wildcard verdicts are currently fed by simpler checks |
+| VDP live half | ~1,421 | dataset loader, lookup, path probe, security.txt, policy checks |
+| Crawl extras | ~250 | cross-host external-script pass; GraphQL introspection probe and its schema parameters |
+| Auth login | ~190 | form login, CSRF round-trip, token refresh (cookies and CSRF extraction are ported) |
+| Replay route | ~250 | handler + loopback-validated proxy client |
+| CLIs | 929 | `cmd/enum` (436), `cmd/triage` (493) |
+| Enum extras | ~570 | fabrication rules and the remaining source registry wiring |
+| Pi model listing | ~160 | provider model listing and ollama discovery |
+| Store differential | ~3,550 | platform functions no gate exercises yet; every read/write the gates touch matches |
+| Cutover | — | launch scripts still point at the Go binary; the Go tree is still the oracle |
 
-## Where it stands (measured)
-
-| Thing | Value | How measured |
-|---|---|---|
-| Go production lines | **44,977** | `internal/` + `cmd/`, `*_test.go` excluded |
-| Go including tests | 70,225 | same tree, every `.go` |
-| Rust production lines | **24,239** | every `.rs`, truncated at its first `#[cfg(test)]` |
-| Rust including inline tests | 33,061 | every `.rs` under `crates/` |
-| Rust tests | **521** `#[test]`s | counted by attribute; `jsscan-jsparse` and `jsscan-policy` currently have none in-crate |
-| API routes | **16 of 56** | Go's `server.go` registrations vs the Rust `App`/`ROUTES` tables |
-
-The production-to-production comparison is 24,239 / 44,977 — **just over half** the Go
-tree has a Rust counterpart in code that already exists here. The rest is the package list
-below. The 33,061 figure includes tests, which is why it is shown separately rather than
-quoted as progress.
+Verification debt, separate from code: replay, evidence verify/collect, render and the LAN
+start have **no value gate** (they need live targets), and SSE has never been compared.
 
 ### Crate inventory
 
-| Crate | Tests | Covers | Not yet |
+| Crate | Lines | Tests | Covers |
 |---|---|---|---|
-| `jsscan-core` | 10 | models, `timeutil`, the test-temp helper | — |
-| `jsscan-store` | 57 | schema, migrations, read/write paths, batch writer | agent/VDP/netvapt stores; persisted schedule/frontier |
-| `jsscan-secrets` | 37 | catalogue, engine, verification rules, AWS SigV4, discipline | — (the transport is `jsscan-crawl`'s) |
-| `jsscan-policy` | 0 | policy core and token introspection | **no in-crate tests** — a gate gap |
-| `jsscan-jsparse` | 0 | JS walk, call sites, routes | **no in-crate tests**; corpus parity not run |
-| `jsscan-crawl` | 170 | HTTP/1.1 client, pool, crawl engine, scanning, source maps, auth-diff, verification transport | config probe, GraphQL APQ, realtime WS, Next.js, workers, wasm, route verification |
-| `jsscan-net` | 42 | client profiles, DNS/DoH (including HTTPS/ECH records), netguard, JA4S, rate limit | HTTP/2 client |
-| `jsscan-enum` | 55 | four sources, compare, discover, resolve, wildcard | fabrication rules, GitHub source, free-source registry, tool profiles |
-| `jsscan-evidence` | 45 | OpenAPI, host lists, wayback/archived, urlscan, Common Crawl | the collect dispatch and `/tls` aggregation |
-| `jsscan-nuclei` | 36 | result shape, smart targeting, driver, process spawn | per-scan overrides, auth headers |
-| `jsscan-runner` | 34 | scan pipeline, verification stage, nuclei stage, auth-diff replay | cancel/stop/resume; persisted queue |
-| `jsscan-server` | 28 | 16 API routes, queue wiring | the other 40 routes, dashboard, SSE |
-| `jsscan-parity` | 7 | `store-diff` | `corpus` and `extract` gates |
+| `jsscan-core` | 1,090 | 14 | models, timeutil, test-temp |
+| `jsscan-store` | 7,118 | 82 | schema, migrations, reads/writes, batch writer, vdp/netvapt/agent tables |
+| `jsscan-secrets` | 6,394 | 37 | catalogue, engine, typed extraction, verification, discipline |
+| `jsscan-crawl` | 8,446 | 194 | HTTP/1.1 client, engine, discovery, source maps, chunks, config probe, WASM, module bindings, auth-diff |
+| `jsscan-jsparse` | 1,578 | 10 | AST walk, routes, parameters (query/body/path/GraphQL) |
+| `jsscan-net` | 1,598 | 42 | client profiles, DNS/DoH/ECH, netguard, JA4S, rate limit |
+| `jsscan-enum` | 2,655 | 68 | six sources, compare, discover, resolve, wildcard, tool registry |
+| `jsscan-evidence` | 1,733 | 45 | OpenAPI, host lists, wayback, Common Crawl, archived bodies |
+| `jsscan-nuclei` | 1,902 | 36 | result shape, targeting, driver, process spawn |
+| `jsscan-runner` | 5,932 | 69 | pipeline stages, queue, hub, liveness, auth-diff, verification |
+| `jsscan-server` | 7,568 | 83 | routes, handlers, SSE, stream, evidence, render, netvapt |
+| `jsscan-signals` | 1,361 | 13 | passive rules |
+| `jsscan-live` | 957 | 11 | classification, takeover signatures (no probe pipeline) |
+| `jsscan-vdp` | 1,295 | 14 | model and scope (no live probes) |
+| `jsscan-auth` | 529 | 11 | cookie jar, CSRF, bearer plumbing (no login flow) |
+| `jsscan-policy` | 532 | 0 | policy core; **no in-crate tests — a gate gap** |
+| `jsscan-harnesspolicy` | 1,003 | 12 | scope derivation |
+| `jsscan-netvapt` | 929 | 13 | CIDR, decoding, interfaces, helper probe |
+| `jsscan-pimodel` | 453 | 7 | model files and env |
+| `jsscan-render` | 475 | 7 | headless browser supervisor, canary |
+| `jsscan-module` | 233 | 4 | module registry |
+| `jsscan-brute` | 337 | 5 | wordlist and permutations |
+| `jsscan-correlate` | 275 | 4 | correlation |
+| `jsscan-astsink` | 230 | 3 | sink extraction |
+| `jsscan-parity` | 509 | 7 | `store-diff` |
 
-`jsscan-policy` and `jsscan-jsparse` at zero are the two rows to look at: they are the only
-ported crates whose behaviour is currently asserted by nothing of their own.
+### Where this progress is stored
+
+- **Code** — `crates/`, one crate per subsystem, each with its ported tests inline.
+- **This ledger** — `docs/RUST_PORT.md`: one section per wave, each saying what was ported, what
+  diverges, and what is still missing. This section is the current state; the waves are the log.
+- **Changelog** — `docs/PROJECT-CHANGELOG.md`: the release-shaped summary per wave.
+- **Gates** — `scripts/parity-routes.sh` (value comparison of the read surface),
+  `scripts/parity-mutations.sh` (value comparison of the write surface), and
+  `scripts/parity-routes.deferred` (the one route with no Rust equivalent, and why).
+- **History** — one commit per wave; `git log --oneline` reads as the port's timeline.
 
 ## Gate log
 
