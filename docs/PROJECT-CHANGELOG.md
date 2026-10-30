@@ -4679,6 +4679,14 @@ machine's DNS. TTL, CNAME chains, the port sweep, TLS validity and tech hints ar
 rather than guessed: they need a DNS client that reports record data and a certificate
 verifier.
 
+### 3.149 Rust cutover, wave 37: module bindings (2026-10-29)
+
+A Rust scan resolves one-hop export→import bindings from the modules it fetched, for both ESM
+and CommonJS shapes, and stores them with the module's host and the referring URL. Only
+same-host imports bind; an extension the import does not state is tried as `.js/.ts/.tsx/.jsx/
+.mjs/.cjs` and `/index.*`. Extraction from source-map original sources remains unported.
+
+
 ### 3.148 Rust cutover, wave 36: the config-path probe (2026-10-29)
 
 The scan asks each host for the config and secret files nothing links to, with the base list

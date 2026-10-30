@@ -1963,6 +1963,24 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 37 — module bindings (2026-10-29)
+
+The scan resolves one-hop export→import bindings from the modules it fetched: which exported
+symbol an importer actually uses. Ported from `internal/crawl/module_binding.go`, including
+the regex set for ESM (`export const/function/class`, `export {}`, `export default`,
+`module.exports`, `exports.x`, `Object.defineProperty`, webpack's `__webpack_require__.d`) and
+CommonJS (`require`, destructured require, member require).
+
+Resolution is deliberately small: only same-host relative or absolute imports bind, because a
+package name is not a module the crawl fetched. An extension is not stated by the import, so
+`.js/.ts/.tsx/.jsx/.mjs/.cjs` and `/index.*` candidates are tried after the literal path. The
+bindings are stored with the module's own host, source URL and the referring URL; they persist
+even when a run stopped early, because a binding is a fact the module stated.
+
+**Still missing:** extraction from source-map original sources (Go reads the unminified code
+there, where `import`/`export` survive minification). The bundle path works today; the
+original-source path does not.
+
 ## Wave 36 — the config-path probe (2026-10-29)
 
 The scan asks each host for the config and secret files nothing links to — 47 base paths, plus

@@ -163,6 +163,48 @@ pub struct EvidenceRow {
     pub fetched_at: String,
 }
 
+/// Store the export→import bindings a crawl resolved.
+///
+/// Ported from `InsertModuleExports`: `INSERT OR IGNORE` because the same fact can be
+/// resolved twice (a rescan of an unchanged bundle), and a fact stated twice is still one
+/// fact.
+pub fn insert_module_exports(store: &Store, scan_id: &str, rows: &[ModuleExportRow]) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut conn = store.db();
+    let transaction = conn.transaction()?;
+    {
+        let mut statement = transaction.prepare(
+            "INSERT OR IGNORE INTO scan_module_exports
+             (scan_id, host, source_url, module_id, exported_symbol, ref_url)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        for row in rows {
+            statement.execute(rusqlite::params![
+                scan_id,
+                row.host,
+                row.source_url,
+                row.module_id,
+                row.exported_symbol,
+                row.ref_url
+            ])?;
+        }
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+/// One stored binding.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModuleExportRow {
+    pub host: String,
+    pub source_url: String,
+    pub module_id: String,
+    pub exported_symbol: String,
+    pub ref_url: String,
+}
+
 /// Record one evidence collection attempt.
 ///
 /// Written even when nothing was found, so the tab can say "collected, nothing found"

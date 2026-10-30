@@ -14,6 +14,7 @@ pub mod fetch_url;
 pub mod frontier;
 pub mod html;
 pub mod http1;
+pub mod module_binding;
 pub mod mutate;
 pub mod nextjs;
 pub mod normalize;

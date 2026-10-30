@@ -60,6 +60,8 @@ pub struct ScanReport {
     pub findings: usize,
     /// Config paths requested by the probe pass.
     pub probes: usize,
+    /// Export→import bindings resolved from the fetched modules.
+    pub module_bindings: usize,
     pub evidence: usize,
     pub authdiff: usize,
     /// Verdicts written by the opt-in verification stage.
@@ -432,6 +434,16 @@ where
     // Root responses feed the config-probe fingerprint; the crawl discards bodies, so
     // this map is the only place the root's headers survive.
     let mut root_fingerprints = config_stage::RootFingerprints::default();
+    // The module graph, joined after the crawl: an import can name a file the crawl has
+    // not fetched yet, so resolution waits until every module is in hand.
+    let mut module_exports: std::collections::HashMap<
+        String,
+        Vec<jsscan_crawl::module_binding::ModuleExport>,
+    > = std::collections::HashMap::new();
+    let mut module_imports: std::collections::HashMap<
+        String,
+        Vec<jsscan_crawl::module_binding::ModuleImport>,
+    > = std::collections::HashMap::new();
     // The crawl's own host set: an absolute URL naming another host is a URL the
     // application mentions, not one of its routes.
     let scope_hosts: Vec<String> = seeds
@@ -504,6 +516,12 @@ where
                 // server confirms them, the bundle only declares them.
                 route_rows += crate::routes::store_routes(store, scan_id, url, &body, &scope_hosts);
                 param_rows += crate::params::store_params(store, scan_id, url, &body);
+                let (exports, imports) =
+                    jsscan_crawl::module_binding::extract(fetched.body.as_slice());
+                if !exports.is_empty() || !imports.is_empty() {
+                    module_exports.insert(url.to_string(), exports);
+                    module_imports.insert(url.to_string(), imports);
+                }
             }
         },
     );
@@ -764,6 +782,30 @@ where
     report.params = param_rows;
     report.findings = finding_rows;
     report.probes = probe_requests;
+
+    // The one-hop export→import bindings the crawl resolved. They are facts the modules
+    // stated, so they persist even when the run stopped early and the crawl is partial.
+    let bindings = jsscan_crawl::module_binding::resolve(&module_exports, &module_imports);
+    if !bindings.is_empty() {
+        let rows: Vec<jsscan_store::ModuleExportRow> = bindings
+            .iter()
+            .map(|binding| jsscan_store::ModuleExportRow {
+                host: url::Url::parse(&binding.source_url)
+                    .ok()
+                    .and_then(|parsed| parsed.host_str().map(|host| host.to_string()))
+                    .unwrap_or_default(),
+                source_url: binding.source_url.clone(),
+                module_id: binding.module_id.clone(),
+                exported_symbol: binding.exported_symbol.clone(),
+                ref_url: binding.ref_url.clone(),
+            })
+            .collect();
+        if let Err(error) = jsscan_store::insert_module_exports(store, scan_id, &rows) {
+            eprintln!("module bindings not stored: {error}");
+        } else {
+            report.module_bindings = rows.len();
+        }
+    }
     report.nuclei = nuclei_rows;
 
     // Bodies are re-fetched? No: the loop discards them after extracting links, so the
@@ -2013,6 +2055,51 @@ mod tests {
         let rows = jsscan_store::read_urls::load_urls(&store, "scan-probe").expect("urls");
         assert!(rows.iter().any(|row| row.url == "https://a.test/.env"));
         assert!(report.secrets >= 1, "the served body is scanned");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_import_binds_to_the_exported_symbol_of_the_module_it_names() {
+        let (store, path) = temp_store("modules");
+        let options = ScanOptions {
+            domain: "a.test".to_string(),
+            max_requests: 10,
+            enumerate: false,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+        };
+        let seeds = vec![
+            "https://a.test/src/auth.js".to_string(),
+            "https://a.test/src/app.js".to_string(),
+        ];
+
+        let report = run_scan(&store, "scan-modules", &options, &seeds, |url| {
+            let body: Vec<u8> = if url.ends_with("/auth.js") {
+                b"export function login(user) { return user; }".to_vec()
+            } else if url.ends_with("/app.js") {
+                br#"import { login } from "./auth.js"; login({});"#.to_vec()
+            } else {
+                b"<html>nothing</html>".to_vec()
+            };
+            Ok(Fetched {
+                status: 200,
+                headers: jsscan_crawl::http1::Head {
+                    status: 200,
+                    headers: vec![("content-type".to_string(), "text/html".to_string())],
+                },
+                body,
+                body_hash: "hash".to_string(),
+            })
+        })
+        .expect("scan");
+
+        assert_eq!(report.module_bindings, 1, "one exported symbol is imported");
+        let rows = jsscan_store::load_module_exports(&store, "scan-modules").expect("rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["exported_symbol"], "login");
+        assert_eq!(rows[0]["source_url"], "https://a.test/src/auth.js");
+        assert_eq!(rows[0]["ref_url"], "https://a.test/src/app.js");
 
         let _ = std::fs::remove_file(&path);
     }
