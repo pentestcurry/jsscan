@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+jsscan-jsparse = { path = "../jsscan-jsparse" }
 jsscan-secrets = { path = "../jsscan-secrets" }
 regex = "1"
 sha2 = "0.10"

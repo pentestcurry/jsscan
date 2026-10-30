@@ -14,6 +14,7 @@ pub mod frontier;
 pub mod html;
 pub mod http1;
 pub mod mutate;
+pub mod nextjs;
 pub mod normalize;
 pub mod observed;
 pub mod original_source;

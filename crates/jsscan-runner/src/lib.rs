@@ -52,6 +52,8 @@ pub struct ScanReport {
     pub pages: usize,
     pub secrets: usize,
     pub urls: usize,
+    /// Unverified route candidates extracted from JavaScript.
+    pub routes: usize,
     pub evidence: usize,
     pub authdiff: usize,
     /// Verdicts written by the opt-in verification stage.
@@ -415,6 +417,14 @@ where
 
     let mut secrets = 0usize;
     let mut urls = 0usize;
+    let mut route_rows = 0usize;
+    // The crawl's own host set: an absolute URL naming another host is a URL the
+    // application mentions, not one of its routes.
+    let scope_hosts: Vec<String> = seeds
+        .iter()
+        .filter_map(|seed| url::Url::parse(seed).ok())
+        .filter_map(|parsed| parsed.host_str().map(|host| host.to_string()))
+        .collect();
     // Maps are fetched after the crawl rather than inside it: the loop owns `fetch` for
     // its whole run, and a map is a second request that should not be able to change
     // what the crawl visits.
@@ -466,6 +476,9 @@ where
                 if !map.is_empty() {
                     map_urls.push(map);
                 }
+                // Routes the application names in its own code, stored unverified: the
+                // server confirms them, the bundle only declares them.
+                route_rows += crate::routes::store_routes(store, scan_id, url, &body, &scope_hosts);
             }
         },
     );
@@ -696,6 +709,7 @@ where
     report.evidence = evidence_rows;
     report.authdiff = authdiff_rows;
     report.urls = urls;
+    report.routes = route_rows;
     report.nuclei = nuclei_rows;
 
     // Bodies are re-fetched? No: the loop discards them after extracting links, so the
@@ -1063,6 +1077,7 @@ pub mod enumerate;
 pub mod hub;
 pub mod live;
 pub mod nuclei;
+pub mod routes;
 pub mod supervisor;
 pub mod verify;
 pub use hub::{Hub, Publisher, StreamEvent, Subscription};
@@ -1765,6 +1780,49 @@ mod tests {
         assert!(jsscan_store::load_secrets(&store, "scan2")
             .expect("load")
             .is_empty());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_bundle_route_reaches_the_uri_table_as_an_unverified_candidate() {
+        let (store, path) = temp_store("routes");
+        let options = ScanOptions {
+            domain: "a.test".to_string(),
+            max_requests: 5,
+            enumerate: false,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+        };
+        let seeds = vec!["https://a.test/app.js".to_string()];
+
+        let report = run_scan(&store, "scan-routes", &options, &seeds, |url| {
+            let body = if url.ends_with("app.js") {
+                br#"const orders = () => fetch("/api/v1/orders");"#.to_vec()
+            } else {
+                b"<html>nothing here</html>".to_vec()
+            };
+            Ok(Fetched {
+                status: 200,
+                headers: jsscan_crawl::http1::Head {
+                    status: 200,
+                    headers: vec![("content-type".to_string(), "text/html".to_string())],
+                },
+                body,
+                body_hash: "hash".to_string(),
+            })
+        })
+        .expect("scan");
+
+        assert_eq!(report.routes, 1, "one route candidate from the bundle");
+        let rows = jsscan_store::read_urls::load_urls(&store, "scan-routes").expect("urls");
+        let route = rows
+            .iter()
+            .find(|row| row.url == "/api/v1/orders")
+            .expect("route row");
+        assert_eq!(route.kind, "route");
+        assert!(route.unverified, "a bundle declares; the server confirms");
+        assert_eq!(route.discovered_from, "https://a.test/app.js");
 
         let _ = std::fs::remove_file(&path);
     }

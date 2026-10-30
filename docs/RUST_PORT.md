@@ -1963,6 +1963,26 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 33 — routes from the application's own code (2026-10-29)
+
+The scan now stores route candidates: every JavaScript body the crawl fetches is parsed for
+request targets, and Next.js/Nuxt manifests and hydration payloads are read beside it. Each
+row is written `unverified` — a bundle declares a route, the server confirms it — which is
+what lets the URI table show candidates beside verified pages without claiming they answer.
+
+The Next.js reader is gated on its manifest markers (`_buildManifest`, `_ssgManifest`,
+`static/chunks/pages/`). Without the gate, an object key that happens to look like a path
+would be recorded as a route; with it, an ordinary bundle contributes nothing. Hydration
+payloads are a separate reader and bounded: at most three blobs, each 128 KiB, because a
+pathological page must not hand extraction a giant string.
+
+`RouteCandidate` already existed in `jsscan-jsparse` with its acceptance rules; what was
+missing was the join. `jsscan-crawl` now depends on the parser crate for the Next.js shape
+and the runner stores through one writer, deduped by `(url, kind)`.
+
+**Not yet ported:** parameter binding (`extract_params.go`, 733 lines) and the chunk
+enqueue — a manifest's chunk URLs are extracted but not yet queued for fetching.
+
 ## Wave 32 — the remaining passive sources (2026-10-29)
 
 The scan's enumeration stage now runs six passive sources, up from four: `ct` (crt.sh) and

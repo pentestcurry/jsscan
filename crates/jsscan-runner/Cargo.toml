@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+jsscan-jsparse = { path = "../jsscan-jsparse" }
 anyhow.workspace = true
 jsscan-core = { path = "../jsscan-core" }
 jsscan-enum = { path = "../jsscan-enum" }

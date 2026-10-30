@@ -4679,6 +4679,16 @@ machine's DNS. TTL, CNAME chains, the port sweep, TLS validity and tech hints ar
 rather than guessed: they need a DNS client that reports record data and a certificate
 verifier.
 
+### 3.145 Rust cutover, wave 33: routes from the application's own code (2026-10-29)
+
+The scan stores route candidates from every JavaScript body it fetches, including Next.js
+manifests and hydration payloads. Each row is `unverified`: a bundle declares a route and the
+server confirms it. The Next.js reader is gated on its manifest markers so an ordinary bundle
+contributes nothing, and hydration blobs are bounded at three per page and 128 KiB each.
+
+Parameter binding and chunk enqueueing remain unported.
+
+
 ### 3.144 Rust cutover, wave 32: the remaining passive sources (2026-10-29)
 
 Enumeration now runs six passive sources: crt.sh and Cert Spotter join the four that existed,
