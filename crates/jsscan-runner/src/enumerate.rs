@@ -44,7 +44,10 @@ pub fn enumerate(
     wildcarded: bool,
     fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>,
 ) -> Result<Discovered, String> {
-    let sources: [Http<'_>; 4] = [
+    // GitHub's code search needs a signed request, so it is not part of this unsigned
+    // adapter; the scan pipeline prefetches that one body with its headers and parses it
+    // through the same lookup.
+    let sources: [Http<'_>; 6] = [
         Http {
             name: "hackertarget",
             endpoint: hackertarget::DEFAULT_ENDPOINT,
@@ -69,6 +72,18 @@ pub fn enumerate(
             fetch,
             parse: urlscan::collect,
         },
+        Http {
+            name: "ct",
+            endpoint: jsscan_enum::sources::ct::DEFAULT_ENDPOINT,
+            fetch,
+            parse: jsscan_enum::sources::ct::collect,
+        },
+        Http {
+            name: "certspotter",
+            endpoint: jsscan_enum::sources::certspotter::DEFAULT_ENDPOINT,
+            fetch,
+            parse: jsscan_enum::sources::certspotter::collect,
+        },
     ];
 
     let refs: Vec<&dyn Source> = sources.iter().map(|source| source as &dyn Source).collect();
@@ -88,6 +103,10 @@ mod tests {
             br#"["anubis.example.com"]"#.to_vec()
         } else if url.contains("urlscan") {
             br#"{"results":[{"page":{"domain":"scan.example.com"}}]}"#.to_vec()
+        } else if url.contains("crt.sh") {
+            br#"[{"name_value":"ct.example.com"}]"#.to_vec()
+        } else if url.contains("certspotter") {
+            br#"[{"dns_names":["cert.example.com"]}]"#.to_vec()
         } else {
             Vec::new()
         })
@@ -106,6 +125,8 @@ mod tests {
         assert!(names.contains(&"wayback.example.com"));
         assert!(names.contains(&"anubis.example.com"));
         assert!(names.contains(&"scan.example.com"));
+        assert!(names.contains(&"ct.example.com"));
+        assert!(names.contains(&"cert.example.com"));
         assert!(
             discovered.source_errors.is_empty(),
             "{:?}",

@@ -267,7 +267,7 @@ where
     if options.enumerate && !options.domain.is_empty() {
         type Parse =
             fn(&str, &str, &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result<Vec<String>, String>;
-        let sources: [(&str, Parse); 4] = [
+        let sources: [(&str, Parse); 6] = [
             (
                 jsscan_enum::sources::hackertarget::DEFAULT_ENDPOINT,
                 jsscan_enum::sources::hackertarget::collect,
@@ -284,6 +284,14 @@ where
                 jsscan_enum::sources::urlscan::DEFAULT_ENDPOINT,
                 jsscan_enum::sources::urlscan::collect,
             ),
+            (
+                jsscan_enum::sources::ct::DEFAULT_ENDPOINT,
+                jsscan_enum::sources::ct::collect,
+            ),
+            (
+                jsscan_enum::sources::certspotter::DEFAULT_ENDPOINT,
+                jsscan_enum::sources::certspotter::collect,
+            ),
         ];
 
         let mut bodies: std::collections::HashMap<String, Vec<u8>> =
@@ -292,10 +300,29 @@ where
             let url = jsscan_enum::sources::build_url(endpoint, &options.domain);
             if let Ok(page) = fetch(&url, &[]) {
                 if page.status == 200 {
-                    bodies.insert(url, page.body);
+                    bodies.insert(url.clone(), page.body);
                 }
             }
         }
+
+        // GitHub's search needs a bearer token, so its body is prefetched with the
+        // headers and parsed through the same lookup as the unsigned sources. Without a
+        // token there is no request at all — a missing credential is not a failure.
+        let github_entry = if std::env::var("JSSCAN_GITHUB_TOKEN")
+            .map(|token| !token.trim().is_empty())
+            .unwrap_or(false)
+        {
+            let url = jsscan_enum::sources::github::search_url(&options.domain);
+            let headers = jsscan_enum::sources::github::request_headers();
+            if let Ok(page) = fetch(&url, &headers) {
+                if page.status == 200 {
+                    bodies.insert(url.clone(), page.body);
+                }
+            }
+            Some(url)
+        } else {
+            None
+        };
 
         let lookup = |url: &str| -> Result<Vec<u8>, String> {
             bodies
@@ -305,6 +332,19 @@ where
         };
 
         let mut discovered = 0usize;
+        if github_entry.is_some() {
+            let signed = |url: &str, _headers: &[(String, String)]| lookup(url);
+            if let Ok(names) = jsscan_enum::sources::github::collect(&options.domain, &signed) {
+                for name in names {
+                    if let Some(record) = jsscan_enum::normalize_subdomain(&name) {
+                        if record.wildcard_parent.is_none() {
+                            seeds.push(format!("https://{}/", record.name));
+                            discovered += 1;
+                        }
+                    }
+                }
+            }
+        }
         for (endpoint, parse) in sources {
             if let Ok(names) = parse(&options.domain, endpoint, &lookup) {
                 for name in names {

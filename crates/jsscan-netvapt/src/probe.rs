@@ -86,12 +86,17 @@ pub fn probe(opts: &Options) -> Result<ProbeOutcome, ProbeFailure> {
         command.arg("--ports").arg(ports.join(","));
     }
 
-    let mut child = command.spawn().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::PermissionDenied {
-            ProbeFailure::Permission(crate::ERR_PERMISSION.to_string())
-        } else {
-            ProbeFailure::Helper(format!("netvapt: helper did not start: {error}"))
+    let mut child = command.spawn().map_err(|error| match error.kind() {
+        // A helper path that does not exist is the same condition as no helper at all,
+        // and it must read that way: "not found" sends the operator to install it, while
+        // "did not start" suggests the tool is broken.
+        std::io::ErrorKind::NotFound => {
+            ProbeFailure::Missing(crate::ERR_HELPER_MISSING.to_string())
         }
+        std::io::ErrorKind::PermissionDenied => {
+            ProbeFailure::Permission(crate::ERR_PERMISSION.to_string())
+        }
+        _ => ProbeFailure::Helper(format!("netvapt: helper did not start: {error}")),
     })?;
 
     let stdout = child.stdout.take();

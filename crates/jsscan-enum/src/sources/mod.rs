@@ -18,6 +18,9 @@
 //! in bounds).
 
 pub mod anubis;
+pub mod certspotter;
+pub mod ct;
+pub mod github;
 pub mod hackertarget;
 pub mod urlscan;
 pub mod wayback;

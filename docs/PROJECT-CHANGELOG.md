@@ -4679,6 +4679,15 @@ machine's DNS. TTL, CNAME chains, the port sweep, TLS validity and tech hints ar
 rather than guessed: they need a DNS client that reports record data and a certificate
 verifier.
 
+### 3.144 Rust cutover, wave 32: the remaining passive sources (2026-10-29)
+
+Enumeration now runs six passive sources: crt.sh and Cert Spotter join the four that existed,
+and GitHub code search is available to scans that carry a token. crt.sh is the only source
+that works against a wildcarded domain, and Cert Spotter is a genuine second CT reader rather
+than a duplicate — crt.sh failed repeatedly during the Go measurements. GitHub search makes
+no request at all without a token, and only hostnames under the scan domain leave it.
+
+
 ### 3.143 Rust cutover, wave 31: evidence collection (2026-10-29)
 
 `POST /api/scans/{id}/evidence/collect` answers from the Rust server. OpenAPI runs against the

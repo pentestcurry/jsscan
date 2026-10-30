@@ -1963,6 +1963,31 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 32 — the remaining passive sources (2026-10-29)
+
+The scan's enumeration stage now runs six passive sources, up from four: `ct` (crt.sh) and
+`certspotter` join hackertarget, wayback, anubis and urlscan, and `github-code` is wired for
+the scans that carry a token.
+
+`ct` is the highest-value source and the only one that works against a wildcarded domain: a
+catch-all DNS record does not retroactively issue certificates. One certificate covers many
+names, and crt.sh returns them newline-delimited inside `name_value`, so the lines are split
+and kept as-is — dedupe and normalisation belong to the caller, and `*.` is information
+about the certificate, not a name to tidy away.
+
+`certspotter` is the second CT reader, not a duplicate of the first. crt.sh failed
+repeatedly during the Go measurements (502, 429 and 404 in one session); two independent
+readers mean an outage costs coverage rather than correctness.
+
+`github-code` is selectable, never recommended. Without `JSSCAN_GITHUB_TOKEN` it returns
+nothing and makes **no request**, because a missing credential is not a failure. One query
+respects the ten-requests-a-minute budget, and only hostnames under the scan domain leave the
+module — the snippet text never enters the pipeline.
+
+A probe-path correction fell out of the tests: a helper path that does not exist now reports
+`ERR_HELPER_MISSING`, the same as no helper at all. "Did not start" reads as a broken tool
+and sends the operator to debug an installation that is simply absent.
+
 ## Wave 31 — evidence collection (2026-10-29)
 
 `POST /api/scans/{id}/evidence/collect` runs the independent sources from Rust: OpenAPI
