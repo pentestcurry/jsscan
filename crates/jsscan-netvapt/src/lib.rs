@@ -280,6 +280,10 @@ fn lookup(name: &str) -> Option<String> {
     None
 }
 
+pub mod interfaces;
+
+pub use interfaces::{from_helper as interfaces_from_helper, interfaces, InterfaceInfo};
+
 /// An IPv4 network, always masked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cidr {

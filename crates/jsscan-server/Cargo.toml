@@ -25,3 +25,4 @@ jsscan-net = { path = "../jsscan-net" }
 jsscan-render = { path = "../jsscan-render" }
 jsscan-crawl = { path = "../jsscan-crawl" }
 jsscan-enum = { path = "../jsscan-enum" }
+jsscan-netvapt = { path = "../jsscan-netvapt" }

@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+# The raw-socket helper is its own crate with its own lockfile and audited unsafe surface.
+exclude = ["netprobe"]
 
 [workspace.package]
 version = "0.1.0"

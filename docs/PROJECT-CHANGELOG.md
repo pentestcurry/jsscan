@@ -4679,6 +4679,18 @@ machine's DNS. TTL, CNAME chains, the port sweep, TLS validity and tech hints ar
 rather than guessed: they need a DNS client that reports record data and a certificate
 verifier.
 
+### 3.141 Rust cutover, wave 29: the LAN module's read surface (2026-10-29)
+
+`/api/m/netvapt/interfaces`, `/runs`, `/runs/{id}` and `DELETE /runs/{id}` answer from the
+Rust server. Interfaces come from the raw-socket helper, because the server cannot call
+`getifaddrs` without libc and the port forbids `unsafe`; the scoping rules stay where they
+already lived. Only private IPv4 becomes a target, a prefix wider than /22 is offered as its
+/24, and the stored nanosecond timestamps are reported as whole seconds.
+
+The route gate compares the full bodies on the estate: 32/34 identical, 1 deferred,
+0 differing.
+
+
 ### 3.140 Rust cutover, wave 28: the tools report (2026-10-29)
 
 `/api/tools` answers from the Rust server. Availability is measured, not assumed: the lookup

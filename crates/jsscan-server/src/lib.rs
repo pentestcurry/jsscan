@@ -153,6 +153,9 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/api/health", &["GET"]),
     ("/api/build", &["GET"]),
     ("/api/modules", &["GET"]),
+    ("/api/m/netvapt/interfaces", &["GET"]),
+    ("/api/m/netvapt/runs", &["GET"]),
+    ("/api/m/netvapt/runs/{}", &["GET", "DELETE"]),
     ("/api/tools", &["GET"]),
     ("/api/policy/proposal", &["GET"]),
     ("/api/policy/approve", &["POST"]),
@@ -349,6 +352,7 @@ pub mod diff;
 pub mod evidence_verify;
 pub mod export;
 pub mod modules;
+pub mod netvapt_module;
 pub mod render;
 pub mod report;
 pub mod scope_import;

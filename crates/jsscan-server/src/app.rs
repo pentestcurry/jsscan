@@ -105,6 +105,15 @@ impl App {
             "/api/health" => Response::json(200, json!({ "status": "ok" })),
             "/api/build" => Response::json(200, json!({ "build": ui::build_stamp() })),
             "/api/modules" => self.module_list(),
+            "/api/m/netvapt/interfaces" => crate::netvapt_module::interfaces(),
+            "/api/m/netvapt/runs" => crate::netvapt_module::list_runs(self.store.as_ref(), request),
+            "/api/m/netvapt/runs/{}" => {
+                if method == "DELETE" {
+                    crate::netvapt_module::delete_run(self.store.as_ref(), &params[0])
+                } else {
+                    crate::netvapt_module::get_run(self.store.as_ref(), &params[0])
+                }
+            }
             "/api/tools" => crate::tools::handler(self.store.as_ref()),
             "/api/policy/proposal" => self.policy_proposal(request),
             "/api/policy/approve" => self.policy_approve(request),
@@ -2694,5 +2703,76 @@ mod tests {
             "a source that errored still ran"
         );
         assert_eq!(reliability["ct"]["failed"], 1);
+    }
+
+    #[test]
+    fn a_net_run_is_listed_read_and_deleted_through_the_module_prefix() {
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let mut run =
+            jsscan_store::netvapt::NetRun::queued("run1", "192.168.1.0/24", "eth0", false);
+        run.created_at = "2026-10-29T12:00:00.123456789Z".into();
+        store.create_net_run(&run).expect("create");
+        store
+            .set_net_run_status("run1", "done", "")
+            .expect("status");
+        store
+            .set_net_run_counts("run1", 1, 12, 480)
+            .expect("counts");
+        store
+            .add_net_host(&jsscan_store::netvapt::NetHost {
+                run_id: "run1".into(),
+                ip: "192.168.1.10".into(),
+                mac: "aa:bb:cc:dd:ee:ff".into(),
+                hostnames: "printer.lan".into(),
+                os_hint: "linux".into(),
+                ttl: 64,
+                sources: "arp,dns".into(),
+                ..Default::default()
+            })
+            .expect("host");
+        store
+            .add_net_port(&jsscan_store::netvapt::NetPort {
+                run_id: "run1".into(),
+                ip: "192.168.1.10".into(),
+                port: 443,
+                state: "open".into(),
+                ..Default::default()
+            })
+            .expect("port");
+        let app = App::new(Some(store.clone()));
+
+        let list: Value =
+            serde_json::from_slice(&app.handle(&Request::new("GET", "/api/m/netvapt/runs")).body)
+                .expect("json");
+        assert_eq!(list["total"], 1);
+        assert_eq!(list["runs"][0]["created_at"], "2026-10-29T12:00:00Z");
+        assert_eq!(list["runs"][0]["host_count"], 1);
+
+        let one: Value = serde_json::from_slice(
+            &app.handle(&Request::new("GET", "/api/m/netvapt/runs/run1"))
+                .body,
+        )
+        .expect("json");
+        assert_eq!(one["ports"], 1);
+        assert_eq!(one["hosts"][0]["hostnames"][0], "printer.lan");
+        assert_eq!(one["hosts"][0]["sources"][1], "dns");
+        assert_eq!(one["hosts"][0]["ports"][0]["port"], 443);
+        assert!(one["hosts"][0]["ports"][0]["state"].is_string());
+
+        assert_eq!(
+            app.handle(&Request::new("GET", "/api/m/netvapt/runs/missing"))
+                .status,
+            404
+        );
+
+        let deleted = app.handle(&Request::new("DELETE", "/api/m/netvapt/runs/run1"));
+        assert_eq!(deleted.status, 200);
+        assert!(store.get_net_run("run1").expect("read").is_none());
+        assert_eq!(
+            app.handle(&Request::new("DELETE", "/api/m/netvapt/runs/run1"))
+                .status,
+            404
+        );
     }
 }

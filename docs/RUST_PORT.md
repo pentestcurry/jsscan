@@ -1963,6 +1963,25 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 29 — the LAN module's read surface (2026-10-29)
+
+The netvapt prefix answers from Rust: `/interfaces`, `/runs`, `/runs/{id}` and
+`DELETE /runs/{id}`. A net run is not a scan — its tables are keyed by `run_id` and the scan
+delete cascade cannot reach them — so the module owns its own read and its own cascade.
+
+Interfaces are measured, not guessed. The server cannot call `getifaddrs` without libc, and
+the port forbids `unsafe`, so the raw-socket helper answers `--interfaces` with one
+`name<TAB>ip<TAB>prefixlen` line per address; the scoping rules stay in `jsscan-netvapt`,
+which already owned them. Only private IPv4 becomes a target, a prefix wider than /22 is
+offered as its /24, and a loopback or public address contributes nothing.
+
+The stored timestamp keeps nanoseconds; the view reports whole seconds, as `time.RFC3339`.
+A host with no answering ports carries `null`, matching the Go view's nil slice.
+
+Route gate on the estate: **32/34 identical, 1 deferred, 0 differing**. The two "missing"
+lines are the export and report routes, which time out identically on both sides for the
+estate's largest scan.
+
 ## Wave 28 — the tools report (2026-10-29)
 
 `/api/tools` now answers from the Rust server: the registry of external enumerators, the Kali
