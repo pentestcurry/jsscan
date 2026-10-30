@@ -1963,6 +1963,29 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 31 — evidence collection (2026-10-29)
+
+`POST /api/scans/{id}/evidence/collect` runs the independent sources from Rust: OpenAPI
+against the scan's responding in-scope hosts, and the passive sources (wayback, Common
+Crawl, Cert Spotter, RapidDNS, urlscan, archived bundles) against the domain. The call is
+synchronous and the rows are persisted before it answers, because the dashboard's spinner
+is the only progress it shows.
+
+The target's credentials go only to the target. Public sources keep a clean client, so a
+scan's bearer token never leaves for a third party, and the archive pass runs only when the
+source was asked for or the scan was created with `archived_bundles`.
+
+Host selection is ported as it was: alive, responding, in-scope, not excluded; API-looking
+names first (`api`, `swagger`, `graphql`, `docs`, …), then the rest, each sorted, capped at
+25 for OpenAPI and 12 for public sources. Wayback queries run host by host with the archive's
+own backoff — 429/503/504 and transport failures retry three times at 10s, 20s — because the
+CDX API rate-limits wildcard queries.
+
+The run is recorded even when nothing was found, so the tab can say "collected, nothing
+found" rather than "never collected".
+
+Mutation gate: fifteen requests, identical.
+
 ## Wave 30 — starting a LAN run (2026-10-29)
 
 `POST /api/m/netvapt/runs` validates everything the helper would refuse — so a bad request is

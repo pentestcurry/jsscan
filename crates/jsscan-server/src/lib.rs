@@ -186,6 +186,7 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/api/scans/{}/crawl", &["POST", "DELETE"]),
     ("/api/scans/{}/findings", &["GET"]),
     ("/api/scans/{}/evidence", &["GET"]),
+    ("/api/scans/{}/evidence/collect", &["POST"]),
     ("/api/scans/{}/evidence/verify", &["POST"]),
     ("/api/scans/{}/module-exports", &["GET"]),
     ("/api/scans/{}/source-names", &["GET"]),
@@ -349,6 +350,7 @@ mod tests {
 pub mod agent;
 pub mod app;
 pub mod diff;
+pub mod evidence_collect;
 pub mod evidence_verify;
 pub mod export;
 pub mod modules;

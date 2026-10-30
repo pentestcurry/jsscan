@@ -958,6 +958,7 @@ dependencies = [
  "jsscan-core",
  "jsscan-crawl",
  "jsscan-enum",
+ "jsscan-evidence",
  "jsscan-harnesspolicy",
  "jsscan-module",
  "jsscan-net",

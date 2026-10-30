@@ -59,4 +59,7 @@ pub use scope::{apply_host_exclusions, host_summary};
 pub use store::{Db, ReadPool, Store};
 pub use store_sources::{source_reliability, SourceReliabilityEntry};
 pub use vdp::{StoredVdpRecord, VdpRecordSummary};
-pub use write::{mark_evidence_verified, BatchWriter, DEFAULT_BATCH_SIZE, DEFAULT_FLUSH_INTERVAL};
+pub use write::{
+    insert_evidence, mark_evidence_verified, record_evidence_run, BatchWriter, DEFAULT_BATCH_SIZE,
+    DEFAULT_FLUSH_INTERVAL,
+};

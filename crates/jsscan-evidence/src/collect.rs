@@ -22,7 +22,10 @@ pub const SPEC_PATHS: [&str; 5] = [
 ];
 
 /// A probe result: status and body, or `None` when the request itself failed.
-pub type Probe<'a> = dyn Fn(&str) -> Option<(u16, Vec<u8>)> + 'a;
+///
+/// `FnMut` rather than `Fn`: the caller's transport keeps a connection pool, and a probe
+/// that cannot mutate it cannot reuse anything.
+pub type Probe<'a> = dyn FnMut(&str) -> Option<(u16, Vec<u8>)> + 'a;
 
 /// What a collection pass produced.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -34,7 +37,7 @@ pub struct Collected {
 }
 
 /// Probe `base` for a spec and return every row the documents produce.
-pub fn collect_openapi(base: &str, host: &str, fetch: &Probe<'_>) -> Collected {
+pub fn collect_openapi(base: &str, host: &str, fetch: &mut Probe<'_>) -> Collected {
     let base = base.trim_end_matches('/');
     let mut out = Collected::default();
 
@@ -71,7 +74,7 @@ mod tests {
 
     #[test]
     fn a_spec_found_at_a_conventional_path_becomes_rows() {
-        let fetch = |url: &str| -> Option<(u16, Vec<u8>)> {
+        let mut fetch = |url: &str| -> Option<(u16, Vec<u8>)> {
             if url.ends_with("/openapi.json") {
                 Some((200, SPEC.as_bytes().to_vec()))
             } else {
@@ -79,7 +82,7 @@ mod tests {
             }
         };
 
-        let collected = collect_openapi("https://api.test/", "api.test", &fetch);
+        let collected = collect_openapi("https://api.test/", "api.test", &mut fetch);
         assert_eq!(collected.specs, vec!["https://api.test/openapi.json"]);
         assert_eq!(
             collected
@@ -94,8 +97,8 @@ mod tests {
 
     #[test]
     fn an_html_page_is_not_a_failure_and_not_a_row() {
-        let fetch = |_url: &str| Some((200, b"<html>welcome</html>".to_vec()));
-        let collected = collect_openapi("https://app.test", "app.test", &fetch);
+        let mut fetch = |_url: &str| Some((200, b"<html>welcome</html>".to_vec()));
+        let collected = collect_openapi("https://app.test", "app.test", &mut fetch);
 
         assert!(collected.rows.is_empty());
         assert!(
@@ -106,15 +109,15 @@ mod tests {
 
     #[test]
     fn a_failed_request_is_a_warning() {
-        let fetch = |_url: &str| None;
-        let collected = collect_openapi("https://down.test", "down.test", &fetch);
+        let mut fetch = |_url: &str| None;
+        let collected = collect_openapi("https://down.test", "down.test", &mut fetch);
         assert_eq!(collected.warnings.len(), SPEC_PATHS.len());
     }
 
     #[test]
     fn a_non_200_response_is_skipped_quietly() {
-        let fetch = |_url: &str| Some((403, SPEC.as_bytes().to_vec()));
-        let collected = collect_openapi("https://api.test", "api.test", &fetch);
+        let mut fetch = |_url: &str| Some((403, SPEC.as_bytes().to_vec()));
+        let collected = collect_openapi("https://api.test", "api.test", &mut fetch);
         assert!(collected.rows.is_empty());
         assert!(collected.warnings.is_empty());
     }
@@ -122,11 +125,11 @@ mod tests {
     #[test]
     fn the_trailing_slash_on_the_base_does_not_double() {
         let seen = std::cell::RefCell::new(Vec::new());
-        let fetch = |url: &str| {
+        let mut fetch = |url: &str| {
             seen.borrow_mut().push(url.to_string());
             Some((404, Vec::new()))
         };
-        collect_openapi("https://api.test/", "api.test", &fetch);
+        collect_openapi("https://api.test/", "api.test", &mut fetch);
         let seen = seen.into_inner();
         assert!(
             seen.iter().all(|url| !url.contains("//openapi")),

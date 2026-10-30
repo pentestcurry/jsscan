@@ -457,8 +457,8 @@ where
                     bodies.insert(url, (page.status, page.body));
                 }
             }
-            let adapter = |url: &str| -> Option<(u16, Vec<u8>)> { bodies.get(url).cloned() };
-            let collected = jsscan_evidence::collect_openapi(&base, &host, &adapter);
+            let mut adapter = |url: &str| -> Option<(u16, Vec<u8>)> { bodies.get(url).cloned() };
+            let collected = jsscan_evidence::collect_openapi(&base, &host, &mut adapter);
 
             if !collected.rows.is_empty() {
                 let fetched_at = jsscan_core::timeutil::now_rfc3339_nano();

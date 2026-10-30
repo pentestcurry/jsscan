@@ -192,6 +192,10 @@ impl App {
             }
             "/api/scans/{}/findings" => self.findings(&params[0]),
             "/api/scans/{}/evidence" => self.evidence(request, &params[0]),
+            "/api/scans/{}/evidence/collect" => match &self.store {
+                Some(store) => crate::evidence_collect::handler(store, request, &params[0]),
+                None => scan_not_found(),
+            },
             "/api/scans/{}/evidence/verify" => match &self.store {
                 Some(store) => crate::evidence_verify::handler(store, request, &params[0]),
                 None => scan_not_found(),
@@ -2821,5 +2825,42 @@ mod tests {
 
         // Nothing above reached the helper, so no row was created.
         assert!(store.list_net_runs(10).expect("list").is_empty());
+    }
+
+    #[test]
+    fn evidence_collect_refuses_unknown_sources_and_records_an_empty_attempt() {
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let options: jsscan_core::model::Options =
+            serde_json::from_value(json!({"domain": "a.test"})).expect("options");
+        store.create_scan("ev1", &options).expect("create");
+        let app = App::new(Some(store.clone()));
+
+        let unknown = app.handle(
+            &Request::new("POST", "/api/scans/ev1/evidence/collect")
+                .with_body(br#"{"sources":["ct"]}"#.to_vec()),
+        );
+        assert_eq!(unknown.status, 400);
+        assert!(String::from_utf8_lossy(&unknown.body).contains("unknown evidence source"));
+
+        // Wayback is not a host source; with no responding hosts there is nothing to ask.
+        let nothing = app.handle(
+            &Request::new("POST", "/api/scans/ev1/evidence/collect")
+                .with_body(br#"{"sources":["wayback"]}"#.to_vec()),
+        );
+        assert_eq!(nothing.status, 400);
+        assert!(String::from_utf8_lossy(&nothing.body).contains("no responding in-scope hosts"));
+
+        let runs = jsscan_store::evidence_runs(&store, "ev1").expect("runs");
+        assert_eq!(runs.len(), 1, "the attempt is recorded");
+        assert_eq!(runs[0].rows_found, 0);
+
+        assert_eq!(
+            app.handle(
+                &Request::new("POST", "/api/scans/nope/evidence/collect").with_body(b"{}".to_vec())
+            )
+            .status,
+            404
+        );
     }
 }

@@ -132,6 +132,7 @@ compare "DELETE agent events" DELETE "/api/agent/events"
 compare "POST cancel (not running)" POST "/api/scans/m1/cancel"
 compare "DELETE crawl" DELETE "/api/scans/m1/crawl"
 compare "POST netvapt run (no iface)" POST "/api/m/netvapt/runs" '{}'
+compare "POST evidence collect (bad source)" POST "/api/scans/m1/evidence/collect" '{"sources":["ct"]}'
 compare "DELETE scan" DELETE "/api/scans/m2"
 compare "POST scans/delete" POST "/api/scans/delete" '{"ids":["m3","missing"]}' 
 

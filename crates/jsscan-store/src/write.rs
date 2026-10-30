@@ -163,6 +163,31 @@ pub struct EvidenceRow {
     pub fetched_at: String,
 }
 
+/// Record one evidence collection attempt.
+///
+/// Written even when nothing was found, so the tab can say "collected, nothing found"
+/// instead of "never collected".
+pub fn record_evidence_run(
+    store: &Store,
+    scan_id: &str,
+    sources: &[String],
+    rows_found: i64,
+    hosts: i64,
+) -> Result<()> {
+    store.db().execute(
+        "INSERT INTO scan_evidence_runs (scan_id, collected_at, sources_json, rows_found, hosts)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![
+            scan_id,
+            jsscan_core::timeutil::now_rfc3339_nano(),
+            serde_json::to_string(sources).unwrap_or_else(|_| "[]".to_string()),
+            rows_found,
+            hosts
+        ],
+    )?;
+    Ok(())
+}
+
 /// Record one evidence row's active-verification verdict.
 ///
 /// Ported from `MarkEvidenceVerified`. `verify_status` is the status the probe actually

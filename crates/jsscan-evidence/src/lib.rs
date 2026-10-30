@@ -1,6 +1,7 @@
 pub mod archive;
 pub mod archived;
 pub mod collect;
+pub mod fetch;
 pub mod hostlists;
 pub mod openapi;
 pub use archive::{commoncrawl, static_path, wayback_cdx, wayback_mimetype_detail, wayback_path};

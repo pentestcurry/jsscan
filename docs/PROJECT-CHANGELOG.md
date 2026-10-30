@@ -4679,6 +4679,15 @@ machine's DNS. TTL, CNAME chains, the port sweep, TLS validity and tech hints ar
 rather than guessed: they need a DNS client that reports record data and a certificate
 verifier.
 
+### 3.143 Rust cutover, wave 31: evidence collection (2026-10-29)
+
+`POST /api/scans/{id}/evidence/collect` answers from the Rust server. OpenAPI runs against the
+scan's responding in-scope hosts; the passive sources run against the domain. The target's
+bearer token is never sent to a public source, and the archive pass only runs when asked for
+or when the scan opted in. Wayback queries keep the archive's own backoff, because the CDX
+API rate-limits wildcard queries. The attempt is recorded even when it found nothing.
+
+
 ### 3.142 Rust cutover, wave 30: starting a LAN run (2026-10-29)
 
 `POST /api/m/netvapt/runs` answers from the Rust server: it validates the request before a
