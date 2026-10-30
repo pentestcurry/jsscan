@@ -1963,6 +1963,23 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 38 — the original code a source map carries (2026-10-29)
+
+A map's `sourcesContent` is unminified code the bundle never contained: `import`/`export` and
+`fetch("/api/…")` survive there where the bundle has `a`, `b`, `c`. The stage now reads it for
+everything the other stages read from a normal body — secrets, routes, parameters, module
+bindings — and attributes each finding to the original file, not to the map: the map is where
+the bytes travelled, the original is where the code lives.
+
+The map's `names` are persisted too (`scan_source_names`, capped at 5,000 per map, deduped by
+the table's key), so the source-names tab is populated by a Rust scan for the first time.
+
+Reachable originals (a source the map names but does not embed) are fetched once after the
+crawl, under the same same-host and robots checks as the map itself, and analysed the same
+way. **Divergence, recorded:** Go enqueues those as crawl items so they can also yield
+follow-on links; this fetches and scans them once. Same URLs, same scope checks, fewer
+follow-on edges.
+
 ## Wave 37 — module bindings (2026-10-29)
 
 The scan resolves one-hop export→import bindings from the modules it fetched: which exported

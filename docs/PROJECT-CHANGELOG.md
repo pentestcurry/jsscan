@@ -4679,6 +4679,14 @@ machine's DNS. TTL, CNAME chains, the port sweep, TLS validity and tech hints ar
 rather than guessed: they need a DNS client that reports record data and a certificate
 verifier.
 
+### 3.150 Rust cutover, wave 38: the original code a source map carries (2026-10-29)
+
+A source map's embedded original sources are now read for secrets, routes, parameters and
+module bindings, and each finding cites the original file rather than the map. The map's
+symbol names are persisted, so the source-names tab is populated by a Rust scan. Reachable
+originals are fetched once after the crawl under the same host and robots checks.
+
+
 ### 3.149 Rust cutover, wave 37: module bindings (2026-10-29)
 
 A Rust scan resolves one-hop export→import bindings from the modules it fetched, for both ESM

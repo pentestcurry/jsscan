@@ -60,6 +60,6 @@ pub use store::{Db, ReadPool, Store};
 pub use store_sources::{source_reliability, SourceReliabilityEntry};
 pub use vdp::{StoredVdpRecord, VdpRecordSummary};
 pub use write::{
-    insert_evidence, insert_module_exports, mark_evidence_verified, record_evidence_run,
-    BatchWriter, ModuleExportRow, DEFAULT_BATCH_SIZE, DEFAULT_FLUSH_INTERVAL,
+    insert_evidence, insert_module_exports, insert_source_names, mark_evidence_verified,
+    record_evidence_run, BatchWriter, ModuleExportRow, DEFAULT_BATCH_SIZE, DEFAULT_FLUSH_INTERVAL,
 };

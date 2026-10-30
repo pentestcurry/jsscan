@@ -62,6 +62,8 @@ pub struct ScanReport {
     pub probes: usize,
     /// Export→import bindings resolved from the fetched modules.
     pub module_bindings: usize,
+    /// Original identifiers persisted from source maps.
+    pub source_names: usize,
     pub evidence: usize,
     pub authdiff: usize,
     /// Verdicts written by the opt-in verification stage.
@@ -429,6 +431,7 @@ where
     let mut param_rows = 0usize;
     let mut finding_rows = 0usize;
     let mut probe_requests = 0usize;
+    let mut source_names = 0usize;
     // Header findings are per host; the map is shared across the crawl.
     let mut signal_seen: std::collections::HashMap<String, ()> = std::collections::HashMap::new();
     // Root responses feed the config-probe fingerprint; the crawl discards bodies, so
@@ -591,11 +594,30 @@ where
         let Some(payload) = jsscan_crawl::sourcemap::parse_payload(&response.body) else {
             continue;
         };
+        // The original identifiers: a minified bundle calls everything a/b/c, and these
+        // are the names the source used.
+        if !payload.names.is_empty() {
+            let host = url::Url::parse(map_url)
+                .ok()
+                .and_then(|parsed| parsed.host_str().map(|host| host.to_string()))
+                .unwrap_or_default();
+            let names = jsscan_crawl::cap_source_names(&payload.names);
+            let _ = jsscan_store::insert_source_names(store, scan_id, &host, map_url, &names);
+            source_names = names.len();
+        }
         for (index, name) in payload.sources.iter().enumerate() {
             if let Some(content) = payload.content(index) {
                 // Embedded: no request needed, and the finding cites the original.
                 let original = jsscan_crawl::original_source_url(map_url, name);
                 secrets += scan_and_store(store, scan_id, &original, content.as_bytes());
+                route_rows +=
+                    crate::routes::store_routes(store, scan_id, &original, content, &scope_hosts);
+                param_rows += crate::params::store_params(store, scan_id, &original, content);
+                let (exports, imports) = jsscan_crawl::module_binding::extract(content.as_bytes());
+                if !exports.is_empty() || !imports.is_empty() {
+                    module_exports.insert(original.clone(), exports);
+                    module_imports.insert(original.clone(), imports);
+                }
                 continue;
             }
 
@@ -621,6 +643,15 @@ where
             };
             if source.status == 200 {
                 secrets += scan_and_store(store, scan_id, &reachable, &source.body);
+                let text = String::from_utf8_lossy(&source.body).to_string();
+                route_rows +=
+                    crate::routes::store_routes(store, scan_id, &reachable, &text, &scope_hosts);
+                param_rows += crate::params::store_params(store, scan_id, &reachable, &text);
+                let (exports, imports) = jsscan_crawl::module_binding::extract(&source.body);
+                if !exports.is_empty() || !imports.is_empty() {
+                    module_exports.insert(reachable.clone(), exports);
+                    module_imports.insert(reachable.clone(), imports);
+                }
             }
         }
     }
@@ -782,6 +813,7 @@ where
     report.params = param_rows;
     report.findings = finding_rows;
     report.probes = probe_requests;
+    report.source_names = source_names;
 
     // The one-hop export→import bindings the crawl resolved. They are facts the modules
     // stated, so they persist even when the run stopped early and the crawl is partial.
@@ -2100,6 +2132,67 @@ mod tests {
         assert_eq!(rows[0]["exported_symbol"], "login");
         assert_eq!(rows[0]["source_url"], "https://a.test/src/auth.js");
         assert_eq!(rows[0]["ref_url"], "https://a.test/src/app.js");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_source_map_hands_over_the_original_names_and_code() {
+        let (store, path) = temp_store("sources");
+        let options = ScanOptions {
+            domain: "a.test".to_string(),
+            max_requests: 10,
+            enumerate: false,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+        };
+        let seeds = vec!["https://a.test/app.js".to_string()];
+        let map = br#"{
+            "version": 3,
+            "sources": ["../src/app.ts"],
+            "sourcesContent": ["fetch(\"/api/orig\");"],
+            "names": ["apiKey", "loadOrders"],
+            "mappings": ""
+        }"#;
+
+        let report = run_scan(&store, "scan-sources", &options, &seeds, |url| {
+            let (status, body): (u16, Vec<u8>) = if url.ends_with("app.js.map") {
+                (200, map.to_vec())
+            } else if url.ends_with("app.js") {
+                (
+                    200,
+                    b"fetch(\"/x\");//# sourceMappingURL=app.js.map".to_vec(),
+                )
+            } else {
+                (200, b"<html>nothing</html>".to_vec())
+            };
+            Ok(Fetched {
+                status,
+                headers: jsscan_crawl::http1::Head {
+                    status,
+                    headers: vec![("content-type".to_string(), "application/json".to_string())],
+                },
+                body,
+                body_hash: "hash".to_string(),
+            })
+        })
+        .expect("scan");
+
+        assert_eq!(report.source_names, 2, "both names are persisted");
+
+        let names = jsscan_store::load_source_names(&store, "scan-sources").expect("names");
+        assert_eq!(names.len(), 2);
+        assert!(names.iter().any(|row| row["name"] == "apiKey"));
+
+        let rows = jsscan_store::read_urls::load_urls(&store, "scan-sources").expect("urls");
+        let route = rows
+            .iter()
+            .find(|row| row.url == "/api/orig")
+            .expect("the embedded original contributes a route");
+        assert_eq!(
+            route.discovered_from, "https://a.test/src/app.ts",
+            "the finding cites the original file, not the map"
+        );
 
         let _ = std::fs::remove_file(&path);
     }

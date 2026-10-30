@@ -163,6 +163,39 @@ pub struct EvidenceRow {
     pub fetched_at: String,
 }
 
+/// Store the original identifiers a source map names.
+///
+/// Ported from `InsertSourceNames`: `INSERT OR IGNORE` because one symbol legitimately
+/// appears in several maps, and the table's primary key is the dedupe.
+pub fn insert_source_names(
+    store: &Store,
+    scan_id: &str,
+    host: &str,
+    source_url: &str,
+    names: &[String],
+) -> Result<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let mut conn = store.db();
+    let transaction = conn.transaction()?;
+    {
+        let mut statement = transaction.prepare(
+            "INSERT OR IGNORE INTO scan_source_names (scan_id, host, source_url, name)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for name in names {
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            statement.execute(rusqlite::params![scan_id, host, source_url, name])?;
+        }
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
 /// Store the export→import bindings a crawl resolved.
 ///
 /// Ported from `InsertModuleExports`: `INSERT OR IGNORE` because the same fact can be
