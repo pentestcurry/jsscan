@@ -1963,6 +1963,26 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 28 — the tools report (2026-10-29)
+
+`/api/tools` now answers from the Rust server: the registry of external enumerators, the Kali
+apt tools that have no `ToolSpec`, nuclei's availability and parsed version, the passive and
+recommended lists, and per-source reliability read from the scans that recorded it.
+
+Availability is measured. `subfinder-json` is the same executable in JSON mode, so the lookup
+uses the binary and the label stays the provenance. A binary that is installed but not on PATH
+is reported as `found_elsewhere` rather than missing — a Go install lands in `$GOPATH/bin`,
+which a default shell does not have on PATH, and "missing" there reads as a broken install.
+A platform with no known install command says so instead of inventing a package name.
+
+Reliability is `verified`-style honest: a source that returned zero names still ran, and a
+source that errored is counted as both run and failed, so the dashboard can stop pre-checking
+it. Unreadable `enum_json` rows contribute nothing rather than a false failure.
+
+The route gate compares the whole body against the Go server on the same machine and the same
+estate copy: **30/31 identical, 4 deferred, 0 differing**. The one "missing" line is the
+export route, which times out identically on both sides for the estate's largest scan.
+
 ## Wave 24 — the scan lifecycle (2026-10-29)
 
 `POST /cancel` and `/stop` flip a per-scan token the worker owns; the pipeline ends as

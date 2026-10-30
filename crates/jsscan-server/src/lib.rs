@@ -153,6 +153,7 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/api/health", &["GET"]),
     ("/api/build", &["GET"]),
     ("/api/modules", &["GET"]),
+    ("/api/tools", &["GET"]),
     ("/api/policy/proposal", &["GET"]),
     ("/api/policy/approve", &["POST"]),
     ("/api/scans", &["GET", "POST"]),
@@ -353,6 +354,7 @@ pub mod report;
 pub mod scope_import;
 pub mod serve;
 pub mod stream;
+pub mod tools;
 pub mod ui;
 pub use app::App;
 pub use serve::Server;

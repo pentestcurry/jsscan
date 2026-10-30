@@ -5,7 +5,5 @@
 # closed the route; adding one is a decision that needs a wave number and a reason.
 #
 # pattern                                    owner
-/api/tools                                   wave 6 (enum tool registry)
 /api/m/netvapt/*                             wave 12 (netvapt module)
 /api/debug/goroutines                        n/a (Go runtime dump; no Rust equivalent)
-/api/scans/*/diff                              wave 10 (platform diff)

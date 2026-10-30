@@ -105,6 +105,7 @@ impl App {
             "/api/health" => Response::json(200, json!({ "status": "ok" })),
             "/api/build" => Response::json(200, json!({ "build": ui::build_stamp() })),
             "/api/modules" => self.module_list(),
+            "/api/tools" => crate::tools::handler(self.store.as_ref()),
             "/api/policy/proposal" => self.policy_proposal(request),
             "/api/policy/approve" => self.policy_approve(request),
             "/api/scans" => {
@@ -2657,5 +2658,41 @@ mod tests {
                 .status,
             404
         );
+    }
+
+    #[test]
+    fn the_tools_report_names_every_registry_entry_and_reads_reliability_from_scans() {
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let options: jsscan_core::model::Options =
+            serde_json::from_value(json!({"domain": "a.test"})).expect("options");
+        store.create_scan("t1", &options).expect("create");
+        store
+            .db()
+            .execute(
+                "UPDATE scans SET enum_json=?1 WHERE id='t1'",
+                [r#"{"source_counts":{"certspotter":3,"ct":0},"source_errors":[{"source":"ct","error":"HTTP 502"}]}"#],
+            )
+            .expect("enum json");
+        let app = App::new(Some(store.clone()));
+
+        let response = app.handle(&Request::new("GET", "/api/tools"));
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).expect("json");
+
+        assert_eq!(body["registry"].as_array().expect("registry").len(), 5);
+        assert_eq!(body["kali"].as_array().expect("kali").len(), 4);
+        assert_eq!(body["nuclei"]["name"], "nuclei");
+        assert_eq!(body["passive"].as_array().expect("passive").len(), 6);
+        assert_eq!(body["recommended"]["tools"][0], "subfinder-json");
+
+        let reliability = &body["reliability"];
+        assert_eq!(reliability["certspotter"]["runs"], 1);
+        assert_eq!(reliability["certspotter"]["failed"], 0);
+        assert_eq!(
+            reliability["ct"]["runs"], 1,
+            "a source that errored still ran"
+        );
+        assert_eq!(reliability["ct"]["failed"], 1);
     }
 }

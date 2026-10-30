@@ -18,6 +18,7 @@ pub mod compare;
 pub mod discover;
 pub mod resolve;
 pub mod sources;
+pub mod tools;
 pub mod wildcard;
 
 /// Canonicalise a root domain, `None` if it cannot be one.

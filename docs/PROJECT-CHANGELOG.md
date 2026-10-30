@@ -4679,6 +4679,18 @@ machine's DNS. TTL, CNAME chains, the port sweep, TLS validity and tech hints ar
 rather than guessed: they need a DNS client that reports record data and a certificate
 verifier.
 
+### 3.140 Rust cutover, wave 28: the tools report (2026-10-29)
+
+`/api/tools` answers from the Rust server. Availability is measured, not assumed: the lookup
+uses the binary rather than the label (`subfinder-json` is subfinder in JSON mode), a binary
+installed but not on PATH is named as `found_elsewhere` instead of reported missing, and a
+platform with no known install command says so. Reliability is read from the scans: a source
+that returned nothing still ran, and one that errored counts as run and failed.
+
+The route gate compares the full body on the same machine and estate: 30/31 identical,
+4 deferred, 0 differing.
+
+
 ### 3.136 Rust cutover, wave 24: stop, resume, rescan and crawl start (2026-10-29)
 
 The lifecycle answers. A stop flips the token the worker owns and the pipeline ends as
