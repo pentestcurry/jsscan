@@ -839,6 +839,7 @@ dependencies = [
  "oxc_ast_visit",
  "oxc_parser",
  "oxc_span",
+ "regex",
 ]
 
 [[package]]
@@ -935,6 +936,7 @@ dependencies = [
  "jsscan-net",
  "jsscan-nuclei",
  "jsscan-secrets",
+ "jsscan-signals",
  "jsscan-store",
  "regex",
  "serde",

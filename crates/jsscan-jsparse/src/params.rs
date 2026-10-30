@@ -83,6 +83,7 @@ pub fn extract(source: &str, source_url: &str) -> Vec<ParamCandidate> {
 
     let mut out = walker.query;
     out.extend(walker.body);
+    out.extend(graphql_params(source, source_url));
 
     // The unbound pass, gated exactly as Go gates it: only a file with no bound query
     // reaches it, because otherwise minified one-letter variables dominate.
@@ -599,6 +600,97 @@ pub fn query_keys_in_url(endpoint: &str) -> Vec<String> {
         .collect()
 }
 
+/// GraphQL operations a body declares, as `graphql` parameters.
+///
+/// Ported from `extractGraphQLParams`. An operation is bound to POST (the transport GraphQL
+/// servers accept) and to the endpoint literal the same file names, when it names one. The
+/// shape carries the operation and its declared variables — the part of a replay request
+/// would actually send.
+pub fn graphql_params(body: &str, source_url: &str) -> Vec<ParamCandidate> {
+    if body.is_empty() {
+        return Vec::new();
+    }
+    let endpoint = graphql_endpoint_literal(body);
+    let operation = match regex::Regex::new(
+        r"(query|mutation)\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*\(([^)]{0,200})\))?",
+    ) {
+        Ok(pattern) => pattern,
+        Err(_) => return Vec::new(),
+    };
+
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for captures in operation.captures_iter(body) {
+        let name = &captures[2];
+        if name.is_empty() || !seen.insert(name.to_string()) {
+            continue;
+        }
+        let kind = &captures[1];
+        let variables = captures.get(3).map(|list| list.as_str()).unwrap_or("");
+        out.push(ParamCandidate {
+            name: name.to_string(),
+            param_type: "graphql",
+            source_url: source_url.to_string(),
+            method: "POST".to_string(),
+            endpoint: endpoint.clone(),
+            body_shape: graphql_shape(kind, name, variables),
+            content_type: "application/json".to_string(),
+            bound: !endpoint.is_empty(),
+            value_kind: kind_from_name(name),
+            occurrences: 1,
+        });
+    }
+    out
+}
+
+/// The GraphQL endpoint literal this body names, if any.
+fn graphql_endpoint_literal(body: &str) -> String {
+    let Ok(quoted) = regex::Regex::new(r#"["']([^"']{1,200})["']"#) else {
+        return String::new();
+    };
+    for captures in quoted.captures_iter(body) {
+        let value = &captures[1];
+        let lower = value.to_lowercase();
+        if lower.contains("graphql") || lower.contains("gql") {
+            return value.trim_end_matches([' ', '\t', ',']).to_string();
+        }
+    }
+    String::new()
+}
+
+/// `{"query":"GetUser","variables":{userId,filters}}`, as the operation declares it.
+fn graphql_shape(kind: &str, name: &str, var_list: &str) -> String {
+    let mut shape = format!("{{\"{kind}\":\"{name}\"");
+    let variables = graphql_variables(var_list);
+    if !variables.is_empty() {
+        shape.push_str(",\"variables\":{");
+        shape.push_str(&variables);
+        shape.push('}');
+    }
+    shape.push('}');
+    shape
+}
+
+/// The `$name` variables a declaration list carries, capped at ten.
+fn graphql_variables(var_list: &str) -> String {
+    if var_list.is_empty() {
+        return String::new();
+    }
+    let Ok(variable) = regex::Regex::new(r"\$([A-Za-z_][A-Za-z0-9_]*)") else {
+        return String::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for captures in variable.captures_iter(var_list).take(10) {
+        let name = &captures[1];
+        if name.is_empty() || !seen.insert(name.to_string()) {
+            continue;
+        }
+        out.push(name.to_string());
+    }
+    out.join(",")
+}
+
 /// The placeholder kind a name implies.
 ///
 /// Ported from `KindFromPlaceholderName`. It is a guess by design: the verifier hydrates a
@@ -773,4 +865,48 @@ mod tests {
             "uuid"
         );
     }
+}
+
+#[test]
+fn a_graphql_operation_is_bound_to_its_endpoint_and_variables() {
+    let body = r#"
+            const endpoint = "/api/graphql";
+            const q = `query GetUser($id: ID!, $filters: Filter) { user(id: $id) { name } }`;
+            fetch(endpoint, { method: "POST", body: JSON.stringify({ query: q }) });
+        "#;
+    let params = graphql_params(body, "https://a.test/app.js");
+    assert_eq!(params.len(), 1);
+    let operation = &params[0];
+    assert_eq!(operation.name, "GetUser");
+    assert_eq!(operation.param_type, "graphql");
+    assert_eq!(operation.method, "POST");
+    assert_eq!(operation.endpoint, "/api/graphql");
+    assert!(operation.bound, "the file names an endpoint");
+    assert_eq!(
+        operation.body_shape,
+        r#"{"query":"GetUser","variables":{id,filters}}"#
+    );
+    assert_eq!(operation.content_type, "application/json");
+}
+
+#[test]
+fn an_operation_without_an_endpoint_is_kept_unbound() {
+    let params = graphql_params(
+        "mutation CreateOrder($input: OrderInput!) { createOrder(input: $input) { id } }",
+        "https://a.test/app.js",
+    );
+    assert_eq!(params.len(), 1);
+    assert!(!params[0].bound, "no endpoint was seen, so none is claimed");
+    assert_eq!(
+        params[0].body_shape,
+        r#"{"mutation":"CreateOrder","variables":{input}}"#
+    );
+}
+
+#[test]
+fn the_variable_list_is_capped_and_deduplicated() {
+    let list = "($a: Int, $b: Int, $a: Int)";
+    assert_eq!(graphql_variables(list), "a,b");
+    let long = "( $v1:Int $v2:Int $v3:Int $v4:Int $v5:Int $v6:Int $v7:Int $v8:Int $v9:Int $v10:Int $v11:Int )";
+    assert_eq!(graphql_variables(long).split(',').count(), 10);
 }

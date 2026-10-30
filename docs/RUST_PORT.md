@@ -1963,6 +1963,26 @@ the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work direc
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
 
+## Wave 40 — GraphQL operations as parameters (2026-10-29)
+
+A bundle's GraphQL operations are now stored as `graphql` parameters: the operation name, the
+endpoint the same file names, POST as the transport, the declared variables in the body shape
+and `application/json` as the content type.
+
+Three details are ported rather than approximated:
+
+- **The endpoint comes from a quoted literal in the same file** — never guessed from the
+  operation name. An operation with no endpoint is kept **unbound**, which is the same
+  distinction the other parameter types make.
+- **The shape is `{"query":"GetUser","variables":{id,filters}}`**, built from the declaration
+  list, capped at ten variables and deduplicated.
+- **Path-style arguments inside the operation body are not modelled** — the declared variable
+  list is what a replay request actually carries at this level.
+
+**Not ported:** the active introspection probe (`ProbeGraphQL`: `__typename` detection,
+introspection query, APQ probe, typo suggestions) and the schema-derived parameters it
+produces. That needs its own request budget and is a network stage, not a parse.
+
 ## Wave 39 — the chunks a bundle loads lazily (2026-10-29)
 
 Webpack chunk manifests, chunk maps and Vite asset/dynamic-import paths are read from every

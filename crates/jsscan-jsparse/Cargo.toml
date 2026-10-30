@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+regex = "1"
 oxc_allocator = "0.145"
 oxc_ast = "0.145"
 oxc_parser = "0.145"

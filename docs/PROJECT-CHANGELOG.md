@@ -4679,6 +4679,14 @@ machine's DNS. TTL, CNAME chains, the port sweep, TLS validity and tech hints ar
 rather than guessed: they need a DNS client that reports record data and a certificate
 verifier.
 
+### 3.152 Rust cutover, wave 40: GraphQL operations as parameters (2026-10-29)
+
+GraphQL operations found in a bundle are stored as parameters with their declared variables,
+the endpoint the same file names, POST as the transport and JSON as the content type. An
+operation without an endpoint stays unbound rather than being attached to a guess. The active
+introspection probe remains unported.
+
+
 ### 3.151 Rust cutover, wave 39: the chunks a bundle loads lazily (2026-10-29)
 
 Webpack manifests, chunk maps and Vite dynamic imports are read from every bundle, and the
