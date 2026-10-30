@@ -14,6 +14,7 @@ serde.workspace = true
 serde_json = "1"
 sha2.workspace = true
 jsscan-store = { path = "../jsscan-store" }
+rusqlite.workspace = true
 jsscan-module = { path = "../jsscan-module" }
 jsscan-vdp = { path = "../jsscan-vdp" }
 jsscan-harnesspolicy = { path = "../jsscan-harnesspolicy" }

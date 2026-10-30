@@ -163,6 +163,26 @@ pub struct EvidenceRow {
     pub fetched_at: String,
 }
 
+/// Record one evidence row's active-verification verdict.
+///
+/// Ported from `MarkEvidenceVerified`. `verify_status` is the status the probe actually
+/// saw, or 0 when the probe could not ask; the note carries why, because "the provider
+/// refused" and "the probe failed" both leave `verified=0` and only the note separates them.
+pub fn mark_evidence_verified(
+    store: &Store,
+    scan_id: &str,
+    id: i64,
+    verified: bool,
+    status: i64,
+    note: &str,
+) -> Result<()> {
+    store.db().execute(
+        "UPDATE scan_evidence SET verified=?1, verify_status=?2, note=?3 WHERE id=?4 AND scan_id=?5",
+        rusqlite::params![i64::from(verified), status, note, id, scan_id],
+    )?;
+    Ok(())
+}
+
 /// Record one active-verification verdict and the reason behind it.
 ///
 /// A verified pair is promoted to `critical`; a checked pair keeps its severity (the JS

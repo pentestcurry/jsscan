@@ -172,6 +172,10 @@ impl App {
             }
             "/api/scans/{}/findings" => self.findings(&params[0]),
             "/api/scans/{}/evidence" => self.evidence(request, &params[0]),
+            "/api/scans/{}/evidence/verify" => match &self.store {
+                Some(store) => crate::evidence_verify::handler(store, request, &params[0]),
+                None => scan_not_found(),
+            },
             "/api/scans/{}/module-exports" => self.module_exports(request, &params[0]),
             "/api/scans/{}/source-names" => self.source_names(&params[0]),
             "/api/scans/{}/verify-secrets" => self.verify_secrets(request, &params[0]),
@@ -2594,6 +2598,64 @@ mod tests {
                 .iter()
                 .any(|warning| warning.as_str().unwrap_or("").starts_with("render:")),
             "a missing browser is a persisted warning: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn verifier_skips_rows_it_must_not_ask_and_refuses_auth_without_a_token() {
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let options: jsscan_core::model::Options =
+            serde_json::from_value(json!({"domain": "a.test"})).expect("options");
+        store.create_scan("e1", &options).expect("create");
+        store
+            .db()
+            .execute_batch(
+                "INSERT INTO scan_hosts (scan_id, host, status) VALUES ('e1','dead.test','dead');
+                 INSERT INTO scan_evidence (scan_id, source, host, kind, path, url, method, fetched_at)
+                   VALUES ('e1','openapi','dead.test','path','/api/x','','GET','2024-01-01');
+                 INSERT INTO scan_evidence (scan_id, source, host, kind, path, url, method, fetched_at)
+                   VALUES ('e1','openapi','dead.test','path','/api/{id}','','GET','2024-01-01');",
+            )
+            .expect("seed");
+        let app = App::new(Some(store.clone()));
+
+        assert!(
+            crate::match_route(crate::ROUTES, "/api/scans/e1/evidence/verify").is_some(),
+            "the route table must contain the verifier"
+        );
+        let count: i64 = store
+            .read_db()
+            .query_row(
+                "SELECT COUNT(*) FROM scan_evidence WHERE scan_id='e1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(count, 2, "the seed landed");
+        let response = app.handle(
+            &Request::new("POST", "/api/scans/e1/evidence/verify").with_body(b"{}".to_vec()),
+        );
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).expect("json");
+        assert_eq!(body["checked"], 0);
+        assert_eq!(
+            body["skipped"], 2,
+            "a host the scan does not hold alive is not probed"
+        );
+        assert_eq!(body["auth_used"], false);
+
+        let refused = app.handle(
+            &Request::new("POST", "/api/scans/e1/evidence/verify")
+                .with_body(br#"{"use_auth":true}"#.to_vec()),
+        );
+        assert_eq!(refused.status, 400);
+        assert!(String::from_utf8_lossy(&refused.body).contains("no auth_config"));
+
+        assert_eq!(
+            app.handle(&Request::new("POST", "/api/scans/nope/evidence/verify"))
+                .status,
+            404
         );
     }
 }
