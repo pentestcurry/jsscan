@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "pack": "jsdetect",
+  "sources": {
+    "gitleaks": {
+      "url": "https://github.com/gitleaks/gitleaks",
+      "kind": "snapshot",
+      "retrieved_at": "2026-11-02",
+      "sha256": null
+    },
+    "trufflehog": {
+      "url": "https://github.com/trufflesecurity/trufflehog",
+      "kind": "snapshot",
+      "retrieved_at": "2026-11-02",
+      "sha256": null
+    },
+    "research_17": {
+      "url": "research/17-ai-provider-detectors.md",
+      "kind": "first-party",
+      "retrieved_at": "2026-11-02",
+      "sha256": null
+    },
+    "research_18": {
+      "url": "research/18-uncatalogued-credential-families.md",
+      "kind": "first-party",
+      "retrieved_at": "2026-11-02",
+      "sha256": null
+    }
+  }
+}

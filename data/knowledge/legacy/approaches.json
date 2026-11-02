@@ -1,0 +1,547 @@
+{
+  "_generated": "generated from netvapt-20261102-35dabf2b9ad5; do not edit",
+  "approaches": [
+    {
+      "check": "nmap -Pn -p{port} --script ftp-anon {ip}",
+      "claim": "FTP is exposed on {ip}:{port}",
+      "confidence": "medium",
+      "cpes": [],
+      "id": "ftp-exposed",
+      "ports": [
+        21
+      ],
+      "products": [],
+      "rationale": "Cleartext file transfer; anonymous access may also be allowed.",
+      "services": [
+        "ftp"
+      ],
+      "severity": "medium",
+      "states": [],
+      "tools": [
+        {
+          "kind": "nmap-script",
+          "script": "ftp-anon"
+        },
+        {
+          "kind": "tcp-banner"
+        }
+      ],
+      "versions": []
+    },
+    {
+      "check": "nmap -Pn -p{port} -sV {ip}",
+      "claim": "SSH is exposed on {ip}:{port}",
+      "confidence": "medium",
+      "cpes": [],
+      "id": "ssh-exposed",
+      "ports": [
+        22
+      ],
+      "products": [],
+      "rationale": "Remote shell is reachable; verify the version and password policy.",
+      "services": [
+        "ssh"
+      ],
+      "severity": "low",
+      "states": [],
+      "tools": [
+        {
+          "kind": "nmap-service"
+        },
+        {
+          "kind": "tcp-banner"
+        }
+      ],
+      "versions": []
+    },
+    {
+      "check": "nmap -Pn -p{port} -sV {ip}",
+      "claim": "Telnet is exposed on {ip}:{port}",
+      "confidence": "medium",
+      "cpes": [],
+      "id": "telnet-exposed",
+      "ports": [
+        23
+      ],
+      "products": [],
+      "rationale": "Cleartext remote shell: credentials and session data cross the wire.",
+      "services": [
+        "telnet"
+      ],
+      "severity": "high",
+      "states": [],
+      "tools": [
+        {
+          "kind": "tcp-banner"
+        }
+      ],
+      "versions": []
+    },
+    {
+      "check": "nmap -Pn -p{port} --script http-title,http-headers {ip}",
+      "claim": "HTTP service may expose an admin panel or version details on {ip}:{port}",
+      "confidence": "medium",
+      "cpes": [],
+      "id": "http-surface",
+      "ports": [
+        80,
+        443,
+        8080,
+        8443
+      ],
+      "products": [],
+      "rationale": "Title and headers often identify an admin surface or an outdated server.",
+      "services": [
+        "http",
+        "http-alt",
+        "http-proxy",
+        "https",
+        "https-alt",
+        "ssl/http"
+      ],
+      "severity": "medium",
+      "states": [],
+      "tools": [
+        {
+          "kind": "nmap-script",
+          "script": "http-title,http-headers"
+        },
+        {
+          "kind": "http-get",
+          "path": "/"
+        }
+      ],
+      "versions": []
+    },
+    {
+      "check": "nmap -Pn -p{port} --script ssl-cert,ssl-enum-ciphers {ip}",
+      "claim": "TLS endpoint needs certificate and protocol validation on {ip}:{port}",
+      "confidence": "medium",
+      "cpes": [],
+      "id": "tls-endpoint",
+      "ports": [
+        443,
+        465,
+        636,
+        993,
+        995,
+        8443
+      ],
+      "products": [],
+      "rationale": "Expiry, SAN mismatch, self-signing or weak protocol versions are common and observable.",
+      "services": [
+        "https",
+        "https-alt",
+        "ssl/http",
+        "ssl/https"
+      ],
+      "severity": "medium",
+      "states": [],
+      "tools": [
+        {
+          "kind": "nmap-script",
+          "script": "ssl-cert,ssl-enum-ciphers"
+        },
+        {
+          "kind": "openssl"
+        },
+        {
+          "kind": "tcp-banner"
+        }
+      ],
+      "versions": []
+    },
+    {
+      "check": "nmap -Pn -p{port} --script smb-os-discovery {ip}",
+      "claim": "SMB may disclose OS, hostname or domain details",
+      "confidence": "medium",
+      "cpes": [],
+      "id": "smb-discovery",
+      "ports": [
+        445,
+        139
+      ],
+      "products": [],
+      "rationale": "SMB negotiation often exposes the Windows build and domain, which sharpens the next checks.",
+      "services": [
+        "microsoft-ds",
+        "smb",
+        "netbios-ssn"
+      ],
+      "severity": "medium",
+      "states": [],
+      "tools": [
+        {
+          "kind": "nmap-script",
+          "script": "smb-os-discovery"
+        },
+        {
+          "kind": "smbclient"
+        },
+        {
+          "kind": "tcp-banner"
+        }
+      ],
+      "versions": []
+    },
+    {
+      "check": "nmap -Pn -p{port} --script smb2-security-mode {ip}",
+      "claim": "SMB signing may not be required on {ip}:{port}",
+      "confidence": "medium",
+      "cpes": [],
+      "id": "smb-signing",
+      "ports": [
+        445,
+        139
+      ],
+      "products": [],
+      "rationale": "SMB is reachable. If signing is not required, an on-path attacker can relay the session.",
+      "services": [
+        "microsoft-ds",
+        "smb",
+        "netbios-ssn"
+      ],
+      "severity": "high",
+      "states": [],
+      "tools": [
+        {
+          "kind": "nmap-script",
+          "script": "smb2-security-mode"
+        },
+        {
+          "kind": "tcp-banner"
+        }
+      ],
+      "versions": []
+    },
+    {
+      "check": "nmap -Pn -p{port} --script smb-protocols {ip}",
+      "claim": "SMBv1 may be enabled on {ip}:{port}",
+      "confidence": "medium",
+      "cpes": [],
+      "id": "smbv1",
+      "ports": [
+        445,
+        139
+      ],
+      "products": [],
+      "rationale": "The SMB service is reachable; legacy SMBv1 is unsafe and should be disabled.",
+      "services": [
+        "microsoft-ds",
+        "smb",
+        "netbios-ssn"
+      ],
+      "severity": "high",
+      "states": [],
+      "tools": [
+        {
+          "kind": "nmap-script",
+          "script": "smb-protocols"
+        },
+        {
+          "kind": "tcp-banner"
+        }
+      ],
+      "versions": []
+    },
+    {
+      "check": "nmap -Pn -p{port} -sV {ip}",
+      "claim": "Printer service is exposed on {ip}:{port}",
+      "confidence": "medium",
+      "cpes": [],
+      "id": "printer-exposed",
+      "ports": [
+        631,
+        9100
+      ],
+      "products": [],
+      "rationale": "IPP or raw printing is reachable; unauthenticated printing and information disclosure are common.",
+      "services": [
+        "ipp",
+        "jetdirect"
+      ],
+      "severity": "medium",
+      "states": [],
+      "tools": [
+        {
+          "kind": "tcp-banner"
+        }
+      ],
+      "versions": []
+    },
+    {
+      "check": "nmap -Pn -p{port} --script vmware-version {ip}",
+      "claim": "VMware Authentication Daemon is exposed on {ip}:{port}",
+      "confidence": "medium",
+      "cpes": [],
+      "id": "vmware-auth-exposed",
+      "ports": [
+        902,
+        903,
+        8222
+      ],
+      "products": [],
+      "rationale": "The VMware management service is reachable; management interfaces should be isolated and its version reviewed.",
+      "services": [
+        "vmware-auth"
+      ],
+      "severity": "high",
+      "states": [],
+      "tools": [
+        {
+          "kind": "nmap-script",
+          "script": "vmware-version"
+        },
+        {
+          "kind": "tcp-banner"
+        }
+      ],
+      "versions": []
+    },
+    {
+      "check": "nmap -Pn -p{port} -sV {ip}",
+      "claim": "Database service is exposed on {ip}:{port}",
+      "confidence": "medium",
+      "cpes": [],
+      "id": "database-exposed",
+      "ports": [
+        1433,
+        1521,
+        3306,
+        5432
+      ],
+      "products": [],
+      "rationale": "A database port is reachable from the assessed segment; authentication and network ACLs need review.",
+      "services": [
+        "ms-sql-s",
+        "oracle",
+        "mysql",
+        "postgresql"
+      ],
+      "severity": "high",
+      "states": [],
+      "tools": [
+        {
+          "kind": "nmap-service"
+        },
+        {
+          "kind": "tcp-banner"
+        }
+      ],
+      "versions": []
+    },
+    {
+      "check": "showmount -e {ip}",
+      "claim": "NFS export may be readable on {ip}",
+      "confidence": "medium",
+      "cpes": [],
+      "id": "nfs-exposed",
+      "ports": [
+        2049
+      ],
+      "products": [],
+      "rationale": "NFS is reachable; exports are sometimes world-readable or writable.",
+      "services": [
+        "nfs"
+      ],
+      "severity": "high",
+      "states": [],
+      "tools": [
+        {
+          "kind": "showmount"
+        }
+      ],
+      "versions": []
+    },
+    {
+      "check": "nmap -Pn -p{port} --script rdp-ntlm-info {ip}",
+      "claim": "RDP is exposed on {ip}:{port}",
+      "confidence": "medium",
+      "cpes": [],
+      "id": "rdp-exposed",
+      "ports": [
+        3389
+      ],
+      "products": [],
+      "rationale": "Remote Desktop is reachable from the assessed segment; NLA and TLS posture are not yet verified.",
+      "services": [
+        "ms-wbt-server",
+        "rdp"
+      ],
+      "severity": "high",
+      "states": [],
+      "tools": [
+        {
+          "kind": "nmap-script",
+          "script": "rdp-ntlm-info"
+        },
+        {
+          "kind": "tcp-banner"
+        }
+      ],
+      "versions": []
+    },
+    {
+      "check": "nmap -Pn -p{port} --script vnc-info {ip}",
+      "claim": "VNC is exposed on {ip}:{port}",
+      "confidence": "medium",
+      "cpes": [],
+      "id": "vnc-exposed",
+      "ports": [
+        5900
+      ],
+      "products": [],
+      "rationale": "Remote desktop is reachable; authentication strength is not yet verified.",
+      "services": [
+        "vnc"
+      ],
+      "severity": "high",
+      "states": [],
+      "tools": [
+        {
+          "kind": "nmap-script",
+          "script": "vnc-info"
+        },
+        {
+          "kind": "tcp-banner"
+        }
+      ],
+      "versions": []
+    },
+    {
+      "check": "curl -s -o /dev/null -w '%{http_code}' http://{ip}:{port}/wsman",
+      "claim": "WinRM is exposed on {ip}:{port}",
+      "confidence": "medium",
+      "cpes": [],
+      "id": "winrm-exposed",
+      "ports": [
+        5985,
+        5986
+      ],
+      "products": [],
+      "rationale": "Remote management is reachable; confirm authentication and HTTP/TLS configuration.",
+      "services": [
+        "wsman",
+        "winrm"
+      ],
+      "severity": "high",
+      "states": [],
+      "tools": [
+        {
+          "kind": "http-get",
+          "path": "/wsman"
+        },
+        {
+          "kind": "tcp-banner"
+        }
+      ],
+      "versions": []
+    },
+    {
+      "check": "redis-cli -h {ip} -p {port} PING",
+      "claim": "Redis may be unauthenticated on {ip}:{port}",
+      "confidence": "medium",
+      "cpes": [],
+      "id": "redis-open",
+      "ports": [
+        6379
+      ],
+      "products": [],
+      "rationale": "Redis is reachable. PING/INFO often work without authentication when exposed.",
+      "services": [
+        "redis"
+      ],
+      "severity": "critical",
+      "states": [],
+      "tools": [
+        {
+          "kind": "nmap-script",
+          "script": "redis-info"
+        },
+        {
+          "kind": "tcp-probe"
+        }
+      ],
+      "versions": []
+    },
+    {
+      "check": "curl -s http://{ip}:{port}/",
+      "claim": "Elasticsearch may be unauthenticated on {ip}:{port}",
+      "confidence": "medium",
+      "cpes": [],
+      "id": "elastic-open",
+      "ports": [
+        9200
+      ],
+      "products": [],
+      "rationale": "The HTTP API is reachable; the root document often leaks cluster details.",
+      "services": [
+        "elasticsearch"
+      ],
+      "severity": "high",
+      "states": [],
+      "tools": [
+        {
+          "kind": "http-get",
+          "path": "/"
+        }
+      ],
+      "versions": []
+    },
+    {
+      "check": "printf 'stats\\r\\n' | nc {ip} {port}",
+      "claim": "Memcached is exposed on {ip}:{port}",
+      "confidence": "medium",
+      "cpes": [],
+      "id": "memcached-open",
+      "ports": [
+        11211
+      ],
+      "products": [],
+      "rationale": "Memcached has no authentication; stats and cached data may be readable.",
+      "services": [
+        "memcached"
+      ],
+      "severity": "high",
+      "states": [],
+      "tools": [
+        {
+          "kind": "nmap-script",
+          "script": "memcached-info"
+        },
+        {
+          "kind": "tcp-probe"
+        }
+      ],
+      "versions": []
+    },
+    {
+      "check": "mongosh --host {ip} --port {port} --eval 'db.version()'",
+      "claim": "MongoDB may allow unauthenticated access on {ip}:{port}",
+      "confidence": "medium",
+      "cpes": [],
+      "id": "mongo-open",
+      "ports": [
+        27017
+      ],
+      "products": [],
+      "rationale": "The database port is reachable; authentication is not yet verified.",
+      "services": [
+        "mongodb"
+      ],
+      "severity": "critical",
+      "states": [],
+      "tools": [
+        {
+          "kind": "nmap-script",
+          "script": "mongodb-info"
+        },
+        {
+          "kind": "tcp-banner"
+        }
+      ],
+      "versions": []
+    }
+  ],
+  "version": 1
+}

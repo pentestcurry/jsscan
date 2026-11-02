@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "pack": "netvapt",
+  "sources": {
+    "nmap_nse": {
+      "url": "https://nmap.org/nsedoc/",
+      "kind": "manual-watch",
+      "retrieved_at": "2026-11-02",
+      "sha256": null
+    },
+    "nvd": {
+      "url": "https://nvd.nist.gov/",
+      "kind": "api",
+      "retrieved_at": "2026-11-02",
+      "sha256": null
+    },
+    "cisa_kev": {
+      "url": "https://www.cisa.gov/known-exploited-vulnerabilities-catalog",
+      "kind": "api",
+      "retrieved_at": "2026-11-02",
+      "sha256": null
+    },
+    "epss": {
+      "url": "https://www.first.org/epss/",
+      "kind": "api",
+      "retrieved_at": "2026-11-02",
+      "sha256": null
+    },
+    "ptes": {
+      "url": "http://www.pentest-standard.org/",
+      "kind": "manual-watch",
+      "retrieved_at": "2026-11-02",
+      "sha256": null
+    },
+    "owasp_wstg": {
+      "url": "https://owasp.org/www-project-web-security-testing-guide/",
+      "kind": "manual-watch",
+      "retrieved_at": "2026-11-02",
+      "sha256": null
+    }
+  }
+}

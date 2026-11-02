@@ -1,4 +1,6 @@
-/data/
+/data/*
+!/data/knowledge/
+!/data/knowledge/**
 /logs/
 /bin/
 /internal/secrets/testdata/secretbench/
@@ -10,6 +12,18 @@
 /enum
 /serve
 /jsscan-serve
+
+# Rust helper build output. netprobe/Cargo.lock is committed on purpose: it pins
+# the three crates the probe depends on.
+/netprobe/target/
+
+# Rust workspace build output (the port). Cargo.lock is committed: the workspace
+# ships binaries, so the lockfile is the reproducible build.
+/target/
+
+# Python bytecode from the knowledge lifecycle tools
+__pycache__/
+*.pyc
 
 # Root scratch scripts from the dashboard test loops (per-run harness, not tooling)
 /_*.py

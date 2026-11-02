@@ -5,6 +5,37 @@
 recommendation names the file it would touch. 5,500+ lines, 800+ citations,
 18 research topics and one build plan.*
 
+## Where the knowledge lives now (2026-11-02)
+
+The runtime does **not** read this folder. It reads the compiled packs:
+
+| Layer | Path | Role |
+| --- | --- | --- |
+| Authoring | `research/knowledge/` | The only surface that compiles: Markdown rows with `safety`, `status`, `reviewed`, `gain`, `tools` and `source` |
+| Compiled | `data/knowledge/` | `manifest.json` + one `catalog.json` per pack, versioned, hashed, never hand-edited |
+| Runtime | `crates/jsscan-server`, `internal/secrets` | Load the artifact; no port tables, profiles or CVE ranges in code |
+
+Two packs, one contract, separate safety models: **`netvapt`** and **`jsdetect`**. Start at
+[`knowledge/README.md`](knowledge/README.md); the lifecycle is
+[`knowledge/lifecycle.md`](knowledge/lifecycle.md), the row contract is
+[`knowledge/schema.md`](knowledge/schema.md).
+
+Everything else in this directory is **evidence**, not runtime input:
+
+- `01–19-*.md` — the measurements and arguments behind the `jsdetect` rows and the scanner's
+  non-knowledge backlog. Detector records cite them; they are not compiled.
+- `2026-10-23/` — a dated research round; archive.
+- `catalogues/` — pinned upstream catalogues used to measure coverage; archive.
+- `tools/` — the measuring tools (`labeler/`, `corpus_metrics.py`) and the knowledge lifecycle
+  scripts under `tools/knowledge/`.
+- `research_on_different_scenarios_and_port_scenarios/` — a redirect; the `netvapt` corpus moved
+  to `knowledge/netvapt/`.
+
+The knowledge pipeline is `propose → validate → promote → build → pin`. The row is a hypothesis;
+only `status=implemented` + `safety=passive|safe` + an implemented tool/interpreter may run, and
+`state_changing` needs a rollback and a human. `19-the-build-plan.md` is a historical build plan,
+not the current lifecycle.
+
 ## What this is
 
 A working research folder, not a document. The question is narrow: **the
@@ -12,8 +43,9 @@ scanner finds 2,023 named values against 201,863 secret rows — 1% of them
 named, and the rest high-entropy strings nobody can act on. What would move
 that, and what would it cost?**
 
-**Start with [19-the-build-plan.md](19-the-build-plan.md)** ✓ — it is the
-executable reading of everything below ✓.
+**For the runtime knowledge, start at [knowledge/README.md](knowledge/README.md).**
+For the historical argument behind the detector work, [19-the-build-plan.md](19-the-build-plan.md)
+is the executable reading of everything below.
 
 > **A correction, 2026-10-22 07:50** ✓: the numbers below were first taken
 > from **one scan** (the big upstox crawl ✓) and called the estate's ✗. The

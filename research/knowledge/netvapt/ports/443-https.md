@@ -1,0 +1,105 @@
+# 443/tcp — HTTPS (TLS termination, HTTP/2 and HTTP/3 edge)
+
+## Scope and safety
+
+- Handshake-level checks only against hostnames and IPs in scope; SNI fuzzing is limited to the client's own certificate SAN list and agreed internal names, because an unknown SNI probe can expose other tenants on shared infrastructure.
+- No DoS-class testing: no renegotiation storms, no oversized-ClientHello floods, no HTTP/2 rapid-reset or continuation floods, no 0-RTT replay campaigns beyond a single idempotency observation on a staging endpoint.
+- Crypto weakness is established by observing negotiation results (one handshake per configuration), never by running brute force, padding-oracle harvesting or downgrade loops against production.
+- Rate: ≤ 2 handshakes/second per endpoint for scripted runs; `testssl.sh` and `sslyze` run in read-only scan mode against agreed targets with their default per-target pacing.
+- Never validate a certificate problem by impersonating a CA, never intercept live user traffic, and never test mTLS bypass beyond a single unauthenticated connection attempt.
+
+## Fingerprint signals
+
+- **Stack from the handshake:** cipher-suite ordering and offered extensions identify the terminator — `nginx` with OpenSSL gives a distinctive ECDHE-first order; `CloudFront`/`Akamai` truncate `server_name` handling and return their own `ALPN` set; F5 BIG-IP shows `X-WA-Info`/`BigIP` cookies at the HTTP layer and a `Server: BIG-IP` on its error page; `HAProxy` returns `Server: httpd`-less responses and a specific `Alt-Svc` shape.
+- **Certificate metadata:** SAN breadth (wildcard, `*.cdn.provider.net`), issuer (`R11`/`E1` = Let's Encrypt intermediates; `DigiCert TLS RSA SHA256 2020 CA1`; internal AD CS template names in `CN`), `CT` SCT count, key type (RSA-2048 vs ECDSA P-256), and `notBefore` clustering that reveals automated ACME issuance.
+- **ALPN/HTTP-2 tells:** `ALPN: h2` plus `SETTINGS` with `MAX_CONCURRENT_STREAMS=100` and `INITIAL_WINDOW_SIZE=65535` reads as nginx; `HEADER_TABLE_SIZE=4096` with `MAX_FRAME_SIZE=16384` plus a 16 KB `INITIAL_WINDOW_SIZE` reads as Go `net/http`; Envoy/Istio return `server: envoy` at HTTP/2 and `SETTINGS_MAX_CONCURRENT_STREAMS=2147483647`.
+- **HTTP/3 tells:** `Alt-Svc: h3=":443"; ma=86400` in a TLS 1.3 response, plus a QUIC version in the Version Negotiation packet (`00000001` = v1, `6b3343cf` = v2).
+- **False fingerprint:** a WAF/LB in front terminates TLS, so the negotiated cipher list describes the edge, not the origin; a CDN presents a shared certificate for thousands of hosts; a reverse proxy in "TLS passthrough" mode hides the origin's real ALPN; an unsupported-SNI default certificate may belong to a completely different customer.
+
+## Scenario catalogue (57)
+
+| # | Scenario | Check | Signal | Severity | Source | Safety | Status | Reviewed | Gain | Tools | Rollback |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | TLS version matrix | One handshake each for TLS 1.0/1.1/1.2/1.3 with `-tls1_2`-style forcing | 1.0/1.1 accepted, or 1.3 absent ⇒ policy gap; record exact negotiated version per vhost | Medium | NIST SP 800-52r2 §3.1 | safe | manual |  | medium | - | - |
+| 2 | Deprecated protocol acceptance | Single SSLv3 / TLS 1.1 connection attempt per vhost | Handshake succeeds for a protocol deprecated by the IETF ⇒ compliance failure | High | RFC 8996 §1 | safe | manual |  | medium | - | - |
+| 3 | Weak cipher suites | `ssl-enum-ciphers` once per endpoint; read the offered list | `3DES`, `RC4`, `CBC`-only suites in TLS 1.2, or any `NULL`/`EXPORT` suite | High | NIST SP 800-52r2 §3.3 | safe | manual |  | medium | - | - |
+| 4 | TLS 1.3 suite conformance | Inspect the TLS 1.3 negotiated suite only | Only `TLS_AES_128_CCM_8` or non-AEAD suites ⇒ deviates from mandatory set | Low | RFC 8446 §9.1 | passive | manual |  | medium | - | - |
+| 5 | 0-RTT early-data acceptance | One `openssl s_client -early_data` resumption against a staging GET endpoint | Server accepts early data on a non-idempotent path ⇒ replay exposure | Medium | RFC 8446 §4.2.10 | safe | manual |  | medium | - | - |
+| 6 | Session ticket lifetime and rotation | Resume a session twice with `-sess_out`/`-sess_in`, compare ticket age acceptance | Ticket accepted indefinitely or shared across vhosts ⇒ reduced forward secrecy | Medium | RFC 8446 §4.6.1 | safe | manual |  | medium | - | - |
+| 7 | Renegotiation policy | One client-initiated renegotiation attempt on TLS 1.2 | `unsafe legacy renegotiation` accepted, or renegotiation permitted at all | Medium | RFC 5746 §3 | safe | manual |  | medium | - | - |
+| 8 | TLS compression (CRIME) | Read `Compression: NONE`/`NULL` from a single handshake | Any non-null compression method negotiated ⇒ CRIME-class exposure | Medium | NIST SP 800-52r2 §3.1 | passive | manual |  | medium | - | - |
+| 9 | Fallback SCSV support | One handshake offering a lower version with `TLS_FALLBACK_SCSV` | Missing SCSV ⇒ downgrade attack has no server-side tripwire | Low | RFC 7507 §4 | safe | manual |  | medium | - | - |
+| 10 | Downgrade sentinel in TLS 1.3 | Look for `ServerHello.random` downgrade marker when a TLS 1.3 client is forced to 1.2 | Absent marker on a 1.3-capable server ⇒ middlebox/downgrade weakness | Low | RFC 8446 §4.1.3 | safe | manual |  | medium | - | - |
+| 11 | Certificate chain completeness | `openssl s_client -showcerts -verify_return_error` once per vhost | Missing intermediate, or chain requiring AIA chasing by clients | Medium | RFC 5280 §4.2.2.1 | safe | manual |  | medium | - | - |
+| 12 | Certificate hostname coverage | Enumerate SANs; test one hostname per SAN group with SNI | Wildcard covering unrelated brands, or hostname served by a mismatched cert | Medium | RFC 6125 §6.4.4 | passive | manual |  | medium | - | - |
+| 13 | Certificate validity and clock posture | Read `notBefore`/`notAfter` and compare with the client's UTC clock | Expired, not-yet-valid, or validity longer than 398 days | Medium | RFC 5280 §4.1.2.5 | passive | manual |  | medium | - | - |
+| 14 | Signature algorithm and key strength | Read signature algorithm and public key size per certificate | `sha1WithRSA`, RSA < 2048, or weak curves (P-192) | High | CA/Browser Forum Baseline Requirements §6.1.5 | passive | manual |  | medium | - | - |
+| 15 | DH parameter strength | `ssl-dh-params` once per endpoint | `DH 1024` or shared/common prime ⇒ Logjam-class precomputation | High | RFC 7919 §3 | safe | manual |  | medium | - | - |
+| 16 | ECDHE curve selection | Observe the negotiated group with `-curves` forced to a weak curve | `secp192r1`/`sect163k1` accepted as the only modern option | Medium | NIST SP 800-52r2 §3.3 | passive | manual |  | medium | - | - |
+| 17 | Missing SNI behaviour | One handshake with SNI omitted (`-noservername`) on an in-scope IP | Default certificate/vhost returned ⇒ cross-tenant routing and cert disclosure | Medium | RFC 6066 §3 | safe | manual |  | medium | - | - |
+| 18 | Unknown-SNI fallback routing | One handshake with a random SNI label under the client's own domain | Responds with a valid cert and app ⇒ wildcard cert plus permissive routing | Low | RFC 6066 §3 | safe | manual |  | medium | - | - |
+| 19 | SNI-based tenant separation | Compare certificate and app for two in-scope vhosts on the same IP | Same backend key material for different tenants ⇒ shared session key scope | Medium | NIST SP 800-52r2 §3.1 | passive | manual |  | medium | - | - |
+| 20 | ALPN negotiation set | `openssl s_client -alpn h2 -alpn http/1.1` and read the selected protocol | `No ALPN negotiated` while claiming HTTP/2 support; or `h2` absent on a modern edge | Info | RFC 7301 §3.1 | safe | manual |  | medium | - | - |
+| 21 | ALPN downgrade to http/1.1 | Offer `h2` only, then `http/1.1` only, then both | Offering `h2` alone yields a fallback handshake instead of an alert ⇒ sloppy negotiation | Low | RFC 7301 §3.1 | safe | manual |  | medium | - | - |
+| 22 | HTTP/2 prior-knowledge vs upgrade | One direct HTTP/2 preface after ALPN `h2`, one `Upgrade: h2c` request on 443 | `h2c` upgrade accepted over TLS ⇒ downgrade/desync surface | Low | RFC 9113 §3.2 | safe | manual |  | medium | - | - |
+| 23 | HTTP/2 SETTINGS posture | Read the server `SETTINGS` frame from one connection | `MAX_CONCURRENT_STREAMS` unset or huge, `INITIAL_WINDOW_SIZE` at max ⇒ abuse headroom | Low | RFC 9113 §6.5.2 | passive | manual |  | medium | - | - |
+| 24 | HPACK dynamic table size | Read `SETTINGS_HEADER_TABLE_SIZE` and any table-size update | Very large table with lenient limits ⇒ compression-memory pressure | Info | RFC 7541 §6.3 (dynamic table size update) | state_changing | manual |  | medium | - | reversibility-and-cleanup.md |
+| 25 | HTTP/2 header-size limits | One request with a large but bounded header block | Clean `431`/stream error versus silent truncation of security headers | Low | RFC 9113 §6.5.2 | safe | manual |  | medium | - | - |
+| 26 | HTTP/2 :authority vs Host handling | One `h2` request with `:authority` and a conflicting `Host` header | App routes on `Host` while the edge routes on `:authority` ⇒ vhost/cache split | Medium | RFC 9113 §8.3 (request pseudo-headers) | safe | manual |  | medium | - | - |
+| 27 | HTTP/2 pseudo-header misuse | One request with a duplicate `:path` or `:method` in a non-conforming order | Stream rejected cleanly (`PROTOCOL_ERROR`) versus routed by a lenient parser | Low | RFC 9113 §8.3 | safe | manual |  | medium | - | - |
+| 28 | H2.CL / H2.TE downgrade differential | One benign probe pair with `content-length` versus `transfer-encoding` in `h2` | Backend sees a different framing than the edge after HTTP/1.1 conversion | High | PortSwigger Research, "HTTP/2: The Sequel is Always Worse" (Kettle) | safe | manual |  | medium | - | - |
+| 29 | HTTP/2 rapid-reset resilience (patch verification only) | Confirm vendor/version patch state and read `MAX_CONCURRENT_STREAMS`; do **not** generate a reset flood | Version/build known-vulnerable to stream-cancel abuse, or no reset-rate limits configured | High | Cloudflare, "HTTP/2 Rapid Reset Attack" (2023) | safe | manual |  | medium | - | - |
+| 30 | Server push policy | Observe `PUSH_PROMISE` support on one connection | Push enabled and unbounded ⇒ wasted bandwidth; push disabled is the expected modern state | Info | RFC 9113 §8.4 | passive | manual |  | medium | - | - |
+| 31 | Alt-Svc and HTTP/3 advertisement | Read `Alt-Svc` on a TLS 1.3 response; one `curl --http3-only` GET will show support | `h3` advertised but unreachable, or `ma=` far too long | Info | RFC 7838 §3 | passive | manual |  | medium | - | - |
+| 32 | QUIC version negotiation | One QUIC Initial to the advertised port; read the Version Negotiation packet | Only draft versions offered, or no negotiation response ⇒ client-compat risk | Info | RFC 9000 §6 | safe | manual |  | medium | - | - |
+| 33 | QUIC 0-RTT and connection migration | Inspect the TLS 1.3 ticket `early_data` capability advertised over QUIC | 0-RTT allowed without anti-replay story on a state-changing endpoint | Medium | RFC 9000 §9 | passive | manual |  | medium | - | - |
+| 34 | OCSP stapling presence | `openssl s_client -status` once per vhost | No stapled response, or staple expired relative to `nextUpdate` | Low | RFC 6066 §8 | safe | manual |  | medium | - | - |
+| 35 | OCSP must-staple consistency | Read the `TLS Feature` extension in the certificate and compare with stapling | `status_request` required by the cert but no staple served ⇒ client failures | Low | RFC 7633 §2 | passive | manual |  | medium | - | - |
+| 36 | Certificate transparency coverage | Count SCTs in the leaf and check a CT log for additional names | No SCTs (non-compliant), or CT names disclosing unadvertised internal hosts | Info | RFC 6962 §3.2 | safe | manual |  | medium | - | - |
+| 37 | CAA vs actual issuance path | Compare CAA `issue` values for the zone with the observed issuer | Certificate issued by a CA not permitted by CAA ⇒ policy/process failure | Medium | RFC 8659 §4 | passive | manual |  | medium | - | - |
+| 38 | ACME issuance hygiene | Inspect the `_acme-challenge` TXT and certificate `notBefore` cadence | Wildcard certs renewed via DNS-01 with stale tokens left published | Low | RFC 8555 §7.5 | passive | manual |  | medium | - | - |
+| 39 | HSTS over TLS and preload claim | Read `Strict-Transport-Security` and check preload-list membership claim | `max-age` too short for preload, or missing `includeSubDomains` while claiming it | Medium | RFC 6797 §6.1 | passive | manual |  | medium | - | - |
+| 40 | HTTP to HTTPS canonicalisation trust | Request `http://<vhost>/` with a hostile `Host` and read the redirect target | `Location` built from client-controlled Host ⇒ redirect to attacker origin after TLS | Medium | RFC 9110 §15.4 | safe | manual |  | medium | - | - |
+| 41 | Secure cookie enforcement | Inspect `Set-Cookie` on the TLS vhost for `Secure` and `SameSite` | Session cookie without `Secure` on a TLS-only service ⇒ downgrade leak | Medium | RFC 6265 §4.1.2 | passive | manual |  | medium | - | - |
+| 42 | Mixed content and downgrade references | Read the HTML for `http://` subresources and `form action="http://"` | Active mixed content on a TLS page ⇒ browser blocks or user is exposed | Low | OWASP WSTG WSTG-CRYP-03 | passive | manual |  | medium | - | - |
+| 43 | Client certificate (mTLS) enforcement | One connection with no client certificate to an agreed private path | Path reachable without a client cert despite mTLS being advertised | High | NIST SP 800-52r2 §3.1 | safe | manual |  | medium | - | - |
+| 44 | mTLS optional-mode acceptance | One connection presenting an untrusted self-signed client cert (test PKI only) | Handshake accepted and app served ⇒ `optional` verify mode misconfigured | High | RFC 8446 §4.4.2 | safe | manual |  | medium | - | - |
+| 45 | TLS alert verbosity as an oracle | Compare alerts for one bad certificate vs one bad cipher offer | Distinct alerts (`decrypt_error` vs `bad_certificate`) leaking validation stage | Low | RFC 8446 §6.2 | passive | manual |  | medium | - | - |
+| 46 | Padding-oracle surface check | Observe only whether decrypt failures differ in content/timing at the alert level | Uniform alert for all decrypt failures is correct; divergence indicates oracle risk | Medium | OWASP WSTG WSTG-CRYP-02 | passive | manual |  | medium | - | - |
+| 47 | Cipher preference and ordering | Read `Server Temp Key` and negotiated suite for two orderings | Server follows client order with CBC first ⇒ preference misconfiguration | Info | NIST SP 800-52r2 §3.3 | passive | manual |  | medium | - | - |
+| 48 | TLS stack fingerprint (JA3/JA4) | Capture one ClientHello-derived fingerprint of the server's `ServerHello` shape and record it | Fingerprint maps to a known terminator, useful for asset inventory and anomaly rules | Info | Salesforce Engineering, "TLS Fingerprinting with JA3 and JA3S" | passive | manual |  | medium | - | - |
+| 49 | TLS on alternate SNI for admin surface | One handshake to the admin vhost on the same IP, then one HTTP request | Admin app reachable via a second SNI with weaker config (older TLS, no mTLS) | High | PTES §Vulnerability Analysis (service-differential mapping) | safe | manual |  | medium | - | - |
+| 50 | Session ticket key sharing across vhosts | Resume a ticket obtained from vhost A against vhost B on the same IP | Cross-vhost resumption succeeds ⇒ shared key material across tenants | Medium | RFC 8446 §4.6.1 | safe | manual |  | medium | - | - |
+| 51 | Certificate revocation delivery | Check CRL/AIA reachability referenced by the leaf, one HTTP GET to the in-scope URL | CRL unreachable or huge ⇒ soft-fail revocation checking in practice | Low | RFC 5280 §4.2.1.13 | passive | manual |  | medium | - | - |
+| 52 | Blue team: TLS handshake failure telemetry | Confirm the LB/app logs version and cipher per handshake and alerts on downgrades | Fields present; alert on TLS 1.0/1.1 or legacy-cipher negotiation spikes | Info | NIST SP 800-52r2 (operational monitoring) | safe | manual |  | medium | - | - |
+| 53 | Blue team: certificate expiry and CT monitoring | Verify renewal alerting and CT-log monitoring for the host's names | Expiry alert at 30/14/7 days; CT monitor configured for the domain | Info | RFC 6962 §3.2 | passive | manual |  | medium | - | - |
+| 54 | Blue team: SNI anomaly detection | Confirm the edge logs SNI and alerts on unknown or mismatched SNI | Log field present; rule for SNI not in the allow-list, with sample event | Info | MITRE ATT&CK T1590.002 | safe | manual |  | medium | - | - |
+| 55 | Blue team: JA3/JA4 allow-list telemetry | Check whether client fingerprints are collected and baseline deviations alert | Fingerprint field in edge logs; documented false-positive suppression | Info | MITRE ATT&CK T1071.001 | passive | manual |  | medium | - | - |
+| 56 | Blue team: HTTP/2 reset-rate monitoring | Confirm stream-reset counters exist and a threshold alert is configured | Per-connection reset counters in metrics; alert tied to `RST_STREAM` rate | Info | Cloudflare, "HTTP/2 Rapid Reset Attack" (2023) | safe | manual |  | medium | - | - |
+| 57 | Blue team: HSTS and redirect regression monitoring | Verify continuous checks exist for HSTS header and http→https redirect | Synthetic check per vhost with alerting on header loss or plaintext `200` | Info | RFC 6797 §6.1 | passive | manual |  | medium | - | - |
+
+## Tool map
+
+- Handshake inspection: `openssl s_client -connect host:443 -servername host -showcerts -status -alpn h2 -tls1_3`, `-noservername`, `-sess_out`/`-sess_in` for resumption, `-curves`/`-cipher` for forced-offer tests, `-verify_return_error -verify_hostname`.
+- Certificate parsing (offline, no extra traffic): `openssl x509 -noout -text`, `openssl crl`, `openssl ocsp -url <in-scope responder>` for a single status check.
+- Read-only scanners: `testssl.sh --severity MEDIUM --fast <host>` (its `--fast` mode does not run the DoS-flavoured checks) and `sslyze --regular <host>` — both scan-only, no exploitation modules, documented as read-only in the report appendix.
+- HTTP/2 and HTTP/3: `curl --http2 -sS -D-`, `curl --http3 -sS -D-` (single requests), `nghttp -nv https://host/` for SETTINGS/frame inspection, `h2load` **not** used (load generator).
+- NSE (`safe` only): `ssl-enum-ciphers`, `ssl-cert`, `ssl-dh-params`, `tls-nextprotoneg`, `ssl-date`, `ssl-known-key` (reference comparisons only); explicitly excluded: `ssl-ccs-injection`, `ssl-poodle`, `ssl-heartbleed`, `tls-ticketbleed` and anything that triggers vulnerability probes.
+- No exploit code, no `heartbleed` payload tooling, no protocol fuzzers against production.
+
+## False-positive traps
+
+- **TLS terminates at a CDN/WAF, not the origin:** the negotiated versions, ciphers, certificate and ALPN describe the edge; an origin weakness found on an internal scan may still be unreachable, and an edge strength claim may hide a weak origin.
+- **Shared/wildcard certificates:** a certificate covering dozens of unrelated names is normal multi-tenant hosting, not a mis-issue; verify the name is actually served and authorised before reporting SAN breadth.
+- **WAF-rewritten errors and SPA catch-all over TLS:** an unknown-SNI or unknown-path probe answered with `200` + SPA shell is the front end, not evidence of a permissive vhost.
+- **Mirrored 200s / LB member drift:** header sets, ALPN and cipher preference can differ per backend node; repeat the handshake 3× and from two source networks before reporting a configuration.
+- **Scanner severity inflation:** `testssl.sh` flags `TLS 1.0 offered` as a finding even where the edge only supports it for a scheduled legacy client — corroborate with the client's documented exception list.
+- **Alert-based oracle false positives:** a single `handshake_failure` after a forced cipher offer is expected behaviour, not a padding oracle; require identical behaviour across repeated, varied probes.
+
+## Reporting notes
+
+- Evidence to capture: the exact `openssl s_client` command per vhost including `-servername`, the negotiated protocol/cipher/`Server Temp Key`, the full certificate chain (PEM or `-text` excerpt), ALPN result, and the scan timestamp.
+- For HTTP/2 findings, capture the decoded `SETTINGS` frame and the response headers to show the difference between edge and backend behaviour.
+- Severity rationale: legacy protocol acceptance and weak DH/cert keys are High where a compliance framework is in scope; 0-RTT and session-ticket issues are Medium because exploitability depends on the app; inventory observations (JA3, SCT, Alt-Svc) are Info.
+- Remediation framing: TLS 1.2+ with current AEAD suites per NIST SP 800-52r2 and RFC 8446, ECDHE-only with named groups, complete chains with stapled OCSP, short-lived automated certificates plus CAA, HSTS with `includeSubDomains; preload` once the domain set is stable, and ALPN/HTTP-2 limits aligned with the backend's real framing.
+- State explicitly which vhosts terminate at a CDN so the client does not assume origin hardening from edge results.

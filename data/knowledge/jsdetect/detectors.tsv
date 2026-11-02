@@ -1,0 +1,18 @@
+id	type	severity	status	safety	pattern	validator	verifier	bench_rows	public_by_design	source
+jsdetect.airtable_personal_access_token	airtable_personal_access_token	high	implemented	passive	\bpat[A-Za-z0-9]{14}\.[0-9a-f]{64}\b		{"check": "airtable_whoami", "kind": "http-get"}	1	false	research/18-uncatalogued-credential-families.md
+jsdetect.anthropic_api_key	anthropic_api_key	critical	queued	passive	\bsk-ant-(?:api03|admin01)-[A-Za-z0-9_-]{93}AA\b		{"check": "anthropic_key", "kind": "http-get"}	1	false	research/17-ai-provider-detectors.md
+jsdetect.contentful_personal_access_token	contentful_personal_access_token	high	implemented	passive	\bCFPAT-[A-Za-z0-9_-]{43}\b		{"check": "contentful_organizations", "kind": "http-get"}	1	false	research/18-uncatalogued-credential-families.md
+jsdetect.doppler_token	doppler_token	high	implemented	passive	\bdp\.(?:ct|pt|sa|scim|audit)\.[A-Za-z0-9]{40,44}\b		{"check": "doppler_me", "kind": "http-get"}	1	false	research/18-uncatalogued-credential-families.md
+jsdetect.gemini_api_key	gemini_api_key	high	implemented	passive	\b(?:master|account)-[A-Za-z0-9]{20}\b		{"kind": "none", "reason": "no read-only identity endpoint; the probe would be a paid API call"}	1	false	research/18-uncatalogued-credential-families.md
+jsdetect.groq_api_key	groq_api_key	high	implemented	passive	\bgsk_[A-Za-z0-9]{52}\b	validGroqKey	{"check": "groq_key", "kind": "http-get"}	1	false	research/17-ai-provider-detectors.md
+jsdetect.huggingface_org_token	huggingface_org_token	high	queued	passive	\bapi_org_[a-z]{34}\b		{"check": "huggingface_whoami", "kind": "http-get"}	1	false	research/17-ai-provider-detectors.md
+jsdetect.mailgun_private_key	mailgun_private_key	high	implemented	passive	\bkey-[0-9a-f]{32}\b		{"check": "mailgun_domains", "kind": "http-get"}	1	false	research/18-uncatalogued-credential-families.md
+jsdetect.negative.bare_slack_dash		info	retired	passive			{}	0	false	`internal/secrets` pinned test; research 01
+jsdetect.negative.base64_nested		info	retired	passive			{}	0	false	`harness/tools/obfuscation-yield.py` on a store copy; changelog §3.108
+jsdetect.notion_integration_secret	notion_integration_secret	high	queued	passive	\bsecret_[A-Za-z0-9]{43}\b		{"check": "notion_users", "kind": "http-get"}	1	false	research/18-uncatalogued-credential-families.md
+jsdetect.openai_api_key	openai_api_key	critical	queued	passive	\bsk-(?:proj-|admin-|svcacct-)?[A-Za-z0-9_-]{20,}T3BlbkFJ[A-Za-z0-9_-]{20,}\b		{"check": "openai_key", "kind": "http-get"}	1	false	research/17-ai-provider-detectors.md
+jsdetect.openrouter_api_key	openrouter_api_key	high	implemented	passive	\bsk-or-v1-[0-9a-f]{64}\b	validOpenRouterKey	{"check": "openrouter_key", "kind": "http-get"}	1	false	research/17-ai-provider-detectors.md
+jsdetect.perplexity_api_key	perplexity_api_key	medium	implemented	passive	\bpplx-[A-Za-z0-9]{48}\b		{"kind": "none", "reason": "the provider publishes no read-only identity endpoint"}	1	false	research/17-ai-provider-detectors.md
+jsdetect.replicate_api_token	replicate_api_token	high	implemented	passive	\br8_[A-Za-z0-9]{37}\b		{"check": "replicate_token", "kind": "http-get"}	1	false	research/17-ai-provider-detectors.md
+jsdetect.supabase_project_key	supabase_project_key	high	queued	passive	\bsbp_[0-9a-f]{40}\b		{"check": "supabase_projects", "kind": "http-get"}	1	false	research/18-uncatalogued-credential-families.md
+jsdetect.xai_api_key	xai_api_key	high	implemented	passive	\bxai-[A-Za-z0-9]{80}\b		{"check": "xai_key", "kind": "http-get"}	1	false	research/17-ai-provider-detectors.md
