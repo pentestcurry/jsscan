@@ -65,6 +65,15 @@ pub fn status(engagement_id: &str) -> Response {
     Response::json(200, view(engagement_id, &status))
 }
 
+pub fn stop_requested(engagement_id: &str) -> bool {
+    let states = states()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    states
+        .get(engagement_id)
+        .is_some_and(|status| status.stop_requested)
+}
+
 /// `POST /api/m/netvapt/engagements/{id}/checks/queue/stop`
 pub fn stop(engagement_id: &str) -> Response {
     let mut states = states()

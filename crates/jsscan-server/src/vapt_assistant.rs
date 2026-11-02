@@ -1072,7 +1072,8 @@ fn select_next_probe(hypotheses: &[Hypothesis], cohorts: &CohortReport) -> Optio
     }
     let mut candidates: Vec<(i32, &Hypothesis, bool, i32, i32)> = Vec::new();
     for hypothesis in hypotheses {
-        if hypothesis.check_status != "none"
+        if matches!(hypothesis.status.as_str(), "confirmed" | "dismissed")
+            || hypothesis.check_status != "none"
             || hypothesis.check_class != "safe"
             || hypothesis.check_id.is_empty()
         {
@@ -1131,6 +1132,83 @@ fn select_next_probe(hypotheses: &[Hypothesis], cohorts: &CohortReport) -> Optio
         "score": score,
         "reason": reason.join(" · "),
     }))
+}
+
+const GRAPH_BUDGET: usize = 25;
+
+/// The loop stops for one of three honest reasons: the operator asked, there is
+/// no edge left that can change the answer, or the budget is smaller than the
+/// work still runnable. An empty string means the loop can continue.
+fn graph_stop_reason(runnable: usize, terminal: usize, operator_stop: bool) -> String {
+    if operator_stop {
+        return "operator stopped".to_string();
+    }
+    if runnable == 0 {
+        return if terminal > 0 {
+            "no edge can change the answer".to_string()
+        } else {
+            "no runnable edge".to_string()
+        };
+    }
+    if runnable > GRAPH_BUDGET {
+        return format!("budget: {runnable} runnable edges, {GRAPH_BUDGET} allowed");
+    }
+    String::new()
+}
+
+/// Facts are nodes (hosts, services, cohorts, published identity, claims);
+/// hypotheses are the test edges. The graph is a plan, not an executor: the
+/// existing queue still runs a check only when the operator asks.
+fn graph_view(
+    hosts: &[HostEvidence],
+    hypotheses: &[Hypothesis],
+    cohorts: &CohortReport,
+    operator_stop: bool,
+) -> Value {
+    let mut facts: BTreeSet<String> = BTreeSet::new();
+    for host in hosts {
+        facts.insert(format!("host:{}", host.ip));
+        for service in open_services(host) {
+            facts.insert(format!("service:{}:{}", host.ip, service.port));
+        }
+        if let Some(cohort) = cohorts.by_ip.get(&host.ip) {
+            facts.insert(format!("cohort:{}", cohort.id));
+        }
+        for fact in host.identity.iter().take(16) {
+            facts.insert(format!("identity:{}:{}", host.ip, fact));
+        }
+    }
+    let mut terminal = 0usize;
+    let mut runnable = 0usize;
+    for hypothesis in hypotheses {
+        facts.insert(format!("claim:{}", hypothesis.id));
+        let terminal_edge = matches!(hypothesis.status.as_str(), "confirmed" | "dismissed")
+            || matches!(
+                hypothesis.check_status.as_str(),
+                "confirmed" | "dismissed" | "error"
+            );
+        if terminal_edge {
+            terminal += 1;
+        }
+        if !terminal_edge
+            && hypothesis.check_status == "none"
+            && hypothesis.check_class == "safe"
+            && !hypothesis.check_id.is_empty()
+        {
+            runnable += 1;
+        }
+    }
+    let next = select_next_probe(hypotheses, cohorts);
+    let stop_reason = graph_stop_reason(runnable, terminal, operator_stop);
+    json!({
+        "facts": facts.len(),
+        "tests": hypotheses.len(),
+        "terminal": terminal,
+        "runnable": runnable,
+        "budget": GRAPH_BUDGET,
+        "stop_reason": stop_reason,
+        "next": next,
+    })
 }
 
 fn hypothesis_view(hypothesis: &Hypothesis) -> Value {
@@ -1762,6 +1840,12 @@ fn engagement_response(store: &Store, engagement: &Engagement) -> Response {
     let clusters = cluster_signals(&hosts);
     let cohorts = cohort_analysis(&hosts);
     let next_probe = select_next_probe(&hypotheses, &cohorts);
+    let graph = graph_view(
+        &hosts,
+        &hypotheses,
+        &cohorts,
+        crate::vapt_queue::stop_requested(&engagement.id),
+    );
     let host_views: Vec<Value> = hosts
         .iter()
         .map(|host| {
@@ -1814,6 +1898,7 @@ fn engagement_response(store: &Store, engagement: &Engagement) -> Response {
             "diff": diff,
             "hypotheses": hypotheses.iter().map(hypothesis_view).collect::<Vec<Value>>(),
             "next_probe": next_probe,
+            "graph": graph,
             "findings": findings.iter().map(finding_view).collect::<Vec<Value>>(),
             "checks": checks.iter().map(check_view).collect::<Vec<Value>>(),
             "assistant_runs": assistant_runs.iter().map(|run| json!({
@@ -3575,6 +3660,60 @@ mod tests {
             .any(|signal| signal.contains("all probed ports open")));
         assert!(signals.iter().any(|signal| signal.contains("virtual MAC")));
         assert!(possible_honeypot(&signals), "two signals raise the warning");
+    }
+
+    fn test_hypothesis(port: i64, status: &str, check_status: &str) -> Hypothesis {
+        Hypothesis {
+            id: format!("hyp-{port}-{status}-{check_status}"),
+            engagement_id: "eng".to_string(),
+            host: "192.168.1.10".to_string(),
+            claim: "claim".to_string(),
+            rationale: String::new(),
+            confidence: "medium".to_string(),
+            severity: "high".to_string(),
+            status: status.to_string(),
+            fingerprint: format!("fp-{port}"),
+            check_action: "check".to_string(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            port,
+            service: "http".to_string(),
+            check_id: "check".to_string(),
+            check_class: "safe".to_string(),
+            check_status: check_status.to_string(),
+            check_result: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_graph_counts_facts_tests_and_the_runnable_edge() {
+        let mut host = host_with_ports(&[(80, "http")]);
+        host.ip = "192.168.1.10".to_string();
+        let pending = test_hypothesis(80, "proposed", "none");
+        let dismissed = test_hypothesis(80, "dismissed", "none");
+        let failed = test_hypothesis(80, "proposed", "error");
+        let graph = graph_view(
+            &[host],
+            &[pending, dismissed, failed],
+            &CohortReport::default(),
+            false,
+        );
+        assert_eq!(graph["tests"].as_u64(), Some(3));
+        assert_eq!(graph["terminal"].as_u64(), Some(2));
+        assert_eq!(graph["runnable"].as_u64(), Some(1));
+        assert_eq!(graph["stop_reason"].as_str(), Some(""));
+        assert!(graph["next"].is_object());
+    }
+
+    #[test]
+    fn the_graph_stops_for_the_operator_no_edge_or_budget() {
+        assert_eq!(
+            graph_stop_reason(0, 1, false),
+            "no edge can change the answer"
+        );
+        assert_eq!(graph_stop_reason(0, 0, false), "no runnable edge");
+        assert_eq!(graph_stop_reason(1, 1, true), "operator stopped");
+        assert!(graph_stop_reason(GRAPH_BUDGET + 1, 0, false).starts_with("budget:"));
     }
 
     #[test]
