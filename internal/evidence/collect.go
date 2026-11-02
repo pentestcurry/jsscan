@@ -17,6 +17,9 @@ type Options struct {
 	WaybackLimit int
 	WaybackDelay time.Duration
 	HTTP         *http.Client
+	// ArchiveHTTP is the dedicated public-archive client; it is deliberately
+	// separate from HTTP (the target/auth client). Nil builds the archive client.
+	ArchiveHTTP *http.Client
 }
 
 // Collect runs the requested adapters and returns their rows together. One
@@ -55,6 +58,13 @@ func Collect(ctx context.Context, opts Options) Result {
 			r := CollectWayback(ctx, opts.HTTP, opts.Hosts, WaybackOptions{
 				Limit: opts.WaybackLimit,
 				Delay: opts.WaybackDelay,
+			})
+			res.Rows = append(res.Rows, r.Rows...)
+			res.Warnings = append(res.Warnings, r.Warnings...)
+		case "archived-bundles":
+			r := CollectArchivedEvidence(ctx, opts.Domain, ArchivedOptions{
+				Limit: opts.WaybackLimit,
+				HTTP:  opts.ArchiveHTTP,
 			})
 			res.Rows = append(res.Rows, r.Rows...)
 			res.Warnings = append(res.Warnings, r.Warnings...)

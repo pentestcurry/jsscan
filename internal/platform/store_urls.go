@@ -105,7 +105,7 @@ func countURLs(all []URLRow) map[string]int {
 }
 
 func (s *Store) loadURLs(ctx context.Context, id string) ([]URLRow, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readDB().QueryContext(ctx, `
 SELECT host, url, status_code, content_type, title, kind, source, discovered_from, found_in, method, candidate_type, unverified, body_hash, parent_url, ws_status
 FROM scan_urls WHERE scan_id=? ORDER BY host, url`, id)
 	if err != nil {
@@ -164,7 +164,7 @@ func (s *Store) SetURLWSStatus(id, rawURL, status string) error {
 // The label is a discovery label, so it is matched against discovered_from —
 // the column that holds that vocabulary.
 func (s *Store) GetURLsBySource(id, source string) ([]URLRow, error) {
-	rows, err := s.db.Query(`
+	rows, err := s.readDB().Query(`
 SELECT host, url, status_code, content_type, title, kind, source, discovered_from, found_in, method, candidate_type, unverified, body_hash, parent_url, ws_status
 FROM scan_urls WHERE scan_id=? AND discovered_from=? ORDER BY host, url`, id, source)
 	if err != nil {
@@ -217,10 +217,10 @@ func (s *Store) GetURLPage(sc *Scan, offset, limit int, filter, search, sort str
 	}
 	where, args := urlPagePredicate(sc, filter, search)
 	var total int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM scan_urls u WHERE `+where, args...).Scan(&total); err != nil {
+	if err := s.readDB().QueryRow(`SELECT COUNT(*) FROM scan_urls u WHERE `+where, args...).Scan(&total); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(`SELECT u.host, u.url, u.status_code, u.content_type, u.title, u.kind, u.source, u.discovered_from, u.found_in, u.method, u.candidate_type, u.unverified, u.body_hash, u.parent_url, u.ws_status
+	rows, err := s.readDB().Query(`SELECT u.host, u.url, u.status_code, u.content_type, u.title, u.kind, u.source, u.discovered_from, u.found_in, u.method, u.candidate_type, u.unverified, u.body_hash, u.parent_url, u.ws_status
 FROM scan_urls u WHERE `+where+` ORDER BY u.host ASC, u.url ASC LIMIT ? OFFSET ?`, append(args, limit, offset)...)
 	if err != nil {
 		return nil, err
@@ -244,7 +244,7 @@ FROM scan_urls u WHERE `+where+` ORDER BY u.host ASC, u.url ASC LIMIT ? OFFSET ?
 
 func (s *Store) GetURLPageByID(id string, offset, limit int, filter, search, sort string) (*URLPage, error) {
 	var exists string
-	if err := s.db.QueryRow(`SELECT id FROM scans WHERE id=?`, id).Scan(&exists); err != nil {
+	if err := s.readDB().QueryRow(`SELECT id FROM scans WHERE id=?`, id).Scan(&exists); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, fmt.Errorf("scan not found")
 		}
@@ -297,7 +297,7 @@ func (s *Store) getURLPageByHost(ctx context.Context, id string, offset, limit i
 	}
 
 	var exists string
-	if err := s.db.QueryRowContext(ctx, `SELECT id FROM scans WHERE id=?`, id).Scan(&exists); err != nil {
+	if err := s.readDB().QueryRowContext(ctx, `SELECT id FROM scans WHERE id=?`, id).Scan(&exists); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, fmt.Errorf("scan not found")
 		}
@@ -320,7 +320,7 @@ func (s *Store) getURLPageByHost(ctx context.Context, id string, offset, limit i
 	where, args := urlPagePredicate(sc, filter, search)
 
 	var totalHosts, totalURLs int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(DISTINCT u.host), COUNT(*) FROM scan_urls u WHERE `+where, args...).Scan(&totalHosts, &totalURLs); err != nil {
+	if err := s.readDB().QueryRowContext(ctx, `SELECT COUNT(DISTINCT u.host), COUNT(*) FROM scan_urls u WHERE `+where, args...).Scan(&totalHosts, &totalURLs); err != nil {
 		return nil, err
 	}
 
@@ -334,9 +334,9 @@ func (s *Store) getURLPageByHost(ctx context.Context, id string, offset, limit i
 		if sort == "count_asc" {
 			dir = "ASC"
 		}
-		hostRows, hostErr = s.db.QueryContext(ctx, `SELECT u.host FROM scan_urls u WHERE `+where+` GROUP BY u.host ORDER BY COUNT(*) `+dir+`, u.host ASC LIMIT ? OFFSET ?`, append(args, limit, offset)...)
+		hostRows, hostErr = s.readDB().QueryContext(ctx, `SELECT u.host FROM scan_urls u WHERE `+where+` GROUP BY u.host ORDER BY COUNT(*) `+dir+`, u.host ASC LIMIT ? OFFSET ?`, append(args, limit, offset)...)
 	default:
-		hostRows, hostErr = s.db.QueryContext(ctx, `SELECT DISTINCT u.host FROM scan_urls u WHERE `+where+` ORDER BY u.host ASC LIMIT ? OFFSET ?`, append(args, limit, offset)...)
+		hostRows, hostErr = s.readDB().QueryContext(ctx, `SELECT DISTINCT u.host FROM scan_urls u WHERE `+where+` ORDER BY u.host ASC LIMIT ? OFFSET ?`, append(args, limit, offset)...)
 	}
 	if hostErr != nil {
 		return nil, hostErr
@@ -365,7 +365,7 @@ func (s *Store) getURLPageByHost(ctx context.Context, id string, offset, limit i
 	for _, h := range pageHosts {
 		hostArgs = append(hostArgs, h)
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT u.host, u.url, u.status_code, u.content_type, u.title, u.kind, u.source, u.discovered_from, u.found_in, u.method, u.candidate_type, u.unverified, u.body_hash, u.parent_url, u.ws_status
+	rows, err := s.readDB().QueryContext(ctx, `SELECT u.host, u.url, u.status_code, u.content_type, u.title, u.kind, u.source, u.discovered_from, u.found_in, u.method, u.candidate_type, u.unverified, u.body_hash, u.parent_url, u.ws_status
 FROM scan_urls u WHERE `+where+` AND u.host IN (`+sqlPlaceholders(len(pageHosts))+`) ORDER BY u.host ASC, u.url ASC LIMIT ?`, append(hostArgs, hostPageRowCap)...)
 	if err != nil {
 		return nil, err
@@ -401,7 +401,7 @@ FROM scan_urls u WHERE `+where+` AND u.host IN (`+sqlPlaceholders(len(pageHosts)
 // the keys itself. Rows written before body hashes were kept have an empty hash and are left
 // out, so a URL whose only history is hash-less counts as new and is analysed in full.
 func (s *Store) GetCrawlURLHashes(id string) (map[string]string, error) {
-	rows, err := s.db.Query(`SELECT url, body_hash FROM scan_urls WHERE scan_id=? AND kind<>'route' AND body_hash<>''`, id)
+	rows, err := s.readDB().Query(`SELECT url, body_hash FROM scan_urls WHERE scan_id=? AND kind<>'route' AND body_hash<>''`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -420,7 +420,7 @@ func (s *Store) GetCrawlURLHashes(id string) (map[string]string, error) {
 // GetCrawlSkipURLs returns only URL keys needed to resume a crawl; it avoids loading
 // titles, response metadata, and other scan data into memory.
 func (s *Store) GetCrawlSkipURLs(id string) ([]string, error) {
-	rows, err := s.db.Query(`SELECT url FROM scan_urls WHERE scan_id=? AND kind<>'route' ORDER BY url`, id)
+	rows, err := s.readDB().Query(`SELECT url FROM scan_urls WHERE scan_id=? AND kind<>'route' ORDER BY url`, id)
 	if err != nil {
 		return nil, err
 	}

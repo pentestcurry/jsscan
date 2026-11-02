@@ -147,6 +147,22 @@ func callContentType(args string) string {
 
 var callContentTypeRe = regexp.MustCompile(`(?i)["']?content-type["']?\s*:\s*["']([^"']{1,100})["']`)
 
+// queryValueIsConcatenation reports whether the value after `name=` starts a
+// concatenation rather than a literal. A one-character name with a literal
+// value is a real query parameter (`?q=dsf`); the same name followed by a quote
+// or a plus is a minified placeholder (`"?r="+e`), which is the noise the
+// whole-bundle pass used to put at the top of the parameter list.
+func queryValueIsConcatenation(text string, valueStart int) bool {
+	if valueStart < 0 || valueStart >= len(text) {
+		return false
+	}
+	switch text[valueStart] {
+	case '"', '\'', '+':
+		return true
+	}
+	return false
+}
+
 // callVerb reads the HTTP verb out of a fetch/axios call expression. An explicit
 // method in the call's options object wins; axios.<verb> names are next; fetch and
 // axios.request default to GET, which is also what the specs do.

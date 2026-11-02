@@ -12,7 +12,7 @@ import (
 // there is nothing to compare with, which is not an error.
 func (s *Store) PreviousDoneScanID(id, domain string) (string, error) {
 	var prev string
-	err := s.db.QueryRow(
+	err := s.readDB().QueryRow(
 		`SELECT id FROM scans WHERE domain=? AND id<>? AND status=? ORDER BY created_at DESC LIMIT 1`,
 		domain, id, string(StatusDone)).Scan(&prev)
 	if err == sql.ErrNoRows {
@@ -49,18 +49,36 @@ func (s *Store) SaveFindings(id string, findings []FindingRow) error {
 	return tx.Commit()
 }
 
-// insertFindingsLocked is the batched-writer entry point. The caller already holds the
-// writer's lock; the rows are committed in their own transaction, exactly as the
-// secret and parameter paths are.
+// insertFindingsLocked is the batched-writer entry point for the fallback path
+// (§3.109): the caller already holds the writer's lock, and the rows commit in
+// their own transaction exactly as the other kinds do.
 func (s *Store) insertFindingsLocked(id string, findings []FindingRow) error {
 	return s.SaveFindings(id, findings)
+}
+
+// insertFindingsTx is the transaction-sharing body the single-transaction
+// flush uses (§3.109).
+func (s *Store) insertFindingsTx(tx *sql.Tx, id string, findings []FindingRow) error {
+	stmt, err := tx.Prepare(`INSERT INTO scan_findings
+  (scan_id, kind, severity, score, host, url, param, evidence, detail)
+  VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(scan_id, kind, host, url, param, evidence) DO NOTHING`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmt.Close() }()
+	for _, f := range findings {
+		if _, err := stmt.Exec(id, f.Kind, f.Severity, f.Score, f.Host, f.URL, f.Param, f.Evidence, f.Detail); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // loadFindings reads a scan's findings, strongest first so the order the API serves is
 // the order the report should be read in. It returns the per-host collapsed rows and
 // the estate rollup computed from the raw ones.
 func (s *Store) loadFindings(ctx context.Context, id string) ([]FindingRow, []FindingRollup, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readDB().QueryContext(ctx, `
 SELECT kind, severity, score, host, url, param, evidence, detail
 FROM scan_findings WHERE scan_id=? ORDER BY score DESC, kind, url`, id)
 	if err != nil {

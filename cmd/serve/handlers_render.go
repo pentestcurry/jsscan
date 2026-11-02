@@ -19,6 +19,57 @@ import (
 // of a scan.
 const maxRenderHosts = 10
 
+// maxCanaryHosts bounds the fragment-canary feed, which costs two extra browser
+// renders per host. The baseline render is reused; nothing here runs in a scan.
+const maxCanaryHosts = 5
+
+// canaryFlow turns one host's three renders into at most one row per structural
+// context. A row requires: the baseline does not already contain a token, the
+// canary appears under feed A, and the same context appears under a second,
+// distinct token. A single-render hit is a warning, never a row — a churning
+// page must not manufacture a flow.
+func canaryFlow(host, pageURL, canaryA, canaryB, baseline, domA, domB string) ([]platform.FindingRow, []string) {
+	if strings.Contains(baseline, canaryA) || strings.Contains(baseline, canaryB) {
+		return nil, []string{fmt.Sprintf("%s: the canary already occurs in the baseline DOM; fragment feed skipped", host)}
+	}
+	hitsA := render.FindCanary(domA, canaryA)
+	if len(hitsA) == 0 {
+		return nil, nil
+	}
+	hitsB := render.FindCanary(domB, canaryB)
+	if len(hitsB) == 0 {
+		return nil, []string{fmt.Sprintf("%s: a fragment canary reached the DOM once but was not reproduced; not stored", host)}
+	}
+	contextsB := make(map[string]bool, len(hitsB))
+	for _, hit := range hitsB {
+		contextsB[hit.Context] = true
+	}
+	seen := make(map[string]bool, len(hitsA))
+	rows := make([]platform.FindingRow, 0, len(hitsA))
+	for _, hit := range hitsA {
+		if !contextsB[hit.Context] || seen[hit.Context] {
+			continue
+		}
+		seen[hit.Context] = true
+		severity, score := "low", 20
+		switch hit.Context {
+		case "template", "template content", "textarea", "script body", "style body":
+			// The canary is present but inert: say so at info, never as markup.
+			severity, score = "info", 5
+		}
+		rows = append(rows, platform.FindingRow{
+			Kind: "dom_flow", Severity: severity, Score: score, Host: host, URL: pageURL,
+			Evidence: hit.Snippet,
+			Detail: "A location.hash fragment canary was reproduced in " + hit.Context +
+				" under two distinct tokens. Client-side data reached the DOM; this is not an execution claim.",
+		})
+	}
+	if len(rows) == 0 {
+		return nil, []string{fmt.Sprintf("%s: canary occurrences did not reproduce in the same context", host)}
+	}
+	return rows, nil
+}
+
 // renderTargets picks what to render: only hosts the scan holds and holds in scope,
 // in the order asked for, capped. A host the caller names that the scan does not have
 // in scope is refused rather than fetched — the scope rules are not the caller's to
@@ -97,6 +148,9 @@ func (s *server) handleRender(w http.ResponseWriter, r *http.Request) {
 
 	var body struct {
 		Hosts []string `json:"hosts"`
+		// Canary opts into the fragment feed (two extra renders per host). It is
+		// an API-only operator flag; no scan and no UI default uses it.
+		Canary bool `json:"canary"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 
@@ -113,7 +167,14 @@ func (s *server) handleRender(w http.ResponseWriter, r *http.Request) {
 
 	hosts := renderTargets(sc, body.Hosts, maxRenderHosts)
 	outs := make([]renderOutcome, 0, len(hosts))
-	for _, host := range hosts {
+	var canaryRows []platform.FindingRow
+	var canaryWarnings []string
+	canaryHosts := len(hosts)
+	if body.Canary && canaryHosts > maxCanaryHosts {
+		canaryHosts = maxCanaryHosts
+		canaryWarnings = append(canaryWarnings, fmt.Sprintf("render: canary feed capped at %d of %d host(s)", maxCanaryHosts, len(hosts)))
+	}
+	for i, host := range hosts {
 		if r.Context().Err() != nil {
 			break
 		}
@@ -127,6 +188,31 @@ func (s *server) handleRender(w http.ResponseWriter, r *http.Request) {
 		if rerr != nil {
 			outs = append(outs, renderOutcome{Host: host, Error: rerr.Error()})
 			continue
+		}
+		// The fragment feed: the fragment is never sent to the server, and the
+		// canary is inert. Two distinct tokens must reach the same context.
+		if body.Canary && i < canaryHosts {
+			canaryA := render.NewCanary()
+			if strings.Contains(dom, canaryA) {
+				canaryWarnings = append(canaryWarnings, fmt.Sprintf("%s: the generated canary already occurs in the baseline DOM; fragment feed skipped", host))
+			} else {
+				fedA := url + "#jsscan=" + canaryA
+				domA, aerr := render.Render(r.Context(), browser, fedA, ips[0].String(), render.DefaultTimeout)
+				if aerr != nil {
+					canaryWarnings = append(canaryWarnings, fmt.Sprintf("%s: canary feed A failed: %v", host, aerr))
+				} else if len(render.FindCanary(domA, canaryA)) > 0 {
+					canaryB := render.NewCanary()
+					fedB := url + "#jsscan=" + canaryB
+					domB, berr := render.Render(r.Context(), browser, fedB, ips[0].String(), render.DefaultTimeout)
+					if berr != nil {
+						canaryWarnings = append(canaryWarnings, fmt.Sprintf("%s: canary feed B failed: %v", host, berr))
+					} else {
+						rows, ws := canaryFlow(host, url, canaryA, canaryB, dom, domA, domB)
+						canaryRows = append(canaryRows, rows...)
+						canaryWarnings = append(canaryWarnings, ws...)
+					}
+				}
+			}
 		}
 		rows := make([]platform.URLRow, 0, 64)
 		for _, rec := range crawl.LinksFromHTML(dom, url) {
@@ -147,6 +233,12 @@ func (s *server) handleRender(w http.ResponseWriter, r *http.Request) {
 	}
 
 	stored, warnings := renderSummary(outs)
+	if len(canaryRows) > 0 {
+		if ferr := s.store.SaveFindings(id, canaryRows); ferr != nil {
+			canaryWarnings = append(canaryWarnings, fmt.Sprintf("render: canary flow rows not stored: %v", ferr))
+		}
+	}
+	warnings = append(warnings, canaryWarnings...)
 	if len(warnings) > 0 {
 		sc.Warnings = append(sc.Warnings, warnings...)
 		_ = s.store.SetWarnings(id, sc.Warnings)
@@ -155,6 +247,8 @@ func (s *server) handleRender(w http.ResponseWriter, r *http.Request) {
 		"browser":  browser,
 		"hosts":    len(hosts),
 		"stored":   stored,
+		"canary":   body.Canary,
+		"flows":    len(canaryRows),
 		"outcomes": outs,
 		"warnings": warnings,
 	})

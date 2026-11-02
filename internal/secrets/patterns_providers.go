@@ -70,6 +70,26 @@ var providerPatterns2 = []pattern{
 		description: "Clerk secret key",
 		validator:   validClerkSecretKey,
 	},
+	{
+		// PostHog's personal API key: phx_ and at least twenty alphanumerics.
+		// The prefix is exclusive, so the keyword is not needed; the endpoint
+		// still needs the cloud region, which the context facet supplies.
+		regex:       regexp.MustCompile(`\bphx_[A-Za-z0-9]{20,64}\b`),
+		typeName:    "posthog_api_key",
+		severity:    "high",
+		description: "PostHog personal API key",
+		validator:   validPostHogKey,
+	},
+	{
+		// Grafana's service-account token: glsa_ and at least sixteen
+		// base64url-safe characters. The prefix is exclusive; the stack host
+		// is context, not part of the value.
+		regex:       regexp.MustCompile(`\bglsa_[A-Za-z0-9_\-]{16,80}\b`),
+		typeName:    "grafana_service_account_token",
+		severity:    "high",
+		description: "Grafana service-account token",
+		validator:   validGrafanaToken,
+	},
 }
 
 // mondayPatterns are the keyword-anchored families whose value has no shape
@@ -115,6 +135,35 @@ func validFigmaPAT(v string) bool {
 	}
 	for i := len(prefix); i < len(v); i++ {
 		c := v[i]
+		if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// validPostHogKey checks the phx_ prefix and the remaining alphanumerics.
+func validPostHogKey(v string) bool {
+	const prefix = "phx_"
+	if !strings.HasPrefix(v, prefix) {
+		return false
+	}
+	rest := v[len(prefix):]
+	return len(rest) >= 20 && len(rest) <= 64 && isAlphanumeric(rest)
+}
+
+// validGrafanaToken checks the glsa_ prefix and the base64url-safe body.
+func validGrafanaToken(v string) bool {
+	const prefix = "glsa_"
+	if !strings.HasPrefix(v, prefix) {
+		return false
+	}
+	rest := v[len(prefix):]
+	if len(rest) < 16 || len(rest) > 80 {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
 		if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && c != '_' && c != '-' {
 			return false
 		}

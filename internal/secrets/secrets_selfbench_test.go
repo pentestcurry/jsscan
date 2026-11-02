@@ -67,6 +67,14 @@ var benchContexts = map[string]func(string) []byte{
 	"kw:mailerlite":     func(s string) []byte { return []byte(`mailerlite: "` + s + `";`) },
 	"kw:convertkit":     func(s string) []byte { return []byte(`convertkit: "` + s + `";`) },
 	"kw:algolia":        func(s string) []byte { return []byte(`algolia: "` + s + `";`) },
+	"kw:pagerduty":      func(s string) []byte { return []byte(`pagerduty: "` + s + `";`) },
+	"kw:circleci":       func(s string) []byte { return []byte(`circleci: "` + s + `";`) },
+	"kw:deepseek":       func(s string) []byte { return []byte(`deepseek: "` + s + `";`) },
+	"kw:cohere":         func(s string) []byte { return []byte(`cohere: "` + s + `";`) },
+	"kw:vercel":         func(s string) []byte { return []byte(`vercel: "` + s + `";`) },
+	"kw:mistral":        func(s string) []byte { return []byte(`mistral: "` + s + `";`) },
+	"kw:okta":           func(s string) []byte { return []byte(`okta: "` + s + `";`) },
+	"kw:netlify":        func(s string) []byte { return []byte(`netlify: "` + s + `";`) },
 }
 
 // selfBenchPEMBody stands in for key material: real base64, mixed character classes.

@@ -31,12 +31,12 @@ func TestVerifyProviderIdentityEndpoints(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	origContentful, origDoppler := contentfulOrgsURL, dopplerMeURL
+	origContentful, origDoppler := contentfulMeURL, dopplerMeURL
 	origAirtable, origMailgun := airtableWhoamiURL, mailgunDomainsURL
-	contentfulOrgsURL, dopplerMeURL = srv.URL, srv.URL
+	contentfulMeURL, dopplerMeURL = srv.URL, srv.URL
 	airtableWhoamiURL, mailgunDomainsURL = srv.URL, srv.URL
 	defer func() {
-		contentfulOrgsURL, dopplerMeURL = origContentful, origDoppler
+		contentfulMeURL, dopplerMeURL = origContentful, origDoppler
 		airtableWhoamiURL, mailgunDomainsURL = origAirtable, origMailgun
 	}()
 

@@ -8,9 +8,13 @@ import (
 	"time"
 
 	"jsscan/internal/crawl"
+	"jsscan/internal/secrets"
 )
 
 func (s *Store) CreateScan(id string, opts Options) (*Scan, error) {
+	if opts.KnowledgeVersion == "" {
+		opts.KnowledgeVersion = secrets.KnowledgeVersion()
+	}
 	now := time.Now().UTC()
 	_, err := s.db.Exec(
 		`INSERT INTO scans (id, domain, status, created_at, options_json) VALUES (?, ?, ?, ?, ?)`,
@@ -95,7 +99,7 @@ func (s *Store) listScans(domain string) ([]ScanListItem, error) {
 	// run as a correlated subquery per row (200 scans = 400 index walks). The
 	// CTE limits the page first, and the IN (...) lets each grouped scan seek
 	// only those scan ids.
-	rows, err := s.db.Query(`
+	rows, err := s.readDB().Query(`
 WITH recent AS (
   SELECT id, domain, status, created_at, finished_at, error, options_json, progress_json, progress_at
   FROM scans`+where+`
@@ -156,8 +160,19 @@ ORDER BY r.created_at DESC`, args...)
 	return out, rows.Err()
 }
 
-// DeleteScan removes a scan and all of its stored data
-// (names, hosts, exclusions, URLs, secrets, nuclei findings).
+// scanScopedTables is every table whose rows belong to exactly one scan.
+// DeleteScan clears all of them before removing the scan row itself.
+// TestDeleteScanCoversEveryScanScopedTable reads the live schema and fails when
+// a table grows a scan_id column that is missing here, so this list cannot
+// silently fall behind the schema the way it did for six tables.
+var scanScopedTables = []string{
+	"scan_names", "scan_hosts", "scan_exclusions",
+	"scan_url_exclusions", "scan_urls", "scan_params", "scan_secrets",
+	"scan_nuclei", "scan_authdiff", "scan_findings", "scan_evidence",
+	"scan_module_exports", "scan_source_names", "scan_evidence_runs",
+}
+
+// DeleteScan removes a scan and every row keyed to it in scanScopedTables.
 func (s *Store) DeleteScan(id string) error {
 	var cnt int
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM scans WHERE id=?`, id).Scan(&cnt); err != nil {
@@ -172,11 +187,7 @@ func (s *Store) DeleteScan(id string) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	// Table names are compile-time constants, not user input.
-	for _, table := range []string{
-		"scan_names", "scan_hosts", "scan_exclusions",
-		"scan_url_exclusions", "scan_urls", "scan_secrets", "scan_nuclei",
-		"scan_evidence",
-	} {
+	for _, table := range scanScopedTables {
 		if _, err := tx.Exec(`DELETE FROM `+table+` WHERE scan_id=?`, id); err != nil {
 			return err
 		}
@@ -230,7 +241,7 @@ func (s *Store) GetScanShell(id string) (*Scan, error) {
 // learn whether the id is real.
 func (s *Store) ScanExists(id string) (bool, error) {
 	var one int
-	err := s.db.QueryRow(`SELECT 1 FROM scans WHERE id=? LIMIT 1`, id).Scan(&one)
+	err := s.readDB().QueryRow(`SELECT 1 FROM scans WHERE id=? LIMIT 1`, id).Scan(&one)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}
@@ -264,7 +275,7 @@ func (s *Store) SetCrawlFrontier(id string, items []crawl.FrontierItem) error {
 // GetCrawlFrontier returns the pending queue saved by a stopped run.
 func (s *Store) GetCrawlFrontier(id string) ([]crawl.FrontierItem, error) {
 	var raw string
-	err := s.db.QueryRow(`SELECT COALESCE(crawl_frontier_json,'') FROM scans WHERE id=?`, id).Scan(&raw)
+	err := s.readDB().QueryRow(`SELECT COALESCE(crawl_frontier_json,'') FROM scans WHERE id=?`, id).Scan(&raw)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("scan not found")
 	}
@@ -290,7 +301,7 @@ func (s *Store) GetCrawlFrontier(id string) ([]crawl.FrontierItem, error) {
 // whether to replay a terminal frame.
 func (s *Store) ScanProgress(id string) (*Event, Status, string, error) {
 	var progressJSON, status, errMsg string
-	err := s.db.QueryRow(
+	err := s.readDB().QueryRow(
 		`SELECT COALESCE(progress_json,''), status, COALESCE(error,'') FROM scans WHERE id=?`, id,
 	).Scan(&progressJSON, &status, &errMsg)
 	if err == sql.ErrNoRows {
@@ -344,7 +355,7 @@ type ScanFingerprint struct {
 // pass rewrites verdicts, and an exclude rewrites the exclusion list.
 func (s *Store) ScanFingerprint(id string) (*ScanFingerprint, error) {
 	fp := &ScanFingerprint{ScanID: id}
-	err := s.db.QueryRow(`
+	err := s.readDB().QueryRow(`
 SELECT sc.domain, sc.status, COALESCE(sc.finished_at, ''),
   (SELECT COUNT(*) FROM scan_urls WHERE scan_id = sc.id),
   (SELECT COUNT(*) FROM scan_secrets WHERE scan_id = sc.id),

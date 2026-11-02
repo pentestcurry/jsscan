@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"strings"
 
+	"jsscan/internal/dns"
 	"jsscan/internal/enum"
 	"jsscan/internal/live"
 )
@@ -119,7 +120,7 @@ func cmdDiscover(args []string) error {
 			names[i] = n.Name
 		}
 		fmt.Fprintf(os.Stderr, "live-checking %d discovered hosts...\n", len(names))
-		lr, lerr := live.Check(ctx, *domain, names, live.Options{})
+		lr, lerr := live.Check(ctx, *domain, names, live.Options{NXDOMAINQuorum: dns.DoHQuorum, ECHLookup: dns.ECHAdvertised})
 		if lerr != nil {
 			fmt.Fprintf(os.Stderr, "live check error: %v\n", lerr)
 		} else {
@@ -224,7 +225,7 @@ func cmdCompare(args []string) error {
 
 	if *doLive && len(cmp.UnionNames) > 0 {
 		fmt.Fprintf(os.Stderr, "live-checking %d union hosts...\n", len(cmp.UnionNames))
-		lr, err := live.Check(ctx, cmp.Domain, cmp.UnionNames, live.Options{})
+		lr, err := live.Check(ctx, cmp.Domain, cmp.UnionNames, live.Options{NXDOMAINQuorum: dns.DoHQuorum, ECHLookup: dns.ECHAdvertised})
 		if err != nil {
 			return err
 		}

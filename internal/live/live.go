@@ -63,25 +63,28 @@ const (
 )
 
 type Host struct {
-	Host               string              `json:"host"`
-	Status             Status              `json:"status"`
-	IPs                []string            `json:"ips,omitempty"`
-	Code               int                 `json:"code,omitempty"`
-	Location           string              `json:"location,omitempty"`
-	TLSValid           *bool               `json:"tls_valid,omitempty"`
-	Reason             string              `json:"reason,omitempty"`
-	ElapsedMS          int64               `json:"elapsed_ms"`
-	TLSInfo            *tls.TLSInfo        `json:"tls_info,omitempty"`
-	CNAME              string              `json:"cname,omitempty"`
-	DNSRecords         map[string][]string `json:"dns_records,omitempty"`
-	TechHints          []string            `json:"tech_hints,omitempty"`
-	ResponseHash       string              `json:"response_hash,omitempty"`
-	ContentLength      int64               `json:"content_length,omitempty"`
-	OpenPorts          []int               `json:"open_ports,omitempty"`
-	TakeoverProvider   string              `json:"takeover_provider,omitempty"`
-	TakeoverClaimable  bool                `json:"takeover_claimable,omitempty"`
-	TakeoverVulnerable bool                `json:"takeover_vulnerable,omitempty"`
-	Warning            string              `json:"warning,omitempty"`
+	Host       string              `json:"host"`
+	Status     Status              `json:"status"`
+	IPs        []string            `json:"ips,omitempty"`
+	Code       int                 `json:"code,omitempty"`
+	Location   string              `json:"location,omitempty"`
+	TLSValid   *bool               `json:"tls_valid,omitempty"`
+	Reason     string              `json:"reason,omitempty"`
+	ElapsedMS  int64               `json:"elapsed_ms"`
+	TLSInfo    *tls.TLSInfo        `json:"tls_info,omitempty"`
+	CNAME      string              `json:"cname,omitempty"`
+	DNSRecords map[string][]string `json:"dns_records,omitempty"`
+	TechHints  []string            `json:"tech_hints,omitempty"`
+	// ECHAdvertised is true when the host's HTTPS RR carries an `ech`
+	// SvcParam. It is a DNS fact, not a TLS one, and costs one DoH query.
+	ECHAdvertised      bool   `json:"ech_adserved,omitempty"`
+	ResponseHash       string `json:"response_hash,omitempty"`
+	ContentLength      int64  `json:"content_length,omitempty"`
+	OpenPorts          []int  `json:"open_ports,omitempty"`
+	TakeoverProvider   string `json:"takeover_provider,omitempty"`
+	TakeoverClaimable  bool   `json:"takeover_claimable,omitempty"`
+	TakeoverVulnerable bool   `json:"takeover_vulnerable,omitempty"`
+	Warning            string `json:"warning,omitempty"`
 	// findings are the passive observations made about this host's response. They are
 	// unexported because they travel on the Result, not on the host row: the store
 	// persists hosts, and findings have their own table.
@@ -188,6 +191,16 @@ type Options struct {
 	// primary resolver failed, so a single resolver's outage cannot mark a live
 	// name dead. Empty disables cross-checking.
 	Resolvers []string
+	// NXDOMAINQuorum confirms a CNAME target the resolver called NXDOMAIN against
+	// two independent DoH resolvers. Nil keeps the resolver's answer (tests and
+	// offline runs); the runner wires dns.DoHQuorum.
+	NXDOMAINQuorum dns.QuorumFunc
+	// ECHLookup asks whether a host publishes an ECH config in its HTTPS RR.
+	// Nil disables the lookup (tests and offline runs); the runner wires
+	// dns.ECHAdvertised. Only alive hosts are asked, at most MaxECHLookups per
+	// run (default maxECHLookupsPerRun).
+	ECHLookup     dns.ECHFunc
+	MaxECHLookups int
 	// ResolveAttempts bounds retries for transient DNS failures. Default 2.
 	ResolveAttempts int
 	// ProbePorts are TCP ports swept when a host resolves but answers neither
@@ -390,6 +403,9 @@ enqueue:
 	}
 
 	finalise(res)
+	if opts.ECHLookup != nil {
+		applyECH(ctx, res.Hosts, opts.ECHLookup, opts.MaxECHLookups)
+	}
 	return res, nil
 }
 
@@ -578,7 +594,7 @@ func probeOne(ctx context.Context, host string, opts Options, client *http.Clien
 			out.Reason = "cname target does not resolve"
 			// The provider is worth recording even when the hostname cannot be claimed, so the
 			// row says where the record points without claiming a takeover that is impossible.
-			provider, claimable, vulnerable := CheckTakeover(ctx, out.CNAME, "", 0, opts.Resolver)
+			provider, claimable, vulnerable := CheckTakeover(ctx, out.CNAME, "", 0, opts.Resolver, opts.NXDOMAINQuorum)
 			if provider != "" {
 				out.TakeoverProvider = provider
 				out.TakeoverClaimable = claimable
@@ -668,7 +684,7 @@ func probeOne(ctx context.Context, host string, opts Options, client *http.Clien
 		out.findings = append(out.findings, signals.FingerprintWAF(hit.headers, host)...)
 
 		// Check for subdomain takeover
-		if provider, claimable, vulnerable := CheckTakeover(ctx, out.CNAME, hit.body, hit.code, opts.Resolver); vulnerable {
+		if provider, claimable, vulnerable := CheckTakeover(ctx, out.CNAME, hit.body, hit.code, opts.Resolver, opts.NXDOMAINQuorum); vulnerable {
 			out.TakeoverProvider = provider
 			out.TakeoverClaimable = claimable
 			out.TakeoverVulnerable = true
@@ -719,7 +735,7 @@ func probeOne(ctx context.Context, host string, opts Options, client *http.Clien
 		out.findings = append(out.findings, signals.FingerprintWAF(hit.headers, host)...)
 
 		// Check for subdomain takeover
-		if provider, claimable, vulnerable := CheckTakeover(ctx, out.CNAME, hit.body, hit.code, opts.Resolver); vulnerable {
+		if provider, claimable, vulnerable := CheckTakeover(ctx, out.CNAME, hit.body, hit.code, opts.Resolver, opts.NXDOMAINQuorum); vulnerable {
 			out.TakeoverProvider = provider
 			out.TakeoverClaimable = claimable
 			out.TakeoverVulnerable = true
@@ -766,7 +782,7 @@ func probeOne(ctx context.Context, host string, opts Options, client *http.Clien
 		}
 	}
 
-	if provider, claimable, vulnerable := CheckTakeover(ctx, out.CNAME, "", 0, opts.Resolver); vulnerable {
+	if provider, claimable, vulnerable := CheckTakeover(ctx, out.CNAME, "", 0, opts.Resolver, opts.NXDOMAINQuorum); vulnerable {
 		out.TakeoverProvider = provider
 		out.TakeoverClaimable = claimable
 		out.TakeoverVulnerable = true

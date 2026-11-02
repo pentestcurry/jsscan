@@ -56,6 +56,13 @@ type AuthDiffCoverage struct {
 	// control between two real users, and a reader must be able to tell the
 	// two apart.
 	SecondIdentity string `json:"second_identity,omitempty"`
+	// CreateReadAttempts is how many verified write routes the create/read sweep
+	// tried: an object created as the primary identity, read back by the second.
+	// Zero means the sweep found no write route (or the replay never ran).
+	CreateReadAttempts int `json:"create_read_attempts,omitempty"`
+	// CreateReadConfirmed is how many of those objects the second identity could
+	// read back — the cross-user leak shape, with a real object as evidence.
+	CreateReadConfirmed int `json:"create_read_confirmed,omitempty"`
 }
 
 // The two identities a second replay can carry.
@@ -173,6 +180,57 @@ type authProbe struct {
 	status int
 	length int
 	keys   []string
+	// statusPage marks a 2xx body that merely reports a failed or redirected
+	// action (BACScan's third class). Two identical status pages are not
+	// evidence that an object was reached.
+	statusPage bool
+}
+
+// maxCreateReadProbes bounds the create/read sweep. Each attempt costs at most
+// three requests (create as the primary identity, read as the owner, read as the
+// second identity), so ten objects stay inside the replay's polite budget while
+// still covering the highest-priority write routes.
+const maxCreateReadProbes = 10
+
+// createReadStats is what the sweep did, for the coverage note.
+type createReadStats struct {
+	attempts  int
+	confirmed int
+	walls     int
+}
+
+// replayPayload builds the body a write-verb replay sends: the shape extraction
+// recorded for this endpoint, hydrated with typed placeholders. An empty object
+// is the fallback; a multipart shape that cannot be built sends no body at all.
+func replayPayload(method, rawURL string, observed *ObservedValues, bodyShapes, bodyTypes map[string]string) ([]byte, string) {
+	if method != http.MethodPost && method != http.MethodPut && method != http.MethodPatch {
+		return nil, ""
+	}
+	payload := []byte("{}")
+	contentType := "application/json"
+	key := bodyShapeKey(method, rawURL)
+	if t := bodyTypes[key]; t != "" {
+		contentType = t
+	}
+	if shape, ok := bodyShapes[key]; ok {
+		if built, ok := bodyPayloadFor(shape, contentType, observed); ok {
+			payload = built
+		} else if strings.Contains(contentType, "multipart/") {
+			// A multipart boundary and its parts cannot be invented; send no
+			// body rather than a JSON object under a multipart type.
+			payload = nil
+			contentType = ""
+		}
+	}
+	return payload, contentType
+}
+
+// secondClientTransport builds the second identity's transport. A variable so
+// tests can swap the netguard-pinned dialer for a plain one against a loopback
+// httptest server (netguard refuses loopback by design) — the same seam the
+// websocket probe's wsDial uses.
+var secondClientTransport = func(opts Options) http.RoundTripper {
+	return transportWithFallback(nil, opts)
 }
 
 // runAuthDiff replays verified route skeletons under both contexts and
@@ -181,15 +239,17 @@ type authProbe struct {
 //
 // The second return value is the number of replayable routes the scan had, so
 // the caller can report the coverage: "replayed 412 of 412" is a different
-// claim from "replayed 60 of 412".
-func runAuthDiff(ctx context.Context, opts Options, authed *http.Client, routes []URLRecord, observed *ObservedValues, bodyShapes, bodyTypes map[string]string) ([]AuthDiffResult, int) {
+// claim from "replayed 60 of 412". The third is the create/read sweep's own
+// counts, which the coverage note reports separately — a sweep that created
+// ten objects and had every read refused is a real result, not silence.
+func runAuthDiff(ctx context.Context, opts Options, authed *http.Client, routes []URLRecord, observed *ObservedValues, bodyShapes, bodyTypes map[string]string) ([]AuthDiffResult, int, createReadStats) {
 	if len(routes) == 0 {
-		return nil, 0
+		return nil, 0, createReadStats{}
 	}
 	// Identity B: an explicit secondary auth config when the scan carries one (two real
 	// roles compared against each other), otherwise an anonymous client.
 	second := &http.Client{
-		Transport: transportWithFallback(nil, opts),
+		Transport: secondClientTransport(opts),
 		Timeout:   opts.RequestTimeout,
 	}
 	if second.Timeout == 0 {
@@ -209,29 +269,7 @@ func runAuthDiff(ctx context.Context, opts Options, authed *http.Client, routes 
 		if method == "?" || method == "" {
 			method = http.MethodGet
 		}
-		var payload []byte
-		contentType := ""
-		if method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch {
-			// The shape extraction recorded for this endpoint, so the server routes and
-			// validates the request as it would the real one. An empty object is the
-			// fallback, and it is what an endpoint with no extracted body gets.
-			payload = []byte("{}")
-			contentType = "application/json"
-			key := bodyShapeKey(method, route.URL)
-			if t := bodyTypes[key]; t != "" {
-				contentType = t
-			}
-			if shape, ok := bodyShapes[key]; ok {
-				if built, ok := bodyPayloadFor(shape, contentType, observed); ok {
-					payload = built
-				} else if strings.Contains(contentType, "multipart/") {
-					// A multipart boundary and its parts cannot be invented; send no
-					// body rather than a JSON object under a multipart type.
-					payload = nil
-					contentType = ""
-				}
-			}
-		}
+		payload, contentType := replayPayload(method, route.URL, observed, bodyShapes, bodyTypes)
 
 		authProbeRes := replayOnce(ctx, authed, method, route.URL, payload, contentType)
 		unauthProbeRes := replayOnce(ctx, second, method, route.URL, payload, contentType)
@@ -260,7 +298,194 @@ func runAuthDiff(ctx context.Context, opts Options, authed *http.Client, routes 
 		}
 		results = append(results, res)
 	}
-	return results, replayable
+	sweepRows, sweepStats := createReadSweep(ctx, authed, second, secondIdentity, targets, observed, bodyShapes, bodyTypes)
+	results = append(results, sweepRows...)
+	return results, replayable, sweepStats
+}
+
+// createReadSweep is the two-real-roles IDOR check the identifier mutation can
+// never be: it POSTs a real object into existence as the primary identity (the
+// route's own verified verb and recorded body shape — never a write at an
+// un-fingerprinted endpoint), reads it back as the owner to prove the object
+// exists where the sweep thinks it does, then reads it as the second identity.
+// A 2xx there, with a body shaped like the owner's read, is a cross-user leak
+// with an object the sweep itself created — not a mutated id that might not
+// exist.
+func createReadSweep(ctx context.Context, authed, second *http.Client, secondIdentity string, targets []URLRecord, observed *ObservedValues, bodyShapes, bodyTypes map[string]string) ([]AuthDiffResult, createReadStats) {
+	var stats createReadStats
+	var out []AuthDiffResult
+	for _, route := range targets {
+		if stats.attempts >= maxCreateReadProbes || ctx.Err() != nil {
+			break
+		}
+		method := strings.ToUpper(strings.TrimSpace(route.Method))
+		payload, contentType := replayPayload(method, route.URL, observed, bodyShapes, bodyTypes)
+		if payload == nil {
+			continue // not a write route, or a body the extraction cannot shape
+		}
+		stats.attempts++
+		createStatus, createBody := createProbe(ctx, authed, method, route.URL, payload, contentType)
+		if createStatus < 200 || createStatus >= 300 {
+			continue
+		}
+		id, ok := strongestCreatedIdentifier(createBody)
+		if !ok {
+			continue // the API created something but named no identifier — nothing to read
+		}
+		escaped := url.PathEscape(id)
+		candidates := []string{strings.TrimRight(route.URL, "/") + "/" + escaped}
+		if sub, ok := substituteIdentifier(route.URL, escaped); ok && sub != candidates[0] {
+			// An update-shaped route (/api/orders/{id}) names the object in its own
+			// path; try that shape before the appended one.
+			candidates = append([]string{sub}, candidates[0])
+		}
+		for _, readURL := range candidates {
+			ownerRead := replayOnce(ctx, authed, http.MethodGet, readURL, nil, "")
+			if ownerRead == nil || ownerRead.status < 200 || ownerRead.status >= 300 || ownerRead.statusPage {
+				continue // the owner cannot read the object here, so a B read proves nothing
+			}
+			secondRead := replayOnce(ctx, second, http.MethodGet, readURL, nil, "")
+			if secondRead == nil {
+				continue
+			}
+			if secondRead.status == http.StatusUnauthorized || secondRead.status == http.StatusForbidden {
+				stats.walls++
+				break // the wall exists for this object; the other shape will hit it too
+			}
+			if secondRead.status >= 200 && secondRead.status < 300 && !secondRead.statusPage && sameShape(ownerRead, secondRead) {
+				stats.confirmed++
+				out = append(out, AuthDiffResult{
+					Host:         route.Host,
+					URL:          readURL,
+					Method:       method + "→GET",
+					AuthStatus:   ownerRead.status,
+					UnauthStatus: secondRead.status,
+					Verdict:      AuthDiffConfirmedIDOR,
+					Note:         fmt.Sprintf("object created by the primary identity (%s %d) and read back by the second identity (%s, %d) with a matching body — the object belongs to A", method, createStatus, secondIdentity, secondRead.status),
+					SecondID:     secondIdentity,
+				})
+				break
+			}
+		}
+	}
+	return out, stats
+}
+
+// createProbe is replayOnce for the creation step: the response body is the
+// point (the created object's identifier lives in it), so it returns the bytes
+// instead of the structural summary.
+func createProbe(ctx context.Context, client *http.Client, method, rawURL string, payload []byte, contentType string) (int, []byte) {
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, strings.NewReader(string(payload)))
+	if err != nil {
+		return 0, nil
+	}
+	req.Header.Set("User-Agent", signals.UserAgentForHost(hostOf(rawURL)))
+	req.Header.Set("Accept", "application/json, */*;q=0.8")
+	if len(payload) > 0 && contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	req.Close = true
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, nil
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 65536))
+	return resp.StatusCode, body
+}
+
+// sameShape is the owner-versus-second read comparison: identical top-level
+// JSON keys, or — when neither body is a JSON object — lengths within 5
+// percent, the same fallback confirmIDOR uses.
+func sameShape(a, b *authProbe) bool {
+	if a.keys != nil && b.keys != nil {
+		return strings.Join(a.keys, "\x00") == strings.Join(b.keys, "\x00")
+	}
+	if a.keys != nil || b.keys != nil {
+		return false
+	}
+	return lenDiffWithin(a, b)
+}
+
+// strongestCreatedIdentifier picks the identifier a creation response named:
+// the most unambiguously identifier-shaped top-level value (int, UUID, email,
+// token — the same ranking the path mutator uses). A key literally named
+// id/…_id/uuid counts even when its value is a plain string, because the API
+// said that is the object's id; a bare slug value with an unrelated key name
+// does not.
+func strongestCreatedIdentifier(body []byte) (string, bool) {
+	trimmed := strings.TrimSpace(string(body))
+	if trimmed == "" || trimmed[0] != '{' {
+		return "", false
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+		return "", false
+	}
+	best, bestRank := "", len(kindPreference)+1
+	for k, v := range obj {
+		// A numeric id is a float64 after Unmarshal; most APIs number their ids.
+		var s string
+		switch val := v.(type) {
+		case string:
+			s = val
+		case float64:
+			if val != float64(int64(val)) {
+				continue // a non-integer number is data, not an identifier
+			}
+			s = strconv.FormatFloat(val, 'f', -1, 64)
+		default:
+			continue
+		}
+		rank, ok := kindPreference[classifyValue(s)]
+		lower := strings.ToLower(k)
+		isIDName := lower == "id" || strings.HasSuffix(lower, "_id") || lower == "uuid"
+		if !ok {
+			// A named id key with any non-empty value still names the object.
+			if isIDName && strings.TrimSpace(s) != "" {
+				rank = len(kindPreference) // weakest, but eligible
+			} else {
+				continue
+			}
+		} else if classifyValue(s) == KindSlug && !isIDName {
+			// A bare slug under an arbitrary key is prose ("created", "ok"),
+			// not an object name. The mutation path accepts slugs as a last
+			// resort; the sweep plants a value it will read back, so it holds
+			// itself to the stronger kinds.
+			continue
+		}
+		if rank < bestRank {
+			best, bestRank = s, rank
+		}
+	}
+	return best, best != ""
+}
+
+// substituteIdentifier rewrites the most identifier-like path segment to the
+// given value — mutateIdentifier's segment choice, with the value the sweep
+// wants to plant rather than a generated one. Only the strong kinds qualify
+// (int, UUID, email, token): a slug segment is usually a collection word
+// ("orders"), and planting an id over it just spends a request the owner-read
+// gate will refuse.
+func substituteIdentifier(rawURL, value string) (string, bool) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", false
+	}
+	slugRank := kindPreference[KindSlug]
+	segs := strings.Split(u.Path, "/")
+	best, bestRank := -1, slugRank
+	for i, seg := range segs {
+		if rank, ok := kindPreference[classifyValue(seg)]; ok && rank < bestRank {
+			best, bestRank = i, rank
+		}
+	}
+	if best < 0 {
+		return "", false
+	}
+	segs[best] = value
+	u.Path = strings.Join(segs, "/")
+	return u.String(), true
 }
 
 // replayOnce carries out the request and captures what a structural comparison
@@ -285,7 +510,11 @@ func replayOnce(ctx context.Context, client *http.Client, method, rawURL string,
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 65536))
 
-	probe := &authProbe{status: resp.StatusCode, length: len(body)}
+	probe := &authProbe{
+		status:     resp.StatusCode,
+		length:     len(body),
+		statusPage: looksLikeStatusPage(resp.Header.Get("Content-Type"), body),
+	}
 	keys := topLevelJSONKeys(body)
 	if keys != nil {
 		probe.keys = keys
@@ -334,6 +563,9 @@ func classifyAuthDiff(auth, unauth *authProbe) (verdict, note string) {
 		return AuthDiffAuthWall, fmt.Sprintf("unauthenticated requests are refused (%d)", unauth.status)
 	}
 	if unauth.status >= 200 && unauth.status < 300 && auth.status == unauth.status {
+		if auth.statusPage && unauth.statusPage {
+			return "", "same 2xx status-page body (not a BAC signal)"
+		}
 		if auth.keys == nil || unauth.keys == nil {
 			if lenDiffWithin(auth, unauth) {
 				return AuthDiffPotentialBAC, "same 2xx, matching body sizes (non-JSON responses)"
@@ -353,6 +585,34 @@ func classifyAuthDiff(auth, unauth *authProbe) (verdict, note string) {
 		return "", fmt.Sprintf("both contexts answer %d", unauth.status)
 	}
 	return "", fmt.Sprintf("status %d vs %d", auth.status, unauth.status)
+}
+
+// statusPageMarkers are the words a failed/redirected action page uses. The
+// classification needs a body marker and a small HTML/JSON body: a large page
+// or a JSON object without one is content, not a status stub.
+var statusPageMarkers = []string{
+	"unauthorized", "forbidden", "access denied", "sign in", "signin",
+	"log in", "login required", "authentication required", "not authorized",
+	"session expired", "redirecting", "you must log in", "please log in",
+}
+
+func looksLikeStatusPage(contentType string, body []byte) bool {
+	if len(body) == 0 || len(body) > 16384 {
+		return false
+	}
+	lower := strings.ToLower(string(body))
+	isHTML := strings.Contains(strings.ToLower(contentType), "text/html") ||
+		strings.Contains(lower, "<!doctype html") || strings.Contains(lower, "<html")
+	isJSON := strings.HasPrefix(strings.TrimSpace(lower), "{")
+	if !isHTML && !isJSON {
+		return false
+	}
+	for _, marker := range statusPageMarkers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func lenDiffWithin(a, b *authProbe) bool {

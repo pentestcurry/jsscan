@@ -132,6 +132,20 @@ func TestAPIContract(t *testing.T) {
 			wantBody: `"registry"`,
 		},
 		{
+			name:     "module registry",
+			method:   "GET",
+			path:     "/api/modules",
+			wantCode: 200,
+			wantBody: `"jsscan"`,
+		},
+		{
+			name:     "network recon mounts under its module base",
+			method:   "GET",
+			path:     "/api/m/netvapt/runs",
+			wantCode: 200,
+			wantBody: `"runs"`,
+		},
+		{
 			name:     "list scans empty",
 			method:   "GET",
 			path:     "/api/scans",
@@ -573,7 +587,12 @@ func TestDashboardExportsAndParams(t *testing.T) {
 	}
 	body, _ := io.ReadAll(res.Body)
 	res.Body.Close()
-	if res.StatusCode != 200 || !strings.Contains(string(body), "JS Scanner") {
+	// The shell is module-neutral since the platform host landed: the brand and
+	// the tool list are filled from /api/modules by app.js, so the served HTML
+	// no longer names one tool. What must hold is that the shell and the tool
+	// switcher are there for the script to fill.
+	if res.StatusCode != 200 || !strings.Contains(string(body), `id="app"`) ||
+		!strings.Contains(string(body), `id="tool-switcher"`) {
 		t.Fatalf("index: status %d, body=%d bytes", res.StatusCode, len(body))
 	}
 

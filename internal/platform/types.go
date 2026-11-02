@@ -47,12 +47,15 @@ type Options struct {
 	// never does, so a scan start cannot rewrite the agent's own policy. The
 	// draft is read-only (allow_scan_start false) and /jsscan-policy in Pi is
 	// still the gate-open moment. Scheduled children clear the flag.
-	AutoPolicy bool             `json:"auto_policy,omitempty"`
-	Sources    []string         `json:"sources"`
-	Tools      []string         `json:"tools"`
-	Live       bool             `json:"live"`
-	AuthConfig *auth.AuthConfig `json:"auth_config,omitempty"`
-	Nuclei     *nuclei.Options  `json:"nuclei,omitempty"`
+	AutoPolicy bool `json:"auto_policy,omitempty"`
+	// KnowledgeVersion pins the jsdetect pack this scan was created against, so a
+	// finding can be re-derived after the corpus changes. Empty means unpinned.
+	KnowledgeVersion string           `json:"knowledge_version,omitempty"`
+	Sources          []string         `json:"sources"`
+	Tools            []string         `json:"tools"`
+	Live             bool             `json:"live"`
+	AuthConfig       *auth.AuthConfig `json:"auth_config,omitempty"`
+	Nuclei           *nuclei.Options  `json:"nuclei,omitempty"`
 	// DNSResolvers are extra DNS servers (host:port) consulted before a name is
 	// declared dead, so one resolver's bad minute cannot lose a live host. Empty
 	// leaves the system resolver as the only opinion.
@@ -71,6 +74,14 @@ type Options struct {
 	// itself is always unlimited — it has one mode — so the flag no longer
 	// decides how hard the crawler works.
 	Unlimited bool `json:"unlimited,omitempty"`
+	// SkipNuclei opts this scan out of the post-crawl nuclei pass. The crawl
+	// and its URLs, parameters and secrets are unaffected.
+	SkipNuclei bool `json:"skip_nuclei,omitempty"`
+	// ArchivedBundles opts into the Wayback JS/JSON archive pass. Off by
+	// default. Today the evidence collector consumes it (the Collect action
+	// adds the archived-bundles source); the crawl-side body scan is still
+	// pending. The archive client is separate from the target/auth client.
+	ArchivedBundles bool `json:"archived_bundles,omitempty"`
 	// AllowedExternalHosts narrows the third-party script pass when it is non-empty:
 	// only cross-host scripts served from these hostnames are fetched and analysed.
 	// Empty keeps the default — everything recorded, up to the pass cap. Narrowing who
@@ -167,6 +178,7 @@ type HostRow struct {
 	ResponseHash       string              `json:"response_hash,omitempty"`
 	ContentLength      int64               `json:"content_length,omitempty"`
 	TechHints          []string            `json:"tech_hints,omitempty"`
+	ECHAdvertised      bool                `json:"ech_adserved,omitempty"`
 	TakeoverProvider   string              `json:"takeover_provider,omitempty"`
 	TakeoverClaimable  bool                `json:"takeover_claimable,omitempty"`
 	TakeoverVulnerable bool                `json:"takeover_vulnerable,omitempty"`
@@ -400,6 +412,16 @@ type ParamRow struct {
 	Skeleton string `json:"skeleton,omitempty"`
 }
 
+// ModuleExportRow is one one-hop binding: the module that defines a symbol and
+// the module that imports it (ref_url).
+type ModuleExportRow struct {
+	Host           string `json:"host"`
+	SourceURL      string `json:"source_url"`
+	ModuleID       string `json:"module_id"`
+	ExportedSymbol string `json:"exported_symbol"`
+	RefURL         string `json:"ref_url"`
+}
+
 // CrawlSummary is persisted crawl metadata.
 type CrawlSummary struct {
 	Mode   string         `json:"mode"`
@@ -469,9 +491,16 @@ type Scan struct {
 	// tab's badge reads it, so the badge is right before anyone opens the
 	// tab: a badge that says zero while the rows are there tells the reader
 	// the opposite of the truth.
-	EvidenceCount int               `json:"evidence_count,omitempty"`
+	EvidenceCount int `json:"evidence_count,omitempty"`
+	// Names and Hosts are filled by the row-iterating reads (GetScan,
+	// GetScanSummary — export, report, diff). The shell read (§3.106) drops both
+	// arrays and carries NameCount + HostSummary instead: the shell is what every
+	// scan-open and every SSE refresh reads, and on a 38k-name estate the two
+	// arrays were 7.5 MB of it. The rows reach the UI through /names and /hosts.
 	Names         []NameRow         `json:"names,omitempty"`
 	Hosts         []HostRow         `json:"hosts,omitempty"`
+	NameCount     int               `json:"name_count,omitempty"`
+	HostSummary   *HostSummary      `json:"host_summary,omitempty"`
 	URLs          []URLRow          `json:"urls,omitempty"`
 	Secrets       []SecretRow       `json:"secrets,omitempty"`
 	Params        []ParamRow        `json:"params,omitempty"`

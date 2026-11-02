@@ -4,17 +4,40 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"net/http"
 	"time"
 )
 
+// routes mounts the whole site: the platform's own endpoints, every registered
+// module, and the embedded UI. A new tool is added by registering it in
+// newRegistry, not by editing this function.
 func (s *server) routes(mux *http.ServeMux) {
-	// Admin
+	if s.registry == nil {
+		s.registry = newRegistry(s)
+	}
+	s.routesHost(mux)
+	if err := s.registry.Mount(mux); err != nil {
+		log.Fatalf("mount modules: %v", err)
+	}
+	s.setupUI(mux)
+}
+
+// routesHost registers the endpoints that belong to the platform rather than to
+// any one module. They keep the root paths they have always had.
+func (s *server) routesHost(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("GET /api/build", s.handleBuild)
+	mux.HandleFunc("GET /api/modules", s.handleModules)
 	// Loopback diagnostic surface for a wedged run: the goroutine stacks a
 	// SIGQUIT would print, without exiting the server (changelog §3.69).
 	mux.HandleFunc("GET /api/debug/goroutines", s.handleGoroutines)
+}
+
+// routesJSScan is the scanner's own table, mounted by the default module at the
+// root paths.
+func (s *server) routesJSScan(mux *http.ServeMux) {
+	// Admin
 	mux.HandleFunc("GET /api/tools", s.handleTools)
 
 	// Scans CRUD
@@ -58,6 +81,10 @@ func (s *server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/scans/{id}/authdiff", s.handleAuthDiff)
 	mux.HandleFunc("GET /api/scans/{id}/findings", s.handleFindings)
 	mux.HandleFunc("GET /api/scans/{id}/fingerprint", s.handleScanFingerprint)
+	mux.HandleFunc("GET /api/scans/{id}/source-names", s.handleSourceNames)
+	mux.HandleFunc("GET /api/scans/{id}/module-exports", s.handleModuleExports)
+	mux.HandleFunc("GET /api/scans/{id}/hosts", s.handleScanHosts)
+	mux.HandleFunc("GET /api/scans/{id}/names", s.handleScanNames)
 
 	// The agent's model: which provider serves it, and which model.
 	mux.HandleFunc("GET /api/agent/model", s.handleGetAgentModel)
@@ -88,9 +115,6 @@ func (s *server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/agent/events", s.handleAgentEventPost)
 	mux.HandleFunc("GET /api/agent/events", s.handleAgentEventList)
 	mux.HandleFunc("DELETE /api/agent/events", s.handleAgentEventsClear)
-
-	// UI
-	s.setupUI(mux)
 }
 
 func newID() string {

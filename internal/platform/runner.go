@@ -2,7 +2,9 @@ package platform
 
 import (
 	"context"
+	"crypto/sha256"
 	cryptotls "crypto/tls"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"net/http"
@@ -13,7 +15,9 @@ import (
 
 	"jsscan/internal/auth"
 	"jsscan/internal/crawl"
+	"jsscan/internal/dns"
 	"jsscan/internal/enum"
+	"jsscan/internal/evidence"
 	"jsscan/internal/live"
 	"jsscan/internal/netguard"
 	"jsscan/internal/nuclei"
@@ -399,8 +403,7 @@ func (r *Runner) runCrawl(ctx context.Context, id string, seeds []crawl.SeedHost
 	// politeness, not budget.
 	crawlUnlimited, crawlIgnoreRobots, crawlExternalScripts, crawlAuthDiff := true, false, false, false
 	var crawlExternalHosts []string
-	var crawlProbeWS bool
-	var crawlConfirmSignals bool
+	var crawlProbeWS, crawlConfirmSignals, crawlArchivedBundles bool
 	crawlDomain := ""
 	if sc, oerr := r.Store.GetScanSummary(id); oerr == nil && sc != nil {
 		// crawlUnlimited stays true: the crawl is always unlimited. The
@@ -412,11 +415,14 @@ func (r *Runner) runCrawl(ctx context.Context, id string, seeds []crawl.SeedHost
 		crawlAuthDiff = sc.Options.AuthDiff
 		crawlProbeWS = sc.Options.ProbeWebsockets
 		crawlConfirmSignals = sc.Options.ConfirmSignals
+		crawlArchivedBundles = sc.Options.ArchivedBundles
 		crawlDomain = sc.Domain
 	}
 
 	// Create batched writer for efficient DB writes
-	batchWriter := r.Store.NewBatchWriter(id, 100, 500*time.Millisecond)
+	// §3.109: 500 rows per flush (was 100). Fewer, larger flushes mean fewer
+	// WAL lock round-trips on the DrvFS store, and the buffers are small.
+	batchWriter := r.Store.NewBatchWriter(id, 500, 500*time.Millisecond)
 	defer func() {
 		if err := batchWriter.Close(); err != nil {
 			log.Printf("scan %s: final batch flush failed: %v", id, err)
@@ -446,6 +452,102 @@ func (r *Runner) runCrawl(ctx context.Context, id string, seeds []crawl.SeedHost
 	// the findings. Counting it keeps the suppression visible.
 	suppressedPublic := 0
 	findingCount := 0
+	// The same sink serves the crawl's scripts and the archived bundles: a
+	// fetched body is a fetched body, and the public-by-design gate, dedupe,
+	// enrichment and stream must not drift between the two.
+	handleSecrets := func(sourceURL string, found []secrets.Secret) {
+		secretMu.Lock()
+		defer secretMu.Unlock()
+		for _, secret := range found {
+			// A value that cannot authenticate (a publishable Stripe/Mapbox key,
+			// the GA4 measurement secret) is not a finding. It still counts, so
+			// the operator sees what the gate removed.
+			if _, public := secrets.IsPublicByDesign(secret.Type, secret.Value); public {
+				suppressedPublic++
+				continue
+			}
+			if _, ok := secretSeen[secret.Type+"\x00"+secret.Value]; !ok {
+				secretSeen[secret.Type+"\x00"+secret.Value] = struct{}{}
+				allSecrets = append(allSecrets, secret)
+			}
+			secretRow := SecretRow{
+				Type:        secret.Type,
+				Value:       secret.Value,
+				Context:     secret.Context,
+				SourceURL:   secret.SourceURL,
+				LineNumber:  secret.LineNumber,
+				Severity:    secret.Severity,
+				Description: secret.Description,
+				Entropy:     secret.Entropy,
+				Confidence:  secret.Confidence,
+				// Advisory only: a publishable or test key is meant to be in the
+				// bundle, so the row says so. Severity is left exactly as detected.
+				Note: secrets.NoteFor(secret.Type, secret.Value),
+			}
+			// Ingest-time triage: record the call-site bucket and the GA4
+			// pairing while the body context is fresh (ingest_enrich.go).
+			// Enrichment never changes the value or the severity.
+			EnrichSecretRow(&secretRow)
+			r.publishJSONL(id, StreamEvent{
+				Type:      "secret_found",
+				Timestamp: time.Now(),
+				ScanID:    id,
+				Data:      StreamSecretFoundData{SecretRow: secretRow},
+			})
+			if err := batchWriter.AddSecret(secretRow); err != nil {
+				return
+			}
+		}
+		r.emit(id, "crawling", 5, fmt.Sprintf("secrets: %d new from %s (total: %d)", len(found), sourceURL, len(allSecrets)))
+	}
+
+	handleParams := func(sourceURL string, params []crawl.ParamRecord) {
+		paramRows := make([]ParamRow, 0, len(params))
+		for _, p := range params {
+			host := p.SourceURL
+			if u, err := url.Parse(p.SourceURL); err == nil {
+				host = u.Hostname()
+			}
+			valueKind := p.ValueKind
+			if valueKind == "" {
+				valueKind = crawl.KindFromPlaceholderName(p.Name)
+			}
+			paramRows = append(paramRows, ParamRow{
+				ScanID:      id,
+				Host:        host,
+				ParamName:   p.Name,
+				SourceURL:   p.SourceURL,
+				ParamType:   p.Type,
+				HTTPMethod:  p.Method,
+				Endpoint:    p.Endpoint,
+				BodyShape:   p.BodyShape,
+				ContentType: p.ContentType,
+				Bound:       p.Bound || strings.TrimSpace(p.Endpoint) != "",
+				ValueKind:   valueKind,
+				Occurrences: occurrenceCount(p.Occurrences),
+			})
+		}
+		for _, row := range paramRows {
+			if err := batchWriter.AddParam(row); err != nil {
+				return
+			}
+		}
+	}
+	handleFindings := func(sourceURL string, found []signals.Finding) {
+		// Header findings are per host, not per URL. The callbacks run
+		// concurrently, so the shared seen map is guarded here.
+		headerMu.Lock()
+		found = signals.DedupeHostFindings(found, headerSeen)
+		headerMu.Unlock()
+		rows := r.emitFindings(id, batchWriter, found)
+		if len(rows) == 0 {
+			return
+		}
+		findingMu.Lock()
+		findingCount += len(rows)
+		findingMu.Unlock()
+	}
+
 	res, err := crawlRun(ctx, seeds, crawl.Options{
 		Mode:                 crawl.ModeMax,
 		Unlimited:            crawlUnlimited,
@@ -502,83 +604,8 @@ func (r *Runner) runCrawl(ctx context.Context, id string, seeds []crawl.SeedHost
 				r.emit(id, "crawling", 5, fmt.Sprintf("JS route candidates: %d from %d scripts with matches (latest: %s)", routeCount, jsAnalyzed, sourceURL))
 			}
 		},
-		OnSecrets: func(sourceURL string, found []secrets.Secret) {
-			secretMu.Lock()
-			defer secretMu.Unlock()
-			for _, secret := range found {
-				// A value that cannot authenticate (a publishable Stripe/Mapbox key,
-				// the GA4 measurement secret) is not a finding. It still counts, so
-				// the operator sees what the gate removed.
-				if _, public := secrets.IsPublicByDesign(secret.Type, secret.Value); public {
-					suppressedPublic++
-					continue
-				}
-				if _, ok := secretSeen[secret.Type+"\x00"+secret.Value]; !ok {
-					secretSeen[secret.Type+"\x00"+secret.Value] = struct{}{}
-					allSecrets = append(allSecrets, secret)
-				}
-				secretRow := SecretRow{
-					Type:        secret.Type,
-					Value:       secret.Value,
-					Context:     secret.Context,
-					SourceURL:   secret.SourceURL,
-					LineNumber:  secret.LineNumber,
-					Severity:    secret.Severity,
-					Description: secret.Description,
-					Entropy:     secret.Entropy,
-					Confidence:  secret.Confidence,
-					// Advisory only: a publishable or test key is meant to be in the
-					// bundle, so the row says so. Severity is left exactly as detected.
-					Note: secrets.NoteFor(secret.Type, secret.Value),
-				}
-				// Ingest-time triage: record the call-site bucket and the GA4
-				// pairing while the body context is fresh (ingest_enrich.go).
-				// Enrichment never changes the value or the severity.
-				EnrichSecretRow(&secretRow)
-				r.publishJSONL(id, StreamEvent{
-					Type:      "secret_found",
-					Timestamp: time.Now(),
-					ScanID:    id,
-					Data:      StreamSecretFoundData{SecretRow: secretRow},
-				})
-				if err := batchWriter.AddSecret(secretRow); err != nil {
-					return
-				}
-			}
-			r.emit(id, "crawling", 5, fmt.Sprintf("secrets: %d new from %s (total: %d)", len(found), sourceURL, len(allSecrets)))
-		},
-		OnParams: func(sourceURL string, params []crawl.ParamRecord) {
-			paramRows := make([]ParamRow, 0, len(params))
-			for _, p := range params {
-				host := p.SourceURL
-				if u, err := url.Parse(p.SourceURL); err == nil {
-					host = u.Hostname()
-				}
-				valueKind := p.ValueKind
-				if valueKind == "" {
-					valueKind = crawl.KindFromPlaceholderName(p.Name)
-				}
-				paramRows = append(paramRows, ParamRow{
-					ScanID:      id,
-					Host:        host,
-					ParamName:   p.Name,
-					SourceURL:   p.SourceURL,
-					ParamType:   p.Type,
-					HTTPMethod:  p.Method,
-					Endpoint:    p.Endpoint,
-					BodyShape:   p.BodyShape,
-					ContentType: p.ContentType,
-					Bound:       p.Bound || strings.TrimSpace(p.Endpoint) != "",
-					ValueKind:   valueKind,
-					Occurrences: occurrenceCount(p.Occurrences),
-				})
-			}
-			for _, row := range paramRows {
-				if err := batchWriter.AddParam(row); err != nil {
-					return
-				}
-			}
-		},
+		OnSecrets: handleSecrets,
+		OnParams:  handleParams,
 		OnSourceNames: func(sourceURL string, names []string) {
 			host := sourceURL
 			if u, err := url.Parse(sourceURL); err == nil {
@@ -588,24 +615,49 @@ func (r *Runner) runCrawl(ctx context.Context, id string, seeds []crawl.SeedHost
 				r.persistWarnings(id, fmt.Sprintf("source-map names for %s not stored: %v", sourceURL, err))
 			}
 		},
-		OnFindings: func(sourceURL string, found []signals.Finding) {
-			// Header findings are per host, not per URL. The callbacks run
-			// concurrently, so the shared seen map is guarded here.
-			headerMu.Lock()
-			found = signals.DedupeHostFindings(found, headerSeen)
-			headerMu.Unlock()
-			rows := r.emitFindings(id, batchWriter, found)
-			if len(rows) == 0 {
-				return
-			}
-			findingMu.Lock()
-			findingCount += len(rows)
-			findingMu.Unlock()
-		},
+		OnFindings: handleFindings,
 	})
 	if err != nil {
 		_ = batchWriter.Flush() // best effort
 		return false, fmt.Errorf("crawl: %w", err)
+	}
+
+	// The archived bundles are an explicit opt-in pass. The bodies go through the
+	// same analyzer and sinks as the crawl's own scripts, but every request goes
+	// to the archive host, never to the target.
+	archivedHosts := make([]string, 0, len(seeds))
+	for _, seed := range seeds {
+		if seed.Host != "" {
+			archivedHosts = append(archivedHosts, seed.Host)
+		}
+	}
+	archivedURLs := r.collectArchivedBundles(ctx, id, crawlDomain, crawlArchivedBundles, archivedSinks{
+		hosts:    archivedHosts,
+		secrets:  handleSecrets,
+		params:   handleParams,
+		findings: handleFindings,
+	})
+
+	// The one-hop export→import bindings the crawl resolved. They are facts the
+	// modules stated, so they persist even when a stopped run's crawl is partial.
+	if res != nil && len(res.ModuleBindings) > 0 {
+		rows := make([]ModuleExportRow, 0, len(res.ModuleBindings))
+		for _, b := range res.ModuleBindings {
+			host := b.SourceURL
+			if u, err := url.Parse(b.SourceURL); err == nil {
+				host = u.Hostname()
+			}
+			rows = append(rows, ModuleExportRow{
+				Host:           host,
+				SourceURL:      b.SourceURL,
+				ModuleID:       b.ModuleID,
+				ExportedSymbol: b.ExportedSymbol,
+				RefURL:         b.RefURL,
+			})
+		}
+		if err := r.Store.InsertModuleExports(id, rows); err != nil {
+			r.persistWarnings(id, fmt.Sprintf("module bindings not stored: %v", err))
+		}
 	}
 
 	// A stopped run keeps its pending frontier so the next Resume continues with
@@ -662,6 +714,20 @@ func (r *Runner) runCrawl(ctx context.Context, id string, seeds []crawl.SeedHost
 			ScanID:    id,
 			Data:      StreamURLFoundData{URLRow: urlRow},
 		})
+	}
+
+	// Archived URL rows join the crawl's own; a URL the crawl already fetched
+	// keeps its live row (the archived body was still scanned for secrets).
+	if len(archivedURLs) > 0 {
+		seen := make(map[string]bool, len(urls))
+		for _, u := range urls {
+			seen[u.URL] = true
+		}
+		for _, u := range archivedURLs {
+			if !seen[u.URL] {
+				urls = append(urls, u)
+			}
+		}
 	}
 
 	// Blast-radius notes for the provider credentials this run found, and — when the
@@ -826,6 +892,10 @@ const nucleiMissingMessage = "nuclei binary not found — vulnerability scan ski
 // scan_warning stream event and a progress frame, so the JSONL consumer and the
 // dashboard banner both see it.
 func (r *Runner) runNucleiPass(ctx context.Context, id string, targets []URLRow) {
+	// The scan can opt out of the vulnerability pass without losing its crawl.
+	if sc, err := r.Store.GetScanSummary(id); err == nil && sc != nil && sc.Options.SkipNuclei {
+		return
+	}
 	if !nucleiAvailable() {
 		r.persistWarnings(id, nucleiMissingMessage)
 		r.publishJSONL(id, StreamEvent{
@@ -888,6 +958,9 @@ const (
 	maxConfirmParams   = 40
 	maxConfirmRedirect = 20
 	maxConfirmCache    = 15
+	// The middleware probe is fingerprint-gated and runs only on walled routes of
+	// hosts the live stage already identified as Next.js: ten routes per run.
+	maxConfirmMiddleware = 10
 )
 
 // emitFindings is the single path every finding takes — from the crawl callbacks, the
@@ -1167,6 +1240,33 @@ func (r *Runner) confirmSignals(ctx context.Context, id string) []signals.Findin
 
 	page, err := r.Store.GetURLPageByHostByID(id, 0, 500, "in_scope", "", "")
 	if err == nil && ctx.Err() == nil {
+		// CVE-2025-29927 is a Next.js middleware bug: only a host the live stage
+		// fingerprinted as Next.js is worth a header probe, and only a route the
+		// crawl saw walled can show the header turning a refusal into a success.
+		hosts, _ := r.Store.loadHosts(ctx, id)
+		nextHosts := make(map[string]bool, len(hosts))
+		for _, h := range hosts {
+			for _, tech := range h.TechHints {
+				if strings.Contains(strings.ToLower(tech), "next") {
+					nextHosts[strings.ToLower(h.Host)] = true
+					break
+				}
+			}
+		}
+		middlewareUsed := 0
+		for _, u := range page.Items {
+			if ctx.Err() != nil || middlewareUsed >= maxConfirmMiddleware {
+				break
+			}
+			if !nextHosts[strings.ToLower(u.Host)] {
+				continue
+			}
+			if u.StatusCode != 401 && u.StatusCode != 403 {
+				continue
+			}
+			middlewareUsed++
+			out = append(out, signals.ConfirmMiddlewareBypass(client, u.URL)...)
+		}
 		// One CORS check per alive host: the header is a property of the host's
 		// configuration, so checking it twice says nothing new.
 		seenHost := make(map[string]bool, 16)
@@ -1191,6 +1291,117 @@ func (r *Runner) confirmSignals(ctx context.Context, id string) []signals.Findin
 		}
 	}
 	return out
+}
+
+// collectArchivedBundles fetches the archived JS/JSON captures the operator
+// opted into, scans each body through the same secret sink as the crawl, and
+// returns the URL rows to persist. It never contacts the target: the collector
+// asks the public archive only.
+type archivedSinks struct {
+	hosts    []string
+	secrets  func(string, []secrets.Secret)
+	params   func(string, []crawl.ParamRecord)
+	findings func(string, []signals.Finding)
+}
+
+func (r *Runner) collectArchivedBundles(ctx context.Context, id, domain string, enabled bool, sinks archivedSinks) []URLRow {
+	if !enabled || domain == "" || ctx.Err() != nil {
+		return nil
+	}
+	bundles, warnings := evidence.CollectArchivedBundles(ctx, domain, evidence.ArchivedOptions{
+		Limit:     200,
+		MaxBodies: 25,
+		MaxBytes:  8 << 20,
+	})
+	if len(warnings) > 0 {
+		r.persistWarnings(id, warnings...)
+	}
+	if len(bundles) == 0 {
+		return nil
+	}
+	r.emit(id, "crawling", 5, fmt.Sprintf("archived bundles: %d capture(s) from the public archive", len(bundles)))
+	out := make([]URLRow, 0, len(bundles))
+	for _, b := range bundles {
+		if ctx.Err() != nil {
+			break
+		}
+		row := archivedURLRow(b.Item, b.Body)
+		out = append(out, row)
+		r.publishJSONL(id, StreamEvent{
+			Type:      "url_found",
+			Timestamp: time.Now(),
+			ScanID:    id,
+			Data:      StreamURLFoundData{URLRow: row},
+		})
+
+		// The crawler's own analyzer reads both languages: a JS bundle yields
+		// routes, parameters and sinks; a JSON body still yields the text
+		// detectors' secrets. Nothing here fetches or records by itself.
+		analysis := crawl.AnalyzeJSBody(b.Item.Original, b.Body, sinks.hosts, true)
+		if sinks.secrets != nil && len(analysis.Secrets) > 0 {
+			sinks.secrets(b.Item.Original, analysis.Secrets)
+		}
+		if sinks.params != nil && len(analysis.Params) > 0 {
+			sinks.params(b.Item.Original, analysis.Params)
+		}
+		if sinks.findings != nil && len(analysis.Findings) > 0 {
+			sinks.findings(b.Item.Original, analysis.Findings)
+		}
+		for _, route := range analysis.Routes {
+			routeRow := archivedRouteRow(b.Item.Original, route)
+			out = append(out, routeRow)
+			r.publishJSONL(id, StreamEvent{
+				Type:      "url_found",
+				Timestamp: time.Now(),
+				ScanID:    id,
+				Data:      StreamURLFoundData{URLRow: routeRow},
+			})
+		}
+	}
+	return out
+}
+
+// archivedRouteRow records a route candidate read out of an archived script.
+// It is a candidate like any other: unverified, sourced from the script and
+// found in it, with the archived script's own URL row saying where it came from.
+func archivedRouteRow(script string, route crawl.URLRecord) URLRow {
+	return URLRow{
+		Host:           route.Host,
+		URL:            route.URL,
+		Kind:           "route",
+		Source:         script,
+		FoundIn:        script,
+		DiscoveredFrom: "route-candidate",
+		Method:         route.Method,
+		CandidateType:  route.CandidateType,
+		Unverified:     true,
+	}
+}
+
+// archivedURLRow records an archived capture honestly: the original URL, the
+// archive as the discovery source, the mimetype the CDX index stated, and the
+// body's own hash and length.
+func archivedURLRow(item evidence.ArchivedItem, body []byte) URLRow {
+	host := ""
+	if u, err := url.Parse(item.Original); err == nil {
+		host = u.Hostname()
+	}
+	kind := "js"
+	if strings.Contains(strings.ToLower(item.MIMEType), "json") {
+		kind = "other"
+	}
+	sum := sha256.Sum256(body)
+	hash := hex.EncodeToString(sum[:])
+	return URLRow{
+		Host:        host,
+		URL:         item.Original,
+		StatusCode:  200,
+		ContentType: item.MIMEType,
+		Title:       item.MIMEType,
+		Kind:        kind,
+		Source:      "wayback-archive",
+		BodyHash:    hash,
+	}
 }
 
 // signalsClient is the pinned client the confirmer uses: netguard dialling, no redirect
@@ -1869,6 +2080,8 @@ func (r *Runner) runLive(ctx context.Context, id, domain string, hostList []stri
 		},
 		WildcardMatcher: wildcardMatcher,
 		Resolvers:       scanOpts.DNSResolvers,
+		NXDOMAINQuorum:  dns.DoHQuorum,
+		ECHLookup:       dns.ECHAdvertised,
 		ProbePorts:      scanOpts.ProbePorts,
 		Deep:            scanOpts.Deep,
 	})
@@ -1893,6 +2106,7 @@ func (r *Runner) runLive(ctx context.Context, id, domain string, hostList []stri
 			Reason:             h.Reason,
 			ElapsedMS:          h.ElapsedMS,
 			TLSInfo:            h.TLSInfo,
+			ECHAdvertised:      h.ECHAdvertised,
 			ResponseHash:       h.ResponseHash,
 			ContentLength:      h.ContentLength,
 			CNAME:              h.CNAME,

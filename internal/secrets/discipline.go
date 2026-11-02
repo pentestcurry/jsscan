@@ -16,9 +16,10 @@ package secrets
 // webhook is never here: the only way to know a webhook is live is to fire it, and
 // firing it is a write.
 var noVerifier = map[string]string{
+	"cohere_api_key":              "no read-only identity endpoint is pinned in research 17; the key is detected, not probed",
+	"mistral_api_key":             "no read-only identity endpoint is pinned in research 17; the key is detected, not probed",
 	"autodesk_client_id":          "no read-only verifier — the client id is a public identifier, and the provider's only check is a POST that exchanges it for a token",
 	"autodesk_client_secret":      "no read-only verifier — the provider publishes no GET identity endpoint, and the only check is a POST that exchanges it for a token",
-	"algolia_admin_key":           "no read-only verifier — the check needs the paired application id, and the key alone names no endpoint",
 	"html2pdf_api_key":            "no read-only verifier — the provider publishes no GET identity endpoint, and the only check is a POST that generates a document",
 	"mailerlite_api_key":          "no read-only verifier — the provider publishes no GET identity endpoint, and the only check reads the account's campaigns",
 	"convertkit_api_key":          "no read-only verifier — the provider publishes no GET identity endpoint, and the only check reads the account's subscribers",
@@ -73,7 +74,6 @@ var noVerifier = map[string]string{
 	"cloudflare_zone_id":          "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
 	"datadog_api_key":             "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
 	"newrelic_license_key":        "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
-	"pagerduty_token":             "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
 	"vault_token":                 "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
 	"k8s_sa_token":                "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
 	"ssh_private_key":             "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
@@ -132,7 +132,6 @@ var noBenchRow = map[string]string{
 	"cloudflare_zone_id":          "grandfathered — the corpus exercises the class, not this type",
 	"datadog_api_key":             "grandfathered — the corpus exercises the class, not this type",
 	"newrelic_license_key":        "grandfathered — the corpus exercises the class, not this type",
-	"pagerduty_token":             "grandfathered — the corpus exercises the class, not this type",
 	"vault_token":                 "grandfathered — the corpus exercises the class, not this type",
 	"k8s_sa_token":                "grandfathered — the corpus exercises the class, not this type",
 	"ssh_private_key":             "grandfathered — the corpus exercises the class, not this type",
@@ -190,7 +189,6 @@ var noValidator = map[string]string{
 	"cloudflare_zone_id":          "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
 	"datadog_api_key":             "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
 	"newrelic_license_key":        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
-	"pagerduty_token":             "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
 	"vault_token":                 "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
 	"k8s_sa_token":                "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
 	"ssh_private_key":             "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",

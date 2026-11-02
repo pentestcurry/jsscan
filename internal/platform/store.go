@@ -18,6 +18,11 @@ import (
 type Store struct {
 	db   *sql.DB
 	path string
+	// reader is a WAL-only read-only handle used by the heavy read paths. It is
+	// nil whenever the journal mode is not WAL (the TRUNCATE fallback sets
+	// locking_mode=EXCLUSIVE, where a second connection cannot read); readDB()
+	// then falls back to the writer handle. Writes and migrations never use it.
+	reader *sql.DB
 	// finalPath is the originally requested location when the database has been
 	// redirected to a native-filesystem work dir (JSSCAN_WORK_DIR on DrvFS mounts).
 	// Empty means the database lives exactly where it was opened.
@@ -76,7 +81,46 @@ func OpenStore(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	s.openReader()
 	return s, nil
+}
+
+// readDB returns the handle the heavy read paths use: the WAL read-only pool
+// when it is available, otherwise the single writer handle.
+func (s *Store) readDB() *sql.DB {
+	if s.reader != nil {
+		return s.reader
+	}
+	return s.db
+}
+
+// openReader opens a bounded read-only pool when the database is in WAL mode.
+// WAL lets readers run beside the one writer; the TRUNCATE fallback sets
+// locking_mode=EXCLUSIVE, where a second handle cannot open, so it stays nil
+// there. A failure is a logged fallback, never fatal: the store keeps working
+// on the single connection.
+func (s *Store) openReader() {
+	var mode string
+	if err := s.db.QueryRow("PRAGMA journal_mode;").Scan(&mode); err != nil || !strings.EqualFold(mode, "wal") {
+		log.Printf("store: single connection (journal mode %q)", mode)
+		return
+	}
+	dsn := "file:" + filepath.ToSlash(s.path) +
+		"?mode=ro&_pragma=busy_timeout(10000)&_pragma=query_only(1)"
+	rdb, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		log.Printf("store: read-only pool unavailable: %v", err)
+		return
+	}
+	rdb.SetMaxOpenConns(4)
+	rdb.SetMaxIdleConns(4)
+	if err := rdb.Ping(); err != nil {
+		log.Printf("store: read-only pool unavailable: %v", err)
+		_ = rdb.Close()
+		return
+	}
+	s.reader = rdb
+	log.Printf("store: read-only reader pool enabled (4 connections, WAL)")
 }
 
 // applyPragmas configures SQLite with settings that work reliably on both
@@ -171,7 +215,18 @@ func (s *Store) applyPragmas() error {
 	return nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	if s.reader != nil {
+		// Deliberately not nil-ing the field: readDB may be running on another
+		// goroutine (a runner finishing a scan while a test tears down), and a
+		// field write here is a data race the detector reports. A closed *sql.DB
+		// answers with "database is closed", which is the honest outcome; the
+		// handle is only ever assigned during OpenStore, before the store is
+		// shared.
+		_ = s.reader.Close()
+	}
+	return s.db.Close()
+}
 
 // Evacuate copies the redirected working database back to its originally requested
 // location atomically (temp file + rename). It is a no-op when the database was not
@@ -327,39 +382,119 @@ func (bw *BatchWriter) AddFinding(f FindingRow) error {
 // slice before the error was known is exactly how one failing insert used to
 // destroy every row in the batch without a word (the crawl's secret writes
 // failed at prepare time for days before anyone could see a zero turn up).
+//
+// §3.109: the kinds share ONE transaction. Every Begin/Commit on the /mnt/d
+// store pays a 9p-grade WAL lock round-trip, and five per flush serialised the
+// crawl's persistence behind the writer. If the shared transaction fails, the
+// per-kind Locked fallbacks retry each kind alone — a failing kind keeps its
+// rows buffered (the §3.67 semantics, unchanged), and the kinds that succeed
+// alone are cleared instead of being held hostage by a sibling.
 func (bw *BatchWriter) flushLocked() error {
 	if bw.closed {
 		return nil
 	}
-	if len(bw.urls) > 0 {
-		if err := bw.store.insertURLsLocked(bw.scanID, bw.urls); err != nil {
-			return err
+	if len(bw.urls) == 0 && len(bw.routes) == 0 && len(bw.params) == 0 && len(bw.secrets) == 0 && len(bw.findings) == 0 {
+		return nil
+	}
+	tx, err := bw.store.db.Begin()
+	if err == nil {
+		err = bw.flushTx(tx)
+		if err == nil {
+			err = tx.Commit()
 		}
-		bw.urls = bw.urls[:0]
+		if err == nil {
+			bw.urls = bw.urls[:0]
+			bw.routes = bw.routes[:0]
+			bw.params = bw.params[:0]
+			bw.secrets = bw.secrets[:0]
+			bw.findings = bw.findings[:0]
+			return nil
+		}
+		_ = tx.Rollback()
+	}
+	// The shared transaction did not commit. Retry kind by kind: each fallback
+	// is the old one-transaction-per-kind path, so a kind-specific failure
+	// (prepare-time breakage, a constraint one table rejects) surfaces on its
+	// own rows and clears only what actually persisted.
+	var firstErr error
+	if err != nil {
+		firstErr = err
+		log.Printf("batch %s: shared flush failed (%v); retrying per kind", bw.scanID, err)
+	}
+	if len(bw.urls) > 0 {
+		if ferr := bw.store.insertURLsLocked(bw.scanID, bw.urls); ferr != nil {
+			if firstErr == nil {
+				firstErr = ferr
+			}
+		} else {
+			bw.urls = bw.urls[:0]
+		}
 	}
 	if len(bw.routes) > 0 {
-		if err := bw.store.insertRoutesLocked(bw.scanID, bw.routes); err != nil {
-			return err
+		if ferr := bw.store.insertRoutesLocked(bw.scanID, bw.routes); ferr != nil {
+			if firstErr == nil {
+				firstErr = ferr
+			}
+		} else {
+			bw.routes = bw.routes[:0]
 		}
-		bw.routes = bw.routes[:0]
 	}
 	if len(bw.params) > 0 {
-		if err := bw.store.insertParamsLocked(bw.scanID, bw.params); err != nil {
-			return err
+		if ferr := bw.store.insertParamsLocked(bw.scanID, bw.params); ferr != nil {
+			if firstErr == nil {
+				firstErr = ferr
+			}
+		} else {
+			bw.params = bw.params[:0]
 		}
-		bw.params = bw.params[:0]
 	}
 	if len(bw.secrets) > 0 {
-		if err := bw.store.insertSecretsLocked(bw.scanID, bw.secrets); err != nil {
-			return err
+		if ferr := bw.store.insertSecretsLocked(bw.scanID, bw.secrets); ferr != nil {
+			if firstErr == nil {
+				firstErr = ferr
+			}
+		} else {
+			bw.secrets = bw.secrets[:0]
 		}
-		bw.secrets = bw.secrets[:0]
 	}
 	if len(bw.findings) > 0 {
-		if err := bw.store.insertFindingsLocked(bw.scanID, bw.findings); err != nil {
+		if ferr := bw.store.insertFindingsLocked(bw.scanID, bw.findings); ferr != nil {
+			if firstErr == nil {
+				firstErr = ferr
+			}
+		} else {
+			bw.findings = bw.findings[:0]
+		}
+	}
+	return firstErr
+}
+
+// flushTx writes every buffered kind inside the caller's transaction.
+func (bw *BatchWriter) flushTx(tx *sql.Tx) error {
+	if len(bw.urls) > 0 {
+		if err := bw.store.insertURLsTx(tx, bw.scanID, bw.urls); err != nil {
 			return err
 		}
-		bw.findings = bw.findings[:0]
+	}
+	if len(bw.routes) > 0 {
+		if err := bw.store.insertRoutesTx(tx, bw.scanID, bw.routes); err != nil {
+			return err
+		}
+	}
+	if len(bw.params) > 0 {
+		if err := bw.store.insertParamsTx(tx, bw.scanID, bw.params); err != nil {
+			return err
+		}
+	}
+	if len(bw.secrets) > 0 {
+		if err := bw.store.insertSecretsTx(tx, bw.scanID, bw.secrets); err != nil {
+			return err
+		}
+	}
+	if len(bw.findings) > 0 {
+		if err := bw.store.insertFindingsTx(tx, bw.scanID, bw.findings); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -400,6 +535,18 @@ func (s *Store) insertURLsLocked(id string, urls []URLRow) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := s.insertURLsTx(tx, id, urls); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// insertURLsTx is the transaction-sharing body: the batch writer commits all
+// five kinds in ONE transaction (§3.109), because every Begin/Commit on the
+// /mnt/d store pays a 9p-grade WAL lock round-trip and five per flush owned
+// the single writer. The Locked wrappers keep the old one-transaction-per-kind
+// shape for callers outside a flush.
+func (s *Store) insertURLsTx(tx *sql.Tx, id string, urls []URLRow) error {
 	stmt, err := tx.Prepare(`INSERT INTO scan_urls
   (scan_id,host,url,status_code,content_type,title,kind,source,discovered_from,found_in,method,candidate_type,unverified,body_hash,parent_url,ws_status)
   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scan_id,host,url,kind) DO NOTHING`)
@@ -413,7 +560,7 @@ func (s *Store) insertURLsLocked(id string, urls []URLRow) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 func (s *Store) insertRoutesLocked(id string, routes []URLRow) error {
@@ -425,6 +572,13 @@ func (s *Store) insertRoutesLocked(id string, routes []URLRow) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := s.insertRoutesTx(tx, id, routes); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) insertRoutesTx(tx *sql.Tx, id string, routes []URLRow) error {
 	stmt, err := tx.Prepare(`INSERT INTO scan_urls
   (scan_id,host,url,status_code,content_type,title,kind,source,discovered_from,found_in,method,candidate_type,unverified,body_hash,parent_url,ws_status)
   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scan_id,host,url,kind) DO NOTHING`)
@@ -438,7 +592,7 @@ func (s *Store) insertRoutesLocked(id string, routes []URLRow) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 func (s *Store) insertParamsLocked(id string, params []ParamRow) error {
@@ -450,6 +604,13 @@ func (s *Store) insertParamsLocked(id string, params []ParamRow) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := s.insertParamsTx(tx, id, params); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) insertParamsTx(tx *sql.Tx, id string, params []ParamRow) error {
 	stmt, err := tx.Prepare(`INSERT INTO scan_params
   (scan_id,host,param_name,source_url,param_type,http_method,endpoint,body_shape,content_type,bound,value_kind,occurrences)
   VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scan_id,host,param_name,source_url,endpoint) DO UPDATE SET
@@ -465,7 +626,7 @@ func (s *Store) insertParamsLocked(id string, params []ParamRow) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 func (s *Store) insertSecretsLocked(id string, secrets []SecretRow) error {
@@ -477,6 +638,13 @@ func (s *Store) insertSecretsLocked(id string, secrets []SecretRow) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := s.insertSecretsTx(tx, id, secrets); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) insertSecretsTx(tx *sql.Tx, id string, secrets []SecretRow) error {
 	stmt, err := tx.Prepare(`INSERT INTO scan_secrets
   (scan_id, type, value, context, source_url, line_number, severity, description, entropy, confidence, note,
    ast_sink_type, enclosing_symbol_path, webpack_module_id, token_meta_json, policy_status)
@@ -492,5 +660,5 @@ func (s *Store) insertSecretsLocked(id string, secrets []SecretRow) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }

@@ -157,13 +157,22 @@ var corePatterns = []pattern{
 		validator:   validMapboxSecretToken,
 	},
 	{
-		// Hugging Face user/org tokens: model and dataset access, billed against
-		// the account's quota. Fixed-length random body after hf_ or api_org_.
-		regex:       regexp.MustCompile(`\b(?:hf_|api_org_)[A-Za-z0-9]{34}\b`),
+		// Hugging Face user token: model and dataset access, billed against the
+		// account's quota. Fixed-length random body after hf_.
+		regex:       regexp.MustCompile(`\bhf_[A-Za-z0-9]{34}\b`),
 		typeName:    "huggingface_token",
 		severity:    "high",
 		description: "Hugging Face token",
 		validator:   validHuggingFaceToken,
+	},
+	{
+		// Hugging Face organization token: a separate credential with the
+		// organization's scope. The body is 34 lowercase letters.
+		regex:       regexp.MustCompile(`\bapi_org_[a-z]{34}\b`),
+		typeName:    "huggingface_org_token",
+		severity:    "high",
+		description: "Hugging Face organization token",
+		validator:   validHuggingFaceOrgToken,
 	},
 	{
 		// Razorpay names its API secret key_secret (24-char base62, no prefix). The
@@ -569,7 +578,10 @@ var corePatterns = []pattern{
 		// alphanumeric blob that happens to contain "T3BlbkFJ" was a critical finding
 		// (measured 2026-10-23: a base64 string in a Next.js chunk, no "sk-", rejected
 		// by OpenAI as invalid_api_key). A real classic key is sk- + 20 + marker + 20.
-		regex:       regexp.MustCompile(`sk-(?:proj|admin|svcacct)-[A-Za-z0-9_\-]{40,}(?:T3BlbkFJ[A-Za-z0-9_\-]{20,})?|sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}\b`),
+		// The admin and service-account forms are pinned by their marker
+		// (research 17: 58 characters either side of T3BlbkFJ); a bare
+		// sk-admin-/sk-svcacct- prefix without it is not a key.
+		regex:       regexp.MustCompile(`sk-proj-[A-Za-z0-9_\-]{40,}|sk-(?:admin|svcacct)-[A-Za-z0-9_\-]{58}T3BlbkFJ[A-Za-z0-9_\-]{58}\b|sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}\b`),
 		typeName:    "openai_api_key",
 		severity:    "critical",
 		description: "OpenAI API key",
@@ -1111,6 +1123,21 @@ func validMapboxSecretToken(value string) bool {
 // validHuggingFaceToken keeps the fixed 34-character random body.
 func validHuggingFaceToken(value string) bool {
 	return len(value) == 37 && strings.HasPrefix(value, "hf_") && isASCIIAlnum(value[3:])
+}
+
+// validHuggingFaceOrgToken keeps the api_org_ prefix and the 34 lowercase
+// letters the organization token carries.
+func validHuggingFaceOrgToken(value string) bool {
+	const prefix = "api_org_"
+	if len(value) != len(prefix)+34 || !strings.HasPrefix(value, prefix) {
+		return false
+	}
+	for i := len(prefix); i < len(value); i++ {
+		if value[i] < 'a' || value[i] > 'z' {
+			return false
+		}
+	}
+	return true
 }
 
 // validRazorpayKeySecret keeps the 24-character base62 constraint and rejects the

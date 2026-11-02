@@ -275,6 +275,9 @@ type Result struct {
 	// AuthDiffCoverage says what the replay did, so a run with no findings can
 	// still say what it covered.
 	AuthDiffCoverage AuthDiffCoverage `json:"auth_diff_coverage,omitempty"`
+	// ModuleBindings are the one-hop export→import facts resolved over the
+	// modules this run analysed; the runner persists them.
+	ModuleBindings []ModuleBinding `json:"module_bindings,omitempty"`
 }
 
 // transportWithFallback returns the given transport, or a netguard-pinned
@@ -424,6 +427,11 @@ func Crawl(ctx context.Context, seeds []SeedHost, opts Options) (*Result, error)
 	bodyShapes := make(map[string]string)
 	bodyTypes := make(map[string]string)
 	var bodyShapesMu sync.Mutex
+	// The one-hop binding registry: each analysed module's exports and imports,
+	// resolved once the queue has drained.
+	var moduleMu sync.Mutex
+	moduleExports := make(map[string][]ModuleExport)
+	moduleImports := make(map[string][]ModuleImport)
 
 	// Build allowedHosts map from seeds and opts.AllowedHosts
 	allowedHosts := make(map[string]bool)
@@ -732,22 +740,19 @@ func Crawl(ctx context.Context, seeds []SeedHost, opts Options) (*Result, error)
 	// wanted no route rows would still want the URLs table, and the audit test
 	// relies on this separation.
 	scanJS := func(sourceURL string, js []byte) {
-		// One constant-propagation pass up front: endpoints built from module
-		// constants arrive resolved, so every extractor below sees the concrete
-		// literal the runtime would build. Secrets keep the original bytes.
-		extractBody := propagateConstants(js)
-		// One parse, three readers: the routes, the parameters and (in a later
-		// step) the secret labels all read the same tree. Parsing is the
-		// expensive part, so a bundle is parsed once however many readers it has.
-		file := newJSFile(extractBody)
-		candidates := extractJSRoutes(file, sourceURL, hosts, opts.Unlimited)
-		candidates = append(candidates, extractNextManifestRoutes(string(extractBody), sourceURL)...)
-		for _, rec := range extractRealtimeEndpoints(string(extractBody), sourceURL) {
-			candidates = append(candidates, rec)
+		// A one-hop binding is a fact the module states: what it exports and
+		// what it imports. It is read here, where every module (including the
+		// unminified originals a source map carries) passes through.
+		if exps, imps := ExtractModuleBindings(js); len(exps) > 0 || len(imps) > 0 {
+			moduleMu.Lock()
+			moduleExports[sourceURL] = exps
+			moduleImports[sourceURL] = imps
+			moduleMu.Unlock()
 		}
-		if len(candidates) > 0 {
-			added := make([]URLRecord, 0, len(candidates))
-			for _, candidate := range candidates {
+		analysis := analyzeJSBody(sourceURL, js, hosts, opts.Unlimited)
+		if len(analysis.Routes) > 0 {
+			added := make([]URLRecord, 0, len(analysis.Routes))
+			for _, candidate := range analysis.Routes {
 				if record(candidate) {
 					added = append(added, candidate)
 				}
@@ -756,61 +761,25 @@ func Crawl(ctx context.Context, seeds []SeedHost, opts Options) (*Result, error)
 				opts.OnRoutes(sourceURL, added)
 			}
 		}
-		// Extracted once and shared: the structural JWT check below reads the same
-		// values, and the detector is the expensive part of this function.
-		var foundSecrets []secrets.Secret
-		if opts.OnSecrets != nil || opts.OnFindings != nil {
-			// The label a value is bound to — `apiKey`, `chunkHash` — is the
-			// evidence a regex cannot have. It comes from the original source
-			// (a source map carries the names a minified bundle lost), so it is
-			// read here, where the tree was already walked.
-			labels := extractValueLabels(file)
-			foundSecrets = secrets.ExtractSecretsWithLabels(js, sourceURL, labels)
-			if len(foundSecrets) > 0 && opts.OnSecrets != nil {
-				opts.OnSecrets(sourceURL, foundSecrets)
-			}
+		if len(analysis.Secrets) > 0 && opts.OnSecrets != nil {
+			opts.OnSecrets(sourceURL, analysis.Secrets)
 		}
-		if opts.OnParams != nil {
-			queryParams, bodyParams, graphqlParams := paramsFromAST(file, sourceURL)
-			pathParams := extractPathParams(string(extractBody), sourceURL)
-			allParams := make([]ParamRecord, 0, len(queryParams)+len(bodyParams)+len(graphqlParams)+len(pathParams))
-			allParams = append(allParams, queryParams...)
-			allParams = append(allParams, bodyParams...)
-			allParams = append(allParams, graphqlParams...)
-			allParams = append(allParams, pathParams...)
-			if len(allParams) > 0 {
-				for i := range allParams {
-					p := &allParams[i]
-					p.Bound = strings.TrimSpace(p.Endpoint) != ""
-					p.ValueKind = KindFromPlaceholderName(p.Name)
-					if p.Occurrences == 0 {
-						p.Occurrences = 1
+		if opts.OnParams != nil && len(analysis.Params) > 0 {
+			bodyShapesMu.Lock()
+			for _, p := range analysis.Params {
+				if p.Type == "body_json" && p.BodyShape != "" && p.Endpoint != "" {
+					key := bodyShapeKey(p.Method, p.Endpoint)
+					bodyShapes[key] = p.BodyShape
+					if p.ContentType != "" {
+						bodyTypes[key] = p.ContentType
 					}
 				}
-				bodyShapesMu.Lock()
-				for _, p := range allParams {
-					if p.Type == "body_json" && p.BodyShape != "" && p.Endpoint != "" {
-						key := bodyShapeKey(p.Method, p.Endpoint)
-						bodyShapes[key] = p.BodyShape
-						if p.ContentType != "" {
-							bodyTypes[key] = p.ContentType
-						}
-					}
-				}
-				bodyShapesMu.Unlock()
-				opts.OnParams(sourceURL, allParams)
 			}
+			bodyShapesMu.Unlock()
+			opts.OnParams(sourceURL, analysis.Params)
 		}
-		if opts.OnFindings != nil {
-			found := signals.AnalyzeJS(sourceURL, string(js))
-			// A JWT is a secret whose structure is itself the finding, so the
-			// structural check runs over the values the detector just returned.
-			for _, sec := range foundSecrets {
-				found = append(found, signals.AnalyzeJWT(sec.Value, sourceURL)...)
-			}
-			if len(found) > 0 {
-				opts.OnFindings(sourceURL, found)
-			}
+		if opts.OnFindings != nil && len(analysis.Findings) > 0 {
+			opts.OnFindings(sourceURL, analysis.Findings)
 		}
 	}
 
@@ -1037,6 +1006,31 @@ func Crawl(ctx context.Context, seeds []SeedHost, opts Options) (*Result, error)
 		}
 	}
 
+	// The conditional half of the config probe: a stack the root page names gets its
+	// own credential-bearing paths. It runs after the root response, so a host that
+	// matches nothing never pays for them.
+	scheduleFingerprintProbes := func(host, scheme string, headers http.Header, body string) {
+		for _, p := range configProbeExtraPaths(headers, body) {
+			if !allowedByRobots(host, scheme+"://"+host+p, hosts) {
+				continue
+			}
+			enqueue(scheme+"://"+host+p, "config-probe", host, scheme, 0)
+		}
+	}
+
+	// A response cut at a read window is named once per URL, then counted: on a
+	// bundle-heavy estate every script would otherwise emit its own warning.
+	var truncMu sync.Mutex
+	truncCount := 0
+	addTrunc := func(url, why string) {
+		truncMu.Lock()
+		defer truncMu.Unlock()
+		if truncCount < 10 {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("crawl: %s: %s", url, why))
+		}
+		truncCount++
+	}
+
 	process := func(it *queueItem) {
 		defer queued.Add(-1)
 		if ctx.Err() != nil {
@@ -1046,7 +1040,10 @@ func Crawl(ctx context.Context, seeds []SeedHost, opts Options) (*Result, error)
 			return
 		}
 		waitHost(it.host)
-		rec, body, ct, headers, ok := fetch(ctx, client, it.url, budget)
+		rec, body, ct, headers, ok, trunc := fetch(ctx, client, it.url, budget)
+		if trunc != "" {
+			addTrunc(it.url, trunc)
+		}
 		if opts.Progress != nil {
 			opts.Progress(int(completed.Add(1)))
 		}
@@ -1092,6 +1089,10 @@ func Crawl(ctx context.Context, seeds []SeedHost, opts Options) (*Result, error)
 				rootBodyHashes[it.host] = rec.BodyHash
 			}
 			rootBodyHashesMu.Unlock()
+		}
+		// The root response is the fingerprint for the conditional config paths.
+		if it.source == "seed" && isRootURL(it.url) {
+			scheduleFingerprintProbes(it.host, it.scheme, headers, body)
 		}
 		rec.Host = it.host
 		rec.Source = it.source
@@ -1175,8 +1176,15 @@ func Crawl(ctx context.Context, seeds []SeedHost, opts Options) (*Result, error)
 						if result.Introspected && len(result.Params) > 0 {
 							opts.OnParams(it.url, result.Params)
 							res.Warnings = append(res.Warnings, fmt.Sprintf("GraphQL introspection enabled on %s: %d schema fields extracted", it.url, len(result.Params)))
-						} else if result.IsGraphQL {
-							res.Warnings = append(res.Warnings, fmt.Sprintf("GraphQL endpoint detected on %s (introspection disabled)", it.url))
+						} else {
+							note := "introspection disabled"
+							if result.APQEnabled {
+								note += ", APQ enabled"
+							}
+							res.Warnings = append(res.Warnings, fmt.Sprintf("GraphQL endpoint detected on %s (%s)", it.url, note))
+						}
+						if len(result.Suggestions) > 0 {
+							res.Warnings = append(res.Warnings, fmt.Sprintf("GraphQL typo suggestion(s) on %s: %s", it.url, strings.Join(result.Suggestions, "; ")))
 						}
 						// The introspection payload, when the response carried one, is
 						// read for sensitive type and field names. No extra query is sent —
@@ -1457,7 +1465,7 @@ func Crawl(ctx context.Context, seeds []SeedHost, opts Options) (*Result, error)
 			}
 			scheduled.Add(1)
 			waitHost(hostOf(target))
-			_, body, ct, _, ok := fetch(ctx, client, target, budget)
+			_, body, ct, _, ok, _ := fetch(ctx, client, target, budget)
 			if !ok {
 				failed++
 				continue
@@ -1501,6 +1509,13 @@ func Crawl(ctx context.Context, seeds []SeedHost, opts Options) (*Result, error)
 
 	// A re-crawl reports what it re-traversed and what actually changed, so "the scan found
 	// nothing new" can be distinguished from "the scan never looked".
+	truncMu.Lock()
+	truncExtra := truncCount - 10
+	truncMu.Unlock()
+	if truncExtra > 0 {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("crawl: %d more response(s) were truncated at a read window", truncExtra))
+	}
+
 	if n := reTraversed.Load(); n > 0 {
 		res.Counts["re_traversed"] = int(n)
 		res.Counts["rescanned"] = int(rescanned.Load())
@@ -1607,10 +1622,12 @@ func Crawl(ctx context.Context, seeds []SeedHost, opts Options) (*Result, error)
 					types[k] = v
 				}
 				bodyShapesMu.Unlock()
-				authDiffRows, replayable := runAuthDiff(ctx, opts, authDiffClient, verifiedRoutes, verifier.Observed, shapes, types)
+				authDiffRows, replayable, sweepStats := runAuthDiff(ctx, opts, authDiffClient, verifiedRoutes, verifier.Observed, shapes, types)
 				res.AuthDiff = authDiffRows
 				res.AuthDiffCoverage.Replayed = len(authDiffRows)
 				res.AuthDiffCoverage.Capped = replayable > len(authDiffRows)
+				res.AuthDiffCoverage.CreateReadAttempts = sweepStats.attempts
+				res.AuthDiffCoverage.CreateReadConfirmed = sweepStats.confirmed
 				if len(authDiffRows) > 0 {
 					res.AuthDiffCoverage.SecondIdentity = authDiffRows[0].SecondID
 				}
@@ -1627,6 +1644,21 @@ func Crawl(ctx context.Context, seeds []SeedHost, opts Options) (*Result, error)
 					// read the same.
 					if replayable > n {
 						note += fmt.Sprintf(" (of %d replayable verified route(s) — %d not replayed)", replayable, replayable-n)
+					}
+					res.Warnings = append(res.Warnings, note)
+				}
+				// The create/read sweep reports even when it found nothing: ten
+				// objects created and every second-identity read refused is a real
+				// cross-user result, not silence.
+				if sweepStats.attempts > 0 {
+					note := fmt.Sprintf("create/read sweep: %d object(s) created as the primary identity and read back", sweepStats.attempts)
+					switch {
+					case sweepStats.confirmed > 0:
+						note += fmt.Sprintf(" — %d read by the second identity (cross-user leak)", sweepStats.confirmed)
+					case sweepStats.walls > 0:
+						note += fmt.Sprintf("; every second-identity read was refused (%d wall(s))", sweepStats.walls)
+					default:
+						note += "; no second-identity read returned a matching body"
 					}
 					res.Warnings = append(res.Warnings, note)
 				}
@@ -1672,6 +1704,13 @@ func Crawl(ctx context.Context, seeds []SeedHost, opts Options) (*Result, error)
 		res.Counts["urls"]++
 	}
 	res.Counts["route"] = len(endpoints)
+	moduleMu.Lock()
+	res.ModuleBindings = ResolveModuleBindings(moduleExports, moduleImports)
+	moduleMu.Unlock()
+	if res.Counts == nil {
+		res.Counts = map[string]int{}
+	}
+	res.Counts["module_bindings"] = len(res.ModuleBindings)
 	res.Frontier = snapshotFrontier()
 	return res, nil
 }
@@ -1699,6 +1738,75 @@ func isHTMLDocument(contentType, body string) bool {
 	}
 	t := strings.ToLower(strings.TrimSpace(body))
 	return strings.HasPrefix(t, "<!doctype") || strings.HasPrefix(t, "<html")
+}
+
+// JSAnalysis is what the crawler's own extractors find in one JavaScript body.
+type JSAnalysis struct {
+	Routes   []URLRecord
+	Params   []ParamRecord
+	Secrets  []secrets.Secret
+	Findings []signals.Finding
+}
+
+// analyzeJSBody is the crawl's scanJS core without recording or callbacks: one
+// constant-propagation pass, one parse, then the routes, parameters, secret
+// labels and passive findings the crawler already extracts from a fetched
+// script. inScope is the crawl's host map, so a candidate on an out-of-scope
+// host is still refused.
+func analyzeJSBody(sourceURL string, js []byte, inScope map[string]*hostState, unlimited bool) JSAnalysis {
+	// One constant-propagation pass up front: endpoints built from module
+	// constants arrive resolved, so every extractor below sees the concrete
+	// literal the runtime would build. Secrets keep the original bytes.
+	extractBody := propagateConstants(js)
+	// One parse, three readers: the routes, the parameters and the secret labels
+	// all read the same tree. Parsing is the expensive part.
+	file := newJSFile(extractBody)
+	var out JSAnalysis
+	out.Routes = extractJSRoutes(file, sourceURL, inScope, unlimited)
+	out.Routes = append(out.Routes, extractNextManifestRoutes(string(extractBody), sourceURL)...)
+	out.Routes = append(out.Routes, extractRealtimeEndpoints(string(extractBody), sourceURL)...)
+
+	labels := extractValueLabels(file)
+	out.Secrets = secrets.ExtractSecretsWithLabels(js, sourceURL, labels)
+
+	queryParams, bodyParams, graphqlParams := paramsFromAST(file, sourceURL)
+	pathParams := extractPathParams(string(extractBody), sourceURL)
+	out.Params = make([]ParamRecord, 0, len(queryParams)+len(bodyParams)+len(graphqlParams)+len(pathParams))
+	out.Params = append(out.Params, queryParams...)
+	out.Params = append(out.Params, bodyParams...)
+	out.Params = append(out.Params, graphqlParams...)
+	out.Params = append(out.Params, pathParams...)
+	for i := range out.Params {
+		p := &out.Params[i]
+		p.Bound = strings.TrimSpace(p.Endpoint) != ""
+		p.ValueKind = KindFromPlaceholderName(p.Name)
+		if p.Occurrences == 0 {
+			p.Occurrences = 1
+		}
+	}
+
+	out.Findings = signals.AnalyzeJS(sourceURL, string(js))
+	// A JWT is a secret whose structure is itself the finding, so the structural
+	// check runs over the values the detector just returned.
+	for _, sec := range out.Secrets {
+		out.Findings = append(out.Findings, signals.AnalyzeJWT(sec.Value, sourceURL)...)
+	}
+	return out
+}
+
+// AnalyzeJSBody runs the crawler's own extractors on a JavaScript body the crawl
+// did not fetch — an archived bundle. hosts are the in-scope host names a route
+// candidate may target; an empty list drops every host-qualified candidate.
+// It fetches nothing and records nothing.
+func AnalyzeJSBody(sourceURL string, js []byte, hosts []string, unlimited bool) JSAnalysis {
+	inScope := make(map[string]*hostState, len(hosts))
+	for _, host := range hosts {
+		host = strings.ToLower(strings.TrimSpace(host))
+		if host != "" {
+			inScope[host] = &hostState{}
+		}
+	}
+	return analyzeJSBody(sourceURL, js, inScope, unlimited)
 }
 
 func allowedByRobots(host, raw string, hosts map[string]*hostState) bool {
@@ -1745,10 +1853,13 @@ func retryAfterFrom(h http.Header) time.Duration {
 	return 0
 }
 
-func fetch(ctx context.Context, client *http.Client, raw string, budget *byteBudget) (URLRecord, string, string, http.Header, bool) {
+// fetch reads a URL and reports, as its last return value, why the body it
+// returned is not the whole body ("" when it is). The caps are silent otherwise:
+// a 1 MiB window on a 12 MiB bundle looks exactly like a complete 1 MiB bundle.
+func fetch(ctx context.Context, client *http.Client, raw string, budget *byteBudget) (URLRecord, string, string, http.Header, bool, string) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 	if err != nil {
-		return URLRecord{}, "", "", nil, false
+		return URLRecord{}, "", "", nil, false, ""
 	}
 	// The User-Agent is per host and browser-like; the transport's browser
 	// profile fills Accept (inferred from the path), Accept-Language and the
@@ -1758,7 +1869,7 @@ func fetch(ctx context.Context, client *http.Client, raw string, budget *byteBud
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return URLRecord{}, "", "", nil, false
+		return URLRecord{}, "", "", nil, false, ""
 	}
 	defer resp.Body.Close()
 	ct := resp.Header.Get("Content-Type")
@@ -1767,7 +1878,7 @@ func fetch(ctx context.Context, client *http.Client, raw string, budget *byteBud
 	}
 	claim := budget.reserve(maxBodyBytes)
 	if claim <= 0 {
-		return URLRecord{}, "", "", nil, false
+		return URLRecord{}, "", "", nil, false, ""
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, claim))
 	// Hand back the part of the claim the body did not use. The sign matters: adding the
@@ -1779,13 +1890,35 @@ func fetch(ctx context.Context, client *http.Client, raw string, budget *byteBud
 	// A bundle or page that filled the first window has more behind it, and the
 	// constants worth having sit deep inside. Read a second window for JS/HTML,
 	// bounded by maxBodyBytesJS and by the same aggregate budget.
-	if int64(len(body)) == claim && claim == maxBodyBytes &&
-		(isJSURL(raw) || strings.Contains(ct, "javascript") || strings.Contains(ct, "html") || bodyLooksHTML(string(body))) {
-		if extra := budget.reserve(maxBodyBytesJS - maxBodyBytes); extra > 0 {
+	trunc := ""
+	hasMore := func() bool {
+		one := make([]byte, 1)
+		n, _ := resp.Body.Read(one)
+		return n > 0
+	}
+	extendable := isJSURL(raw) || strings.Contains(ct, "javascript") ||
+		strings.Contains(ct, "html") || bodyLooksHTML(string(body))
+	firstFull := int64(len(body)) == claim
+	if firstFull && claim < maxBodyBytes && hasMore() {
+		trunc = fmt.Sprintf("read stopped by the aggregate body budget at %d KiB", claim>>10)
+	}
+	if trunc == "" && firstFull && claim == maxBodyBytes && extendable {
+		extra := budget.reserve(maxBodyBytesJS - maxBodyBytes)
+		if extra <= 0 {
+			if hasMore() {
+				trunc = "truncated at 1 MiB (aggregate body budget exhausted)"
+			}
+		} else {
 			more, _ := io.ReadAll(io.LimitReader(resp.Body, extra))
 			body = append(body, more...)
 			budget.used.Add(int64(len(more)) - extra)
+			if int64(len(more)) == extra && int64(len(body)) == maxBodyBytesJS && hasMore() {
+				trunc = fmt.Sprintf("truncated at %d MiB (JS/HTML window)", maxBodyBytesJS>>20)
+			}
 		}
+	}
+	if trunc == "" && firstFull && claim == maxBodyBytes && !extendable && hasMore() {
+		trunc = "truncated at 1 MiB (non-JS/HTML window)"
 	}
 	title := ""
 	if strings.Contains(ct, "html") || bodyLooksHTML(string(body)) {
@@ -1808,7 +1941,7 @@ func fetch(ctx context.Context, client *http.Client, raw string, budget *byteBud
 		// way to know what is new except by URL, and a stable URL that changed underneath is
 		// invisible.
 		BodyHash: hex.EncodeToString(sum256(body)),
-	}, string(body), ct, resp.Header, true
+	}, string(body), ct, resp.Header, true, trunc
 }
 
 // sum256 returns the SHA-256 of a body.

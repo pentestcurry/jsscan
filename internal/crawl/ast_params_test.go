@@ -84,8 +84,15 @@ func TestASTUnboundQueryPassIsGated(t *testing.T) {
 	for _, p := range only {
 		got[p.Name] = true
 	}
-	if !got["filter"] || got["r"] {
-		t.Errorf("unbound-only file produced %v, want filter and no one-letter name", got)
+	if !got["filter"] || !got["r"] {
+		t.Errorf("literal one-character query names are real parameters: %v", got)
+	}
+	concat, _, _ := paramsFromAST(newJSFile([]byte(`const u = "?r="+e;`)),
+		"https://app.example.com/app.js")
+	for _, p := range concat {
+		if p.Name == "r" {
+			t.Errorf("a concatenated one-character name became a parameter: %+v", concat)
+		}
 	}
 }
 

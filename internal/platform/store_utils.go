@@ -74,7 +74,7 @@ func (s *Store) SetVerifySecrets(id string, on bool) error {
 // dashboard is configured by writing here rather than by recreating the scan.
 func (s *Store) setBoolOption(id string, apply func(*Options)) error {
 	var raw string
-	if err := s.db.QueryRow(`SELECT options_json FROM scans WHERE id=?`, id).Scan(&raw); err != nil {
+	if err := s.readDB().QueryRow(`SELECT options_json FROM scans WHERE id=?`, id).Scan(&raw); err != nil {
 		if err == sql.ErrNoRows {
 			return fmt.Errorf("scan not found")
 		}
@@ -114,7 +114,7 @@ func (s *Store) getScan(ctx context.Context, id string, includeURLs, includeRows
 		domain, status, created, optsJSON, warnJSON, errMsg, enumJSON, liveJSON, crawlJSON, progressJSON, stoppedStage, nucleiJSON, scheduledAt, progressAt string
 		finished                                                                                                                                            sql.NullString
 	)
-	err := s.db.QueryRowContext(ctx, `
+	err := s.readDB().QueryRowContext(ctx, `
 SELECT domain, status, created_at, finished_at, options_json, warnings_json, error, enum_json, live_json,
        COALESCE(progress_json,''), COALESCE(crawl_json,''), COALESCE(stopped_stage,''), COALESCE(nuclei_json,''),
        COALESCE(scheduled_at,''), COALESCE(progress_at,'')
@@ -199,23 +199,41 @@ FROM scans WHERE id=?`, id).Scan(
 		}
 	}
 
-	names, err := s.loadNames(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	sc.Names = names
-	hosts, err := s.loadHosts(ctx, id)
-	if err != nil {
-		return nil, err
-	}
 	ex, err := s.loadExclusions(ctx, id)
 	if err != nil {
 		return nil, err
 	}
 	sc.Excluded = ex
-	hosts, _, _ = ApplyHostExclusions(hosts, ex)
-	sc.Hosts = hosts
-	sc.Scope = scopeStats(hosts, len(ex))
+	if includeRows {
+		// The row-iterating reads (export, report, diff) keep the full arrays.
+		names, err := s.loadNames(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		sc.Names = names
+		hosts, err := s.loadHosts(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		hosts, _, _ = ApplyHostExclusions(hosts, ex)
+		sc.Hosts = hosts
+		sc.Scope = scopeStats(hosts, len(ex))
+	} else {
+		// The shell (§3.106): the full host array parsed every host's TLS info
+		// and the names array carried the whole enumeration on every scan-open
+		// and every SSE refresh (7.5 MB together on the reference estate). The
+		// shell carries counts with the same semantics — light status rows
+		// through the same exclusion pass — and the tabs fetch the rows through
+		// /hosts and /names when they open.
+		light, err := s.loadHostStatuses(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		marked, _, _ := ApplyHostExclusions(light, ex)
+		sc.Scope = scopeStats(marked, len(ex))
+		sc.HostSummary = hostSummary(marked)
+		sc.NameCount = s.nameCount(ctx, id)
+	}
 	urlEx, err := s.loadURLExclusions(ctx, id)
 	if err != nil {
 		return nil, err
@@ -224,7 +242,7 @@ FROM scans WHERE id=?`, id).Scan(
 	// The Evidence tab's badge needs the count before the tab is opened, so
 	// it comes with the scan rather than with the tab.
 	var evidenceRows int
-	if cerr := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM scan_evidence WHERE scan_id=?`, id).Scan(&evidenceRows); cerr == nil {
+	if cerr := s.readDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM scan_evidence WHERE scan_id=?`, id).Scan(&evidenceRows); cerr == nil {
 		sc.EvidenceCount = evidenceRows
 	}
 	// The value-level roll-up: a scan with 22,000 secret rows must report the
@@ -258,7 +276,15 @@ FROM scans WHERE id=?`, id).Scan(
 			return nil, err
 		}
 		urls, _ = ApplyURLExclusions(urls, urlEx, ex)
-		sc.URLs = markUnscannedURLs(urls, hosts)
+		hostRows := sc.Hosts
+		if hostRows == nil {
+			// Marking a URL row needs only whether its host answered, so light
+			// status rows are enough when the full array was not loaded.
+			if hostRows, err = s.loadHostStatuses(ctx, id); err != nil {
+				return nil, err
+			}
+		}
+		sc.URLs = markUnscannedURLs(urls, hostRows)
 		sc.URLScope = urlScopeStats(sc.URLs)
 	} else {
 		stats, err := s.summarizeURLs(ctx, sc)
@@ -296,7 +322,7 @@ func (s *Store) GetURLExclusions(id string) ([]string, error) {
 }
 
 func (s *Store) loadURLExclusions(ctx context.Context, id string) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT pattern FROM scan_url_exclusions WHERE scan_id=? ORDER BY pattern`, id)
+	rows, err := s.readDB().QueryContext(ctx, `SELECT pattern FROM scan_url_exclusions WHERE scan_id=? ORDER BY pattern`, id)
 	if err != nil {
 		// Table may not exist on very old DBs before migrate creates it.
 		if strings.Contains(err.Error(), "no such table") {
@@ -324,7 +350,7 @@ func (s *Store) loadURLExclusions(ctx context.Context, id string) ([]string, err
 // endpoint in the application's own vocabulary. The row count is the number of
 // sightings, which is the evidence.
 func (s *Store) countRouteEndpoints(ctx context.Context, id string) (endpoints, rows int, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT COUNT(DISTINCT url), COUNT(*) FROM scan_urls
+	err = s.readDB().QueryRowContext(ctx, `SELECT COUNT(DISTINCT url), COUNT(*) FROM scan_urls
 WHERE scan_id=? AND lower(kind)='route'`, id).Scan(&endpoints, &rows)
 	return endpoints, rows, err
 }
@@ -342,7 +368,7 @@ func (s *Store) summarizeURLs(ctx context.Context, sc *Scan) (*URLScopeStats, er
 	// rows: the same path read out of three bundles is three rows and one
 	// endpoint, and the number a reader quotes has to be the endpoint. The
 	// row count is counted beside it, because the rows are the evidence.
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*),
+	err := s.readDB().QueryRowContext(ctx, `SELECT COUNT(*),
 COALESCE(SUM(CASE WHEN `+outExpr+` THEN 1 ELSE 0 END),0),
 COALESCE(SUM(CASE WHEN NOT (`+outExpr+`) AND lower(u.kind)='js' THEN 1 ELSE 0 END),0),
 COALESCE(SUM(CASE WHEN NOT (`+outExpr+`) AND lower(u.kind)='route' THEN 1 ELSE 0 END),0)
@@ -357,7 +383,7 @@ FROM scan_urls u WHERE u.scan_id=?`, queryArgs...).Scan(
 	// the plan's own measurement, cleric.ai's 2,888 route rows are 291
 	// endpoints. The same path on eighteen hosts is one endpoint: it is one
 	// route in the application's own vocabulary, repeated across the estate.
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM (
+	if err := s.readDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM (
   SELECT DISTINCT u.url FROM scan_urls u
   WHERE u.scan_id=? AND NOT (`+outExpr+`) AND lower(u.kind)='route')`,
 		append([]any{sc.ID}, outArgs...)...).Scan(&stats.RouteCandidates); err != nil {

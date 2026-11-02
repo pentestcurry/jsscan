@@ -44,9 +44,9 @@ func (s *Store) SaveLive(id string, summary LiveSummary, hosts []HostRow) error 
 			}
 		}
 		if _, err := tx.Exec(
-			`INSERT INTO scan_hosts (scan_id, host, status, ips_json, code, location, tls_valid, tls_info_json, reason, elapsed_ms, cname, response_hash, content_length, tech_hints_json, takeover_provider, takeover_vulnerable, takeover_claimable, dns_records_json, open_ports_json)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			id, h.Host, h.Status, mustJSON(h.IPs), h.Code, h.Location, tls, tlsInfoJSON, h.Reason, h.ElapsedMS, h.CNAME, h.ResponseHash, h.ContentLength, mustJSON(h.TechHints), h.TakeoverProvider, takeoverVuln, claimable, mustJSON(h.DNSRecords), mustJSON(h.OpenPorts),
+			`INSERT INTO scan_hosts (scan_id, host, status, ips_json, code, location, tls_valid, tls_info_json, reason, elapsed_ms, cname, response_hash, content_length, tech_hints_json, takeover_provider, takeover_vulnerable, takeover_claimable, dns_records_json, open_ports_json, ech_adserved)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			id, h.Host, h.Status, mustJSON(h.IPs), h.Code, h.Location, tls, tlsInfoJSON, h.Reason, h.ElapsedMS, h.CNAME, h.ResponseHash, h.ContentLength, mustJSON(h.TechHints), h.TakeoverProvider, takeoverVuln, claimable, mustJSON(h.DNSRecords), mustJSON(h.OpenPorts), boolInt(h.ECHAdvertised),
 		); err != nil {
 			return err
 		}
@@ -55,8 +55,8 @@ func (s *Store) SaveLive(id string, summary LiveSummary, hosts []HostRow) error 
 }
 
 func (s *Store) loadHosts(ctx context.Context, id string) ([]HostRow, error) {
-	rows, err := s.db.QueryContext(ctx, `
-SELECT host, status, ips_json, code, location, tls_valid, COALESCE(tls_info_json,''), reason, elapsed_ms, cname, response_hash, content_length, tech_hints_json, takeover_provider, takeover_vulnerable, takeover_claimable, dns_records_json, open_ports_json
+	rows, err := s.readDB().QueryContext(ctx, `
+SELECT host, status, ips_json, code, location, tls_valid, COALESCE(tls_info_json,''), reason, elapsed_ms, cname, response_hash, content_length, tech_hints_json, takeover_provider, takeover_vulnerable, takeover_claimable, dns_records_json, open_ports_json, ech_adserved
 FROM scan_hosts WHERE scan_id=? ORDER BY host`, id)
 	if err != nil {
 		return nil, err
@@ -68,9 +68,11 @@ FROM scan_hosts WHERE scan_id=? ORDER BY host`, id)
 		var ips, techHints, dnsRecords, openPorts, tlsInfoJSON string
 		var tls sql.NullInt64
 		var takeoverVuln, claimable sql.NullInt64
-		if err := rows.Scan(&h.Host, &h.Status, &ips, &h.Code, &h.Location, &tls, &tlsInfoJSON, &h.Reason, &h.ElapsedMS, &h.CNAME, &h.ResponseHash, &h.ContentLength, &techHints, &h.TakeoverProvider, &takeoverVuln, &claimable, &dnsRecords, &openPorts); err != nil {
+		var echAdserved int
+		if err := rows.Scan(&h.Host, &h.Status, &ips, &h.Code, &h.Location, &tls, &tlsInfoJSON, &h.Reason, &h.ElapsedMS, &h.CNAME, &h.ResponseHash, &h.ContentLength, &techHints, &h.TakeoverProvider, &takeoverVuln, &claimable, &dnsRecords, &openPorts, &echAdserved); err != nil {
 			return nil, err
 		}
+		h.ECHAdvertised = echAdserved == 1
 		_ = json.Unmarshal([]byte(ips), &h.IPs)
 		_ = json.Unmarshal([]byte(techHints), &h.TechHints)
 		_ = json.Unmarshal([]byte(dnsRecords), &h.DNSRecords)
@@ -106,7 +108,7 @@ FROM scan_hosts WHERE scan_id=? ORDER BY host`, id)
 // that never answered. The predicate itself tests scope in SQL (EXISTS against
 // scan_hosts/scan_exclusions), so name + status is all it can use.
 func (s *Store) loadHostStatuses(ctx context.Context, id string) ([]HostRow, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT host, status FROM scan_hosts WHERE scan_id=?`, id)
+	rows, err := s.readDB().QueryContext(ctx, `SELECT host, status FROM scan_hosts WHERE scan_id=?`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +125,7 @@ func (s *Store) loadHostStatuses(ctx context.Context, id string) ([]HostRow, err
 }
 
 func (s *Store) loadExclusions(ctx context.Context, id string) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT host FROM scan_exclusions WHERE scan_id=? ORDER BY host`, id)
+	rows, err := s.readDB().QueryContext(ctx, `SELECT host FROM scan_exclusions WHERE scan_id=? ORDER BY host`, id)
 	if err != nil {
 		return nil, err
 	}

@@ -35,7 +35,7 @@ func (s *Store) InsertParams(id string, params []ParamRow) error {
 }
 
 func (s *Store) loadParams(ctx context.Context, id string) ([]ParamRow, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readDB().QueryContext(ctx, `
 SELECT host, param_name, source_url, param_type, http_method, endpoint, body_shape, content_type, bound, value_kind, occurrences
 FROM scan_params WHERE scan_id=? ORDER BY host, param_name, endpoint`, id)
 	if err != nil {
@@ -86,7 +86,7 @@ func (s *Store) backfillPathMethods(id string, rows []ParamRow) {
 		}
 	}
 	for host := range hosts {
-		routes, err := s.db.Query(`
+		routes, err := s.readDB().Query(`
 SELECT url, method FROM scan_urls
 WHERE scan_id=? AND host=? AND kind='route' AND unverified=0 AND method<>''`, id, host)
 		if err != nil {
@@ -189,11 +189,11 @@ func (s *Store) GetParamsPage(id string, offset, limit int) ([]ParamRow, int, er
 	}
 
 	var total int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM scan_params WHERE scan_id=?`, id).Scan(&total); err != nil {
+	if err := s.readDB().QueryRow(`SELECT COUNT(*) FROM scan_params WHERE scan_id=?`, id).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 
-	rows, err := s.db.Query(`
+	rows, err := s.readDB().Query(`
 SELECT host, param_name, source_url, param_type, http_method, endpoint, body_shape, content_type, bound, value_kind, occurrences
 FROM scan_params WHERE scan_id=? ORDER BY host, param_name, endpoint LIMIT ? OFFSET ?`, id, limit, offset)
 	if err != nil {
@@ -280,7 +280,7 @@ func (s *Store) GetParamsPageFiltered(id string, offset, limit int, hostFilter, 
 
 	var total int
 	countQuery := fmt.Sprintf("SELECT COUNT(*) FROM scan_params WHERE %s", whereClause.String())
-	if err := s.db.QueryRow(countQuery, args...).Scan(&total); err != nil {
+	if err := s.readDB().QueryRow(countQuery, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 
@@ -288,7 +288,7 @@ func (s *Store) GetParamsPageFiltered(id string, offset, limit int, hostFilter, 
 		FROM scan_params WHERE %s ORDER BY host, param_name, endpoint LIMIT ? OFFSET ?`, whereClause.String())
 	args = append(args, limit, offset)
 
-	rows, err := s.db.Query(query, args...)
+	rows, err := s.readDB().Query(query, args...)
 	if err != nil {
 		return nil, 0, err
 	}

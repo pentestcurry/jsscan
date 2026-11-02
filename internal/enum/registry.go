@@ -16,6 +16,7 @@ var PassiveSources = []string{
 	"hackertarget",
 	"anubis",
 	"urlscan",
+	"github-code",
 }
 
 var ActiveSources = []string{
@@ -94,6 +95,8 @@ func NewPassiveSource(name string) (Source, error) {
 		return AnubisSource{}, nil
 	case "urlscan":
 		return URLScanSource{}, nil
+	case "github-code":
+		return GitHubCodeSource{}, nil
 	default:
 		return nil, fmt.Errorf("unknown passive source %q (try: %v)", name, PassiveSources)
 	}

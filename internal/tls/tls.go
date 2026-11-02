@@ -15,21 +15,34 @@ import (
 )
 
 type TLSInfo struct {
-	Host          string     `json:"host"`
-	Port          int        `json:"port"`
-	Valid         bool       `json:"valid"`
-	Version       string     `json:"version"`
-	CipherSuite   string     `json:"cipher_suite"`
-	ServerName    string     `json:"server_name"`
-	Certificates  []CertInfo `json:"certificates,omitempty"`
-	JA3           string     `json:"ja3,omitempty"`  // client config fingerprint (NOT a JA3 wire fingerprint)
-	JA3S          string     `json:"ja3s,omitempty"` // server-hello fingerprint (version+cipher only)
-	ALPN          []string   `json:"alpn,omitempty"`
-	OCSPStapling  bool       `json:"ocsp_stapling"`
-	TLSTicket     bool       `json:"tls_ticket"`
-	HandshakeTime int64      `json:"handshake_ms"`
-	Error         string     `json:"error,omitempty"`
-	CheckedAt     time.Time  `json:"checked_at"`
+	Host         string     `json:"host"`
+	Port         int        `json:"port"`
+	Valid        bool       `json:"valid"`
+	Version      string     `json:"version"`
+	CipherSuite  string     `json:"cipher_suite"`
+	ServerName   string     `json:"server_name"`
+	Certificates []CertInfo `json:"certificates,omitempty"`
+	// ClientConfigHash is SHA-256 over the TLS config jsscan itself offers — a
+	// constant self-identifier, NOT a JA3 wire fingerprint. The name is honest
+	// about that; the old JSON key is decoded into LegacyJA3 for old rows.
+	ClientConfigHash string `json:"client_config_sha256,omitempty"`
+	// ServerHelloHash is SHA-256 over the negotiated version and cipher only —
+	// not a JA3S (which is MD5 over the full ServerHello parameter list).
+	ServerHelloHash string `json:"server_hello_sha256,omitempty"`
+	// JA4S is the wire-derived ServerHello fingerprint (FoxIO JA4S): version,
+	// extension count/order, chosen ALPN, cipher. Empty when the first server
+	// record could not be parsed.
+	JA4S string `json:"ja4s,omitempty"`
+	// Deprecated: fields written before the honest rename. Never set on new
+	// writes; Normalise folds them into the two hashes above.
+	LegacyJA3     string    `json:"ja3,omitempty"`
+	LegacyJA3S    string    `json:"ja3s,omitempty"`
+	ALPN          []string  `json:"alpn,omitempty"`
+	OCSPStapling  bool      `json:"ocsp_stapling"`
+	TLSTicket     bool      `json:"tls_ticket"`
+	HandshakeTime int64     `json:"handshake_ms"`
+	Error         string    `json:"error,omitempty"`
+	CheckedAt     time.Time `json:"checked_at"`
 }
 
 type CertInfo struct {
@@ -77,6 +90,13 @@ func (t *TLSInfo) Normalise() {
 	if t.ALPN == nil {
 		t.ALPN = []string{}
 	}
+	if t.ClientConfigHash == "" && t.LegacyJA3 != "" {
+		t.ClientConfigHash = t.LegacyJA3
+	}
+	if t.ServerHelloHash == "" && t.LegacyJA3S != "" {
+		t.ServerHelloHash = t.LegacyJA3S
+	}
+	t.LegacyJA3, t.LegacyJA3S = "", ""
 	for i := range t.Certificates {
 		t.Certificates[i].normalise()
 	}
@@ -121,7 +141,10 @@ func AnalyzeTLS(ctx context.Context, host string, port int) (*TLSInfo, error) {
 		MaxVersion:         tls.VersionTLS13,
 	}
 
-	tlsConn := tls.Client(conn, tlsConfig)
+	// The recording conn captures the server's plaintext first flight, which is
+	// the only place the ServerHello extension list and order are visible.
+	recorded := &recordingConn{Conn: conn, limit: 64 << 10}
+	tlsConn := tls.Client(recorded, tlsConfig)
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		return &TLSInfo{
 			Host:      host,
@@ -153,8 +176,9 @@ func AnalyzeTLS(ctx context.Context, host string, port int) (*TLSInfo, error) {
 		info.Certificates = append(info.Certificates, parseCert(cert))
 	}
 
-	info.JA3 = clientConfigFingerprint(tlsConfig)
-	info.JA3S = serverHelloFingerprint(state)
+	info.ClientConfigHash = clientConfigHash(tlsConfig)
+	info.ServerHelloHash = serverHelloHash(state)
+	info.JA4S = ja4sFromCapture(recorded.Bytes())
 
 	return info, nil
 }
@@ -257,14 +281,13 @@ func parseCert(cert *x509.Certificate) CertInfo {
 	}
 }
 
-// clientConfigFingerprint hashes the TLS configuration jsscan itself offers, not
-// anything captured from the wire. It is a SHA-256 over MaxVersion plus our static
-// cipher/extension/group lists, so it is constant per binary: two jsscan builds
-// always agree, and the value can never be compared against another client's JA3.
-// Research 25 (research/2026-10-23/25-tls-ja4.md) proved the old "JA3" name wrong;
-// the field keeps the ja3 JSON key for stored-row compatibility, and a wire-derived
-// JA4S would need a recording net.Conn — deferred, not half-built here.
-func clientConfigFingerprint(config *tls.Config) string {
+// clientConfigHash hashes the TLS configuration jsscan itself offers, not
+// anything captured from the wire. It is a SHA-256 over MaxVersion plus our
+// static cipher/extension/group lists, so it is constant per binary: two jsscan
+// builds always agree, and the value can never be compared against another
+// client's JA3. The old "JA3" name was wrong (research 25); the JSON key is now
+// client_config_sha256 and old rows are folded into it by Normalise.
+func clientConfigHash(config *tls.Config) string {
 	cipherSuites := []uint16{
 		tls.TLS_AES_128_GCM_SHA256,
 		tls.TLS_AES_256_GCM_SHA384,
@@ -317,10 +340,11 @@ func clientConfigFingerprint(config *tls.Config) string {
 	return hex.EncodeToString(hash[:])
 }
 
-// serverHelloFingerprint hashes the negotiated version and cipher suite. It is not
-// a JA3S either (that is MD5 over the full ServerHello parameter list); it is a
-// short identity of what the server picked for this handshake.
-func serverHelloFingerprint(state tls.ConnectionState) string {
+// serverHelloHash hashes the negotiated version and cipher suite. It is not a
+// JA3S either (that is MD5 over the full ServerHello parameter list); it is a
+// short identity of what the server picked for this handshake. JA4S, the
+// wire-derived server fingerprint, is computed separately in ja4s.go.
+func serverHelloHash(state tls.ConnectionState) string {
 	var parts []string
 	parts = append(parts, fmt.Sprintf("%d", state.Version))
 	parts = append(parts, fmt.Sprintf("%d", state.CipherSuite))
@@ -402,6 +426,29 @@ func QueryCTLogs(ctx context.Context, domain string) ([]CTLogEntry, error) {
 	return results, nil
 }
 
+// ctQueryDomain picks the CT query basis from what the certificate actually
+// covers, never blindly from DNSNames[0]: a SAN-less certificate used to panic
+// on the index, and an unrelated first SAN made the crt.sh result describe a
+// different identity than the connection. The scan's target host is the honest
+// fallback.
+func ctQueryDomain(host string, cert *CertInfo) string {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if cert == nil {
+		return host
+	}
+	for _, raw := range cert.DNSNames {
+		san := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
+		san = strings.TrimPrefix(san, "*.")
+		if san == "" {
+			continue
+		}
+		if host == san || strings.HasSuffix(host, "."+san) {
+			return san
+		}
+	}
+	return host
+}
+
 func AnalyzeTLSWithCT(ctx context.Context, host string, port int) (*TLSInfo, []CTLogEntry, error) {
 	tlsInfo, err := AnalyzeTLS(ctx, host, port)
 	if err != nil {
@@ -409,11 +456,12 @@ func AnalyzeTLSWithCT(ctx context.Context, host string, port int) (*TLSInfo, []C
 	}
 
 	var ctEntries []CTLogEntry
+	domain := host
 	if len(tlsInfo.Certificates) > 0 {
-		domain := tlsInfo.Certificates[0].DNSNames[0]
-		if domain != "" {
-			ctEntries, _ = QueryCTLogs(ctx, domain)
-		}
+		domain = ctQueryDomain(host, &tlsInfo.Certificates[0])
+	}
+	if domain != "" {
+		ctEntries, _ = QueryCTLogs(ctx, domain)
 	}
 
 	return tlsInfo, ctEntries, nil

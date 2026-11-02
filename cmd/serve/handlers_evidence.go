@@ -111,6 +111,20 @@ func (s *server) handleCollectEvidence(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	// The scan option is the operator's archive switch: the archive pass is off
+	// unless the scan was created with archived_bundles=true.
+	if sc.Options.ArchivedBundles {
+		present := false
+		for _, source := range sources {
+			if source == "archived-bundles" {
+				present = true
+				break
+			}
+		}
+		if !present {
+			sources = append(sources, "archived-bundles")
+		}
+	}
 	maxHosts := req.MaxHosts
 	if maxHosts <= 0 {
 		maxHosts = 25
@@ -158,7 +172,7 @@ func (s *server) handleCollectEvidence(w http.ResponseWriter, r *http.Request) {
 
 	budget := 2 * time.Minute
 	for _, source := range publicSources {
-		if source == evidence.SourceWayback || source == "commoncrawl" {
+		if source == evidence.SourceWayback || source == "commoncrawl" || source == "archived-bundles" {
 			budget = 8 * time.Minute
 			break
 		}
@@ -193,6 +207,7 @@ func (s *server) handleCollectEvidence(w http.ResponseWriter, r *http.Request) {
 		Domain:       sc.Domain,
 		WaybackLimit: waybackLimit,
 		WaybackDelay: time.Duration(delayMS) * time.Millisecond,
+		ArchiveHTTP:  evidence.ArchiveHTTPClient(),
 	}
 	var res evidence.Result
 	if len(targetSources) > 0 {
@@ -227,6 +242,7 @@ func (s *server) handleCollectEvidence(w http.ResponseWriter, r *http.Request) {
 			StatusCode: row.StatusCode,
 			Title:      row.Title,
 			Detail:     row.Detail,
+			Note:       row.Note,
 			FetchedAt:  row.FetchedAt,
 		})
 	}
@@ -548,6 +564,7 @@ func normalizeEvidenceSources(raw []string) ([]string, error) {
 		evidence.SourceRapidDNS:    true,
 		evidence.SourceURLScan:     true,
 		"commoncrawl":              true,
+		"archived-bundles":         true,
 	}
 	if len(raw) == 0 {
 		return []string{evidence.SourceOpenAPI, evidence.SourceWayback}, nil
@@ -560,7 +577,7 @@ func normalizeEvidenceSources(raw []string) ([]string, error) {
 			continue
 		}
 		if !allowed[source] {
-			return nil, fmt.Errorf("unknown evidence source %q (allowed: openapi, wayback, certspotter, rapiddns, urlscan, commoncrawl)", source)
+			return nil, fmt.Errorf("unknown evidence source %q (allowed: openapi, wayback, certspotter, rapiddns, urlscan, commoncrawl, archived-bundles)", source)
 		}
 		seen[source] = true
 		out = append(out, source)
@@ -585,7 +602,7 @@ func splitEvidenceSources(sources []string) (target, public []string) {
 func hasDomainEvidenceSource(sources []string) bool {
 	for _, source := range sources {
 		switch source {
-		case evidence.SourceCertSpotter, evidence.SourceRapidDNS, evidence.SourceURLScan, "commoncrawl":
+		case evidence.SourceCertSpotter, evidence.SourceRapidDNS, evidence.SourceURLScan, "commoncrawl", "archived-bundles":
 			return true
 		}
 	}

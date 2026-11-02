@@ -7,8 +7,11 @@ package evidence
 import "time"
 
 const (
-	SourceOpenAPI     = "openapi"
-	SourceWayback     = "wayback"
+	SourceOpenAPI = "openapi"
+	SourceWayback = "wayback"
+	// SourceArchived is the archived-bundle row source. The selector name is
+	// "archived-bundles"; the rows say where the bundle came from.
+	SourceArchived    = "wayback-archive"
 	SourceCertSpotter = "certspotter"
 	SourceRapidDNS    = "rapiddns"
 	SourceURLScan     = "urlscan"
@@ -27,7 +30,10 @@ type Row struct {
 	StatusCode int
 	Title      string
 	Detail     string
-	FetchedAt  time.Time
+	// Note carries a short, displayable fact about the row (the archive's
+	// mimetype today). It is not a page title and not the raw detail body.
+	Note      string
+	FetchedAt time.Time
 }
 
 // Result carries rows plus non-fatal source warnings (rate limits, an

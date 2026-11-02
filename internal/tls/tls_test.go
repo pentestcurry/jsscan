@@ -12,24 +12,24 @@ import (
 	"testing"
 )
 
-func TestClientConfigFingerprintStableAndFormatted(t *testing.T) {
+func TestClientConfigHashStableAndFormatted(t *testing.T) {
 	cfg := &tls.Config{MaxVersion: tls.VersionTLS13}
-	a := clientConfigFingerprint(cfg)
-	b := clientConfigFingerprint(cfg)
+	a := clientConfigHash(cfg)
+	b := clientConfigHash(cfg)
 	if a != b {
-		t.Errorf("clientConfigFingerprint not deterministic: %s != %s", a, b)
+		t.Errorf("clientConfigHash not deterministic: %s != %s", a, b)
 	}
 	if len(a) != 64 {
-		t.Errorf("clientConfigFingerprint length = %d, want 64 (sha256 hex)", len(a))
+		t.Errorf("clientConfigHash length = %d, want 64 (sha256 hex)", len(a))
 	}
 }
 
-func TestServerHelloFingerprintStable(t *testing.T) {
+func TestServerHelloHashStable(t *testing.T) {
 	state := tls.ConnectionState{Version: tls.VersionTLS13, CipherSuite: tls.TLS_AES_128_GCM_SHA256}
-	a := serverHelloFingerprint(state)
-	b := serverHelloFingerprint(state)
+	a := serverHelloHash(state)
+	b := serverHelloHash(state)
 	if a != b || len(a) != 64 {
-		t.Errorf("serverHelloFingerprint = %s (len %d), want stable 64-char hex", a, len(a))
+		t.Errorf("serverHelloHash = %s (len %d), want stable 64-char hex", a, len(a))
 	}
 }
 
@@ -92,8 +92,11 @@ func TestAnalyzeTLSHandshake(t *testing.T) {
 	if len(cert.SHA256Fingerprint) != 64 {
 		t.Errorf("fingerprint length = %d, want 64", len(cert.SHA256Fingerprint))
 	}
-	if info.JA3 == "" || info.JA3S == "" {
-		t.Error("JA3/JA3S empty")
+	if info.ClientConfigHash == "" || info.ServerHelloHash == "" {
+		t.Error("client-config / ServerHello hash empty")
+	}
+	if info.JA4S == "" {
+		t.Error("JA4S empty on a loopback handshake (the ServerHello was not parsed)")
 	}
 	if info.HandshakeTime < 0 {
 		t.Error("negative handshake time")

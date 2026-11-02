@@ -3,12 +3,104 @@ package platform
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"net/url"
+	"regexp"
 	"strings"
 
 	"jsscan/internal/astsink"
 	"jsscan/internal/policy"
 	"jsscan/internal/secrets"
 )
+
+// algoliaAppIDRe finds the application id the Algolia admin-key detector pairs
+// with its key in the same source line. without it the key names no host.
+var algoliaAppIDRe = regexp.MustCompile(`(?i)(?:app[_-]?id|application[_-]?id)["']?\s*[:=]\s*["']([A-Z0-9]{8,12})["']`)
+
+// posthogHostRe finds the cloud region the bundle names. PostHog personal keys
+// are region-scoped: verifying a European key against the US host would call a
+// live key dead, so the check only runs when the region is known.
+var posthogHostRe = regexp.MustCompile(`(?i)https://(us|eu)(?:\.i)?\.posthog\.com`)
+
+// grafanaHostRe finds the stack host the bundle names. A bare link to the
+// vendor's own site is not a stack: grafana.com is excluded below, and any
+// other host must carry the word to qualify.
+var grafanaHostRe = regexp.MustCompile(`(?i)(https?)://([a-z0-9.-]*grafana[a-z0-9.-]*)`)
+
+// oktaHostRe finds the org domain the bundle names. Vendor sites are excluded:
+// a token must never be sent to developer.okta.com because a docs link was in
+// the same file.
+var oktaHostRe = regexp.MustCompile(`(?i)https://([a-z0-9-]+)\.okta\.com`)
+
+// secretVerifyContext builds the context keys a verifier needs but the value
+// does not encode. token_meta_json is the primary seam (offline claims such as
+// the AWS account id); co-location adds what the row's own source line names.
+func secretVerifyContext(r SecretRow) map[string]string {
+	ctx := map[string]string{}
+	if r.TokenMeta != "" && r.TokenMeta != "{}" {
+		var meta map[string]any
+		if json.Unmarshal([]byte(r.TokenMeta), &meta) == nil {
+			for k, v := range meta {
+				if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+					ctx[k] = strings.TrimSpace(s)
+				}
+			}
+		}
+	}
+	// token_meta names the Algolia application id after its own detector; the
+	// check's facet key is the generic app_id.
+	if _, ok := ctx["app_id"]; !ok {
+		if v, ok := ctx["algolia_app_id"]; ok {
+			ctx["app_id"] = v
+		}
+	}
+	if r.Type == "algolia_admin_key" {
+		if _, ok := ctx["app_id"]; !ok {
+			if m := algoliaAppIDRe.FindStringSubmatch(r.Context); len(m) > 1 {
+				ctx["app_id"] = m[1]
+			}
+		}
+	}
+	if r.Type == "posthog_api_key" {
+		if m := posthogHostRe.FindStringSubmatch(r.Context + " " + r.SourceURL); len(m) > 1 {
+			ctx["posthog_host"] = "https://" + strings.ToLower(m[1]) + ".posthog.com"
+		}
+	}
+	if r.Type == "grafana_service_account_token" {
+		if _, ok := ctx["grafana_host"]; !ok {
+			if m := grafanaHostRe.FindStringSubmatch(r.Context + " " + r.SourceURL); len(m) > 2 {
+				host := strings.ToLower(m[2])
+				if host != "grafana.com" && host != "www.grafana.com" {
+					ctx["grafana_host"] = strings.ToLower(m[1]) + "://" + host
+				}
+			}
+		}
+	}
+	if r.Type == "okta_api_token" {
+		if _, ok := ctx["okta_domain"]; !ok {
+			if m := oktaHostRe.FindStringSubmatch(r.Context + " " + r.SourceURL); len(m) > 1 {
+				host := strings.ToLower(m[1]) + ".okta.com"
+				switch host {
+				case "developer.okta.com", "www.okta.com", "support.okta.com", "help.okta.com", "docs.okta.com":
+				default:
+					ctx["okta_domain"] = "https://" + host
+				}
+			}
+		}
+	}
+	if r.Type == "shopify_access_token" {
+		if u, err := url.Parse(r.SourceURL); err == nil {
+			host := strings.ToLower(u.Hostname())
+			if strings.HasSuffix(host, ".myshopify.com") {
+				ctx["shop"] = host
+			}
+		}
+	}
+	if len(ctx) == 0 {
+		return nil
+	}
+	return ctx
+}
 
 func (s *Store) InsertSecrets(id string, secrets []SecretRow) error {
 	if len(secrets) == 0 {
@@ -59,7 +151,7 @@ func secretDefaults(sec SecretRow) (sink, sym, mod, meta, pol string) {
 }
 
 func (s *Store) loadSecrets(ctx context.Context, id string) ([]SecretRow, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readDB().QueryContext(ctx, `
 SELECT type, value, context, source_url, line_number, severity, description, entropy, confidence, note, verified, verify_detail,
  ast_sink_type, enclosing_symbol_path, webpack_module_id, token_meta_json, policy_status, occurrences
 FROM scan_secrets WHERE scan_id=? ORDER BY severity DESC, type`, id)
@@ -98,7 +190,7 @@ func (s *Store) GetScanSecrets(id string) ([]SecretRow, error) {
 // numbers. checked counts rows with a verdict; live and notConfirmed split
 // them. NULL stays NULL: an unchecked type is not "not confirmed" (§3.52).
 func (s *Store) SecretVerdictCounts(ctx context.Context, id string) (checked, live, notConfirmed int, err error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.readDB().QueryRowContext(ctx, `
 SELECT COALESCE(SUM(CASE WHEN verified IS NOT NULL THEN 1 ELSE 0 END), 0),
        COALESCE(SUM(CASE WHEN verified = 1 THEN 1 ELSE 0 END), 0),
        COALESCE(SUM(CASE WHEN verified = 0 THEN 1 ELSE 0 END), 0)
@@ -152,6 +244,14 @@ func (s *Store) VerifySecrets(id string) error {
 				cand.Secret = singles[0]
 			}
 		}
+		if ctx := secretVerifyContext(r); len(ctx) > 0 {
+			cand.Context = ctx
+			// Shopify's verifier has always taken the shop host in Candidate.Secret;
+			// the context facet now supplies it from the row's own source URL.
+			if r.Type == "shopify_access_token" && cand.Secret == "" {
+				cand.Secret = ctx["shop"]
+			}
+		}
 		cands = append(cands, cand)
 	}
 	if len(cands) == 0 {
@@ -197,7 +297,7 @@ WHERE scan_id=? AND type=? AND value=?`,
 func (s *Store) SecretRollup(ctx context.Context, scanID string) (*SecretValueRollup, error) {
 	rollup := &SecretValueRollup{ByType: map[string]int{}, BySeverity: map[string]int{}}
 
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readDB().QueryContext(ctx, `
 SELECT type, COUNT(*), COUNT(DISTINCT value)
 FROM scan_secrets WHERE scan_id = ?
 GROUP BY type`, scanID)
@@ -225,7 +325,7 @@ GROUP BY type`, scanID)
 
 	// Signal: a typed provider finding whose policy verdict is neither
 	// "public by design" nor "provably fake".
-	if err := s.db.QueryRowContext(ctx, `
+	if err := s.readDB().QueryRowContext(ctx, `
 SELECT COUNT(DISTINCT value) FROM scan_secrets
 WHERE scan_id = ? AND type != 'high_entropy_string'
   AND (policy_status IS NULL OR policy_status NOT IN ('DEMOTED_PUBLIC', 'INVALID_CHECKSUM'))`,
@@ -233,7 +333,7 @@ WHERE scan_id = ? AND type != 'high_entropy_string'
 		return nil, err
 	}
 	// Noise: the unnamed high-entropy family, whether or not a rule demoted it.
-	if err := s.db.QueryRowContext(ctx, `
+	if err := s.readDB().QueryRowContext(ctx, `
 SELECT COUNT(DISTINCT value) FROM scan_secrets
 WHERE scan_id = ? AND type = 'high_entropy_string'`, scanID).Scan(&rollup.NoiseValues); err != nil {
 		return nil, err
@@ -243,7 +343,7 @@ WHERE scan_id = ? AND type = 'high_entropy_string'`, scanID).Scan(&rollup.NoiseV
 	// the count is the sum of the rows' occurrence counts rather than the
 	// number of distinct files — the same key in one file twice is two
 	// places, and a file list per value would put the duplication back.
-	if err := s.db.QueryRowContext(ctx, `
+	if err := s.readDB().QueryRowContext(ctx, `
 SELECT COALESCE(SUM(occurrences), 0) FROM scan_secrets WHERE scan_id = ? AND source_url != ''`,
 		scanID).Scan(&rollup.Places); err != nil {
 		return nil, err
@@ -251,7 +351,7 @@ SELECT COALESCE(SUM(occurrences), 0) FROM scan_secrets WHERE scan_id = ? AND sou
 	// Severity over stored rows and the rows the triage pass actually
 	// classified — what the Pi scan-detail tool needs from the shell (§3.66);
 	// UNCLASSIFIED is the ingest default, not a verdict.
-	severityRows, err := s.db.QueryContext(ctx, `
+	severityRows, err := s.readDB().QueryContext(ctx, `
 SELECT severity, COUNT(*) FROM scan_secrets WHERE scan_id = ?
 GROUP BY severity`, scanID)
 	if err != nil {
@@ -270,7 +370,7 @@ GROUP BY severity`, scanID)
 	if err := severityRows.Err(); err != nil {
 		return nil, err
 	}
-	if err := s.db.QueryRowContext(ctx, `
+	if err := s.readDB().QueryRowContext(ctx, `
 SELECT COUNT(*) FROM scan_secrets
 WHERE scan_id = ? AND policy_status != '' AND policy_status != 'UNCLASSIFIED'`,
 		scanID).Scan(&rollup.PolicyKnown); err != nil {
@@ -312,7 +412,7 @@ func (s *Store) PruneMaskedSecrets(id string, crawledURLs []string) (int, error)
 	for _, u := range crawledURLs {
 		refetched[u] = struct{}{}
 	}
-	rows, err := s.db.Query(`SELECT type, value, source_url FROM scan_secrets WHERE scan_id=?`, id)
+	rows, err := s.readDB().Query(`SELECT type, value, source_url FROM scan_secrets WHERE scan_id=?`, id)
 	if err != nil {
 		return 0, err
 	}

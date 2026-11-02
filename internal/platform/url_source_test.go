@@ -4,6 +4,8 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+
+	"jsscan/internal/testtemp"
 )
 
 // The source column held two vocabularies: how a URL was discovered, and the
@@ -75,7 +77,7 @@ func TestRouteCountIsEndpointsNotRows(t *testing.T) {
 // The store writes the two columns, and the discovery-label filter reads the
 // column that holds labels.
 func TestStoreSplitsSourceOnWrite(t *testing.T) {
-	dir := t.TempDir()
+	dir := testtemp.Dir(t)
 	path := filepath.Join(dir, "scan.db")
 	s, err := OpenStore(path)
 	if err != nil {
@@ -124,7 +126,7 @@ func TestStoreSplitsSourceOnWrite(t *testing.T) {
 
 // The scope summary counts the endpoints, and keeps the row count beside it.
 func TestScopeSummaryCountsEndpointsNotRows(t *testing.T) {
-	dir := t.TempDir()
+	dir := testtemp.Dir(t)
 	path := filepath.Join(dir, "scan.db")
 	s, err := OpenStore(path)
 	if err != nil {

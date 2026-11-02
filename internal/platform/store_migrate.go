@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS scan_hosts (
   cname TEXT NOT NULL DEFAULT '',
   response_hash TEXT NOT NULL DEFAULT '',
   content_length INTEGER NOT NULL DEFAULT 0,
+  ech_adserved INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (scan_id, host)
 );
 CREATE TABLE IF NOT EXISTS scan_exclusions (
@@ -204,6 +205,47 @@ CREATE INDEX IF NOT EXISTS idx_scan_exclusions_scan_lowerhost ON scan_exclusions
 -- expression index also carries url, so COUNT(DISTINCT url) over route rows is
 -- answered from the index alone. See TestMigrateCreatesURLLowerKindIndex.
 CREATE INDEX IF NOT EXISTS idx_scan_urls_scan_lowerkind_url ON scan_urls(scan_id, lower(kind), url);
+-- Network VAPT: a LAN discovery run and its devices. These are run-scoped, not
+-- scan-scoped — they carry no scan_id on purpose, so DeleteScan's cascade and
+-- its schema-derived pin stay exactly as they were (§3.110/§3.111).
+CREATE TABLE IF NOT EXISTS net_runs (
+  id TEXT PRIMARY KEY,
+  cidr TEXT NOT NULL,
+  iface TEXT NOT NULL,
+  routed INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'queued',
+  error TEXT NOT NULL DEFAULT '',
+  host_count INTEGER NOT NULL DEFAULT 0,
+  packets_sent INTEGER NOT NULL DEFAULT 0,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  finished_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS net_hosts (
+  run_id TEXT NOT NULL,
+  ip TEXT NOT NULL,
+  mac TEXT NOT NULL DEFAULT '',
+  vendor TEXT NOT NULL DEFAULT '',
+  hostnames TEXT NOT NULL DEFAULT '',
+  os_hint TEXT NOT NULL DEFAULT '',
+  ttl INTEGER NOT NULL DEFAULT 0,
+  sources TEXT NOT NULL DEFAULT '',
+  excluded INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (run_id, ip)
+);
+CREATE TABLE IF NOT EXISTS net_ports (
+  run_id TEXT NOT NULL,
+  ip TEXT NOT NULL,
+  port INTEGER NOT NULL,
+  state TEXT NOT NULL DEFAULT 'open',
+  service TEXT NOT NULL DEFAULT '',
+  tls_subject TEXT NOT NULL DEFAULT '',
+  tls_issuer TEXT NOT NULL DEFAULT '',
+  tls_not_after TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (run_id, ip, port)
+);
+CREATE INDEX IF NOT EXISTS idx_net_hosts_run ON net_hosts(run_id);
+CREATE INDEX IF NOT EXISTS idx_net_runs_created ON net_runs(created_at DESC);
 `)
 	if err != nil {
 		return err
@@ -291,7 +333,7 @@ CREATE INDEX IF NOT EXISTS idx_scan_urls_scan_lowerkind_url ON scan_urls(scan_id
   module_id TEXT NOT NULL,
   exported_symbol TEXT NOT NULL,
   ref_url TEXT NOT NULL DEFAULT '',
-  PRIMARY KEY (scan_id, host, source_url, module_id, exported_symbol)
+  PRIMARY KEY (scan_id, host, source_url, module_id, exported_symbol, ref_url)
 )`)
 	// The original identifiers a source map names. A minified bundle calls
 	// everything a/b/c; the map's names[] is what the source called them, and
@@ -330,6 +372,18 @@ CREATE INDEX IF NOT EXISTS idx_scan_urls_scan_lowerkind_url ON scan_urls(scan_id
 	_, _ = s.db.Exec(`ALTER TABLE scan_params ADD COLUMN bound INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE scan_params ADD COLUMN value_kind TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE scan_params ADD COLUMN occurrences INTEGER NOT NULL DEFAULT 1`)
+	_, _ = s.db.Exec(`ALTER TABLE scan_hosts ADD COLUMN ech_adserved INTEGER NOT NULL DEFAULT 0`)
+	// net_runs gained routed when routed SYN mode landed; older stores need the
+	// column before the first routed run is recorded.
+	_, _ = s.db.Exec(`ALTER TABLE net_runs ADD COLUMN routed INTEGER NOT NULL DEFAULT 0`)
+	// duration_ms is the helper's own runtime, not created_at→finished_at: the
+	// difference between the two is queue time and Go-side reverse DNS.
+	_, _ = s.db.Exec(`ALTER TABLE net_runs ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0`)
+	// net_ports gained a service label when the Rust server's nmap -sV pass
+	// landed. The column is written by Rust; Go keeps the schema compatible.
+	_, _ = s.db.Exec(`ALTER TABLE net_ports ADD COLUMN service TEXT NOT NULL DEFAULT ''`)
+	// The recon-first flow lets the operator mark devices out of scope.
+	_, _ = s.db.Exec(`ALTER TABLE net_hosts ADD COLUMN excluded INTEGER NOT NULL DEFAULT 0`)
 
 	// Create scan_params table if it doesn't exist (handled by CREATE TABLE IF NOT EXISTS above)
 	// but add index if table was created
@@ -340,6 +394,11 @@ CREATE INDEX IF NOT EXISTS idx_scan_urls_scan_lowerkind_url ON scan_urls(scan_id
 	// second endpoint's parameter was silently dropped. The key must carry the
 	// endpoint; SQLite cannot alter a primary key, so the table is rebuilt once.
 	if err := s.migrateParamsPrimaryKey(); err != nil {
+		return err
+	}
+	// The binding table's key gains ref_url so two importers of one symbol are
+	// two rows. The table had no writer before this batch.
+	if err := s.migrateModuleExportsPK(); err != nil {
 		return err
 	}
 	if err := s.migrateURLRows(); err != nil {
@@ -417,6 +476,67 @@ func (s *Store) paramsPKHasEndpoint() bool {
 		}
 	}
 	// No endpoint column (or no table): the CREATE/ALTER path owns it.
+	return true
+}
+
+// migrateModuleExportsPK rebuilds scan_module_exports so its primary key
+// includes ref_url, the importer. Without it two importers of the same symbol
+// collapsed to one row and the use-site half of the binding was lost. The
+// table had no writer before this batch, so the rebuild copies nothing on a
+// live store; the copy keeps any rows a newer run wrote.
+func (s *Store) migrateModuleExportsPK() error {
+	if s.moduleExportsPKHasRef() {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`CREATE TABLE scan_module_exports_new (
+  scan_id TEXT NOT NULL,
+  host TEXT NOT NULL,
+  source_url TEXT NOT NULL,
+  module_id TEXT NOT NULL,
+  exported_symbol TEXT NOT NULL,
+  ref_url TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (scan_id, host, source_url, module_id, exported_symbol, ref_url)
+)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO scan_module_exports_new
+  (scan_id, host, source_url, module_id, exported_symbol, ref_url)
+  SELECT scan_id, host, source_url, module_id, exported_symbol, ref_url FROM scan_module_exports`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DROP TABLE scan_module_exports`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`ALTER TABLE scan_module_exports_new RENAME TO scan_module_exports`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// moduleExportsPKHasRef reports whether ref_url is part of the primary key. A
+// read failure answers true: a migration must not run on a guess.
+func (s *Store) moduleExportsPKHasRef() bool {
+	rows, err := s.db.Query(`PRAGMA table_info(scan_module_exports)`)
+	if err != nil {
+		return true
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, typ string
+		var dflt any
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			return true
+		}
+		if name == "ref_url" {
+			return pk > 0
+		}
+	}
 	return true
 }
 

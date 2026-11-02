@@ -2,6 +2,7 @@ package secrets
 
 import (
 	"regexp"
+	"strings"
 )
 
 // The keyword-anchored batch (2026-10-22). These families have no shape of
@@ -126,6 +127,158 @@ var keywordPatterns = []pattern{
 		description: "Algolia admin API key (the search-only key is public by design)",
 		validator:   validAlgoliaKey,
 	},
+	{
+		// PagerDuty's REST API token: twenty characters, alphanumerics plus
+		// `_`/`-`, next to the provider's name. No prefix identifies it.
+		regex:       regexp.MustCompile(`(?i)pagerduty(?:[_-]?(?:rest|api))?(?:[_-]?(?:token|key))?["']?\s*[:=]\s*["']?([A-Za-z0-9_-]{16,64})["']?`),
+		typeName:    "pagerduty_token",
+		severity:    "high",
+		description: "PagerDuty REST API token",
+		validator:   validPagerDutyToken,
+	},
+	{
+		// CircleCI's personal API token: forty hex characters, next to the
+		// provider's name. Forty hex alone is a hash as often as a token, so
+		// the keyword is the discriminator.
+		regex:       regexp.MustCompile(`(?i)circleci(?:[_-]?(?:api))?(?:[_-]?(?:token|key))?["']?\s*[:=]\s*["']?([0-9a-fA-F]{40,64})["']?`),
+		typeName:    "circleci_token",
+		severity:    "high",
+		description: "CircleCI personal API token",
+		validator:   validCircleCIToken,
+	},
+	{
+		// DeepSeek has no public prefix shape; the provider's name next to a
+		// 30+ character value is the discriminator (research 17).
+		regex:       regexp.MustCompile(`(?i)deepseek(?:[_-]?(?:api))?(?:[_-]?(?:key|token))?["']?\s*[:=]\s*["']?([A-Za-z0-9_\-]{30,64})["']?`),
+		typeName:    "deepseek_api_key",
+		severity:    "high",
+		description: "DeepSeek API key",
+		validator:   validDeepSeekKey,
+	},
+	{
+		// Cohere's key is forty alphanumerics; the keyword is the only shape.
+		regex:       regexp.MustCompile(`(?i)cohere(?:[_-]?(?:api))?(?:[_-]?(?:key|token))?["']?\s*[:=]\s*["']?([A-Za-z0-9]{40,64})["']?`),
+		typeName:    "cohere_api_key",
+		severity:    "high",
+		description: "Cohere API key",
+		validator:   validCohereKey,
+	},
+	{
+		// Vercel has no public prefix shape; the name next to the value is the
+		// discriminator. A project id (prj_…) is not a secret and is rejected.
+		regex:       regexp.MustCompile(`(?i)vercel(?:[_-]?(?:api|access))?(?:[_-]?(?:key|token))?["']?\s*[:=]\s*["']?([A-Za-z0-9]{20,64})["']?`),
+		typeName:    "vercel_api_token",
+		severity:    "high",
+		description: "Vercel access token",
+		validator:   validVercelToken,
+	},
+	{
+		// Mistral's key is 32 alphanumerics; the keyword is the only shape.
+		regex:       regexp.MustCompile(`(?i)mistral(?:[_-]?(?:api))?(?:[_-]?(?:key|token))?["']?\s*[:=]\s*["']?([A-Za-z0-9]{32,64})["']?`),
+		typeName:    "mistral_api_key",
+		severity:    "high",
+		description: "Mistral API key",
+		validator:   validMistralKey,
+	},
+	{
+		// Okta's API token: 00 plus forty base64url-safe characters, next to the
+		// provider's name (the gitleaks shape). The org domain is not in the
+		// value; the context facet supplies it.
+		regex:       regexp.MustCompile(`(?i)okta(?:[_-]?(?:api))?(?:[_-]?(?:token|key))?["']?\s*[:=]\s*["']?(00[A-Za-z0-9_=\-]{40})["']?`),
+		typeName:    "okta_api_token",
+		severity:    "high",
+		description: "Okta API token (SSWS)",
+		validator:   validOktaToken,
+	},
+	{
+		// Netlify's access token: 40–46 lowercase alphanumerics plus = _ -,
+		// next to the provider's name (the gitleaks shape).
+		regex:       regexp.MustCompile(`(?i)netlify(?:[_-]?(?:api))?(?:[_-]?(?:token|key))?["']?\s*[:=]\s*["']?([a-z0-9=_\-]{40,46})["']?`),
+		typeName:    "netlify_access_token",
+		severity:    "high",
+		description: "Netlify access token",
+		validator:   validNetlifyToken,
+	},
+}
+
+// validPagerDutyToken checks the provider's own length: twenty characters,
+// alphanumerics plus the two separators its keys use.
+func validPagerDutyToken(v string) bool {
+	if len(v) != 20 {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// validCircleCIToken checks the forty hex characters.
+func validCircleCIToken(v string) bool {
+	return len(v) == 40 && isHexOnly(v)
+}
+
+// validDeepSeekKey keeps DeepSeek's 30+ character value and its alphabet.
+func validDeepSeekKey(v string) bool {
+	if len(v) < 30 || len(v) > 64 {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// validCohereKey keeps the forty alphanumerics.
+func validCohereKey(v string) bool {
+	return len(v) == 40 && isAlphanumeric(v)
+}
+
+// validVercelToken keeps the value length and rejects a project id.
+func validVercelToken(v string) bool {
+	if len(v) < 20 || len(v) > 64 || strings.HasPrefix(v, "prj_") {
+		return false
+	}
+	return isAlphanumeric(v)
+}
+
+// validMistralKey keeps the 32 alphanumerics.
+func validMistralKey(v string) bool {
+	return len(v) == 32 && isAlphanumeric(v)
+}
+
+// validNetlifyToken keeps the 40–46 lowercase alphabet from the gitleaks shape.
+func validNetlifyToken(v string) bool {
+	if len(v) < 40 || len(v) > 46 {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'z') && c != '=' && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// validOktaToken keeps the 00 prefix and the 40 base64url-safe characters.
+func validOktaToken(v string) bool {
+	if len(v) != 42 || !strings.HasPrefix(v, "00") {
+		return false
+	}
+	for i := 2; i < len(v); i++ {
+		c := v[i]
+		if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && c != '_' && c != '=' && c != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 // validApolloKey checks the provider's own length: 22 alphanumerics.

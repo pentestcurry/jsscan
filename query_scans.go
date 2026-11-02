@@ -6,7 +6,7 @@ import (
 )
 
 func main() {
-	store, err := platform.OpenStore("/mnt/d/JS_SCANNER/data/scans.db")
+	store, err := platform.OpenStore("/mnt/d/JS_SCANNER/JS_SCANNER/data/scans.db")
 	if err != nil {
 		fmt.Printf("Error: %v\n", err)
 		return

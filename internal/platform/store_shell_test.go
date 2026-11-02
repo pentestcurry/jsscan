@@ -50,9 +50,21 @@ func TestGetScanShellDropsDataRows(t *testing.T) {
 	if shell.Params != nil {
 		t.Fatalf("shell carries %d param rows; must be nil", len(shell.Params))
 	}
-	// The page-level detail the tabs render from must survive the trim.
-	if len(shell.Hosts) != 1 || len(shell.Names) != 1 {
-		t.Fatalf("shell lost page-level data: hosts=%d names=%d", len(shell.Hosts), len(shell.Names))
+	// §3.106: the shell drops the hosts and names arrays too — they were 7.5 MB
+	// of every scan-open and SSE refresh on the reference estate — and carries
+	// the count-level view instead. The tabs fetch the rows through /hosts and
+	// /names; the row-iterating reads keep filling the arrays.
+	if shell.Hosts != nil || shell.Names != nil {
+		t.Fatalf("shell carries hosts=%d names=%d; both must be nil", len(shell.Hosts), len(shell.Names))
+	}
+	if shell.NameCount != 1 {
+		t.Fatalf("shell name_count = %d, want 1", shell.NameCount)
+	}
+	if shell.HostSummary == nil || shell.HostSummary.Total != 1 || shell.HostSummary.AliveInScope != 1 || shell.HostSummary.ByStatus["alive"] != 1 {
+		t.Fatalf("shell host summary = %+v, want total=1 alive_in_scope=1", shell.HostSummary)
+	}
+	if shell.Scope == nil || shell.Scope.AliveInScope != 1 {
+		t.Fatalf("shell scope = %+v, want alive_in_scope=1", shell.Scope)
 	}
 	if shell.Crawl == nil || shell.Crawl.Mode != "max" {
 		t.Fatalf("shell lost the crawl summary: %+v", shell.Crawl)
@@ -75,6 +87,9 @@ func TestGetScanShellDropsDataRows(t *testing.T) {
 	}
 	if len(full.Secrets) != 2 || len(full.Params) != 1 {
 		t.Fatalf("GetScan must keep filling rows: secrets=%d params=%d", len(full.Secrets), len(full.Params))
+	}
+	if len(full.Hosts) != 1 || len(full.Names) != 1 {
+		t.Fatalf("GetScan must keep filling hosts/names: %d/%d", len(full.Hosts), len(full.Names))
 	}
 	summary, err := st.GetScanSummary("scan1")
 	if err != nil {

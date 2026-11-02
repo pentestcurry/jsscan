@@ -50,3 +50,32 @@ func (s *Store) SourceNames(id, sourceURL string) ([]string, error) {
 	}
 	return out, rows.Err()
 }
+
+// SourceNameRow is one persisted identifier with the map it came from.
+type SourceNameRow struct {
+	Host      string `json:"host"`
+	SourceURL string `json:"source_url"`
+	Name      string `json:"name"`
+}
+
+// SourceNamesAll is the scan-wide read the dashboard's source-maps section
+// needs: every name, with its map, ordered by map then name so a response is
+// stable and the handler can group without a second query. The table is capped
+// at insert time (5,000 rows per scan), so this cannot grow unbounded.
+func (s *Store) SourceNamesAll(id string) ([]SourceNameRow, error) {
+	rows, err := s.db.Query(`SELECT host, source_url, name FROM scan_source_names
+WHERE scan_id=? ORDER BY source_url, name`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SourceNameRow
+	for rows.Next() {
+		var r SourceNameRow
+		if err := rows.Scan(&r.Host, &r.SourceURL, &r.Name); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}

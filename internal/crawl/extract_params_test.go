@@ -124,14 +124,28 @@ func TestExtractPathParamsRouteTemplates(t *testing.T) {
 	js := []byte(`router.get("/users/:id/orders/{oid}", handler);
 	const p = "/users/{id}/orders/{oid}";`)
 	params := extractPathParams(string(js), "https://example.com/routes.js")
+	// The key includes the endpoint, so the same name in two templates is two
+	// rows. Select the declared template's rows rather than the last one seen.
 	byName := map[string]ParamRecord{}
 	for _, p := range params {
-		byName[p.Name] = p
+		if p.Endpoint == "/users/:id/orders/{oid}" {
+			byName[p.Name] = p
+		}
 	}
-	if p, ok := byName["id"]; ok && p.Endpoint != "/users/:id/orders/{oid}" {
-		t.Errorf("path param id endpoint %q, want the route template", p.Endpoint)
+	if p, ok := byName["id"]; !ok || p.Endpoint != "/users/:id/orders/{oid}" {
+		t.Errorf("path param id endpoint %q, want the declared route template", p.Endpoint)
 	}
-	if p, ok := byName["oid"]; ok && p.Method != "GET" {
+	if p, ok := byName["oid"]; !ok || p.Method != "GET" {
 		t.Errorf("path param method %q, want GET (router.get declares the template)", p.Method)
+	}
+	// The undeclared `{id}` template is still kept as its own fact.
+	undeclared := false
+	for _, p := range params {
+		if p.Name == "id" && p.Endpoint == "/users/{id}/orders/{oid}" {
+			undeclared = true
+		}
+	}
+	if !undeclared {
+		t.Errorf("the second template's id row was lost: %+v", params)
 	}
 }

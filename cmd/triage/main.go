@@ -8,6 +8,13 @@
 //	triage --db copy.db correlate [--limit n]
 //	                        Layer 1B read-only report (estate-wide): bound
 //	                        endpoints, blast radius, orphan audit, sinks.
+//	triage --db copy.db dossier [--type t] [--samples n]
+//	                        §3.107 per-type field report: rows, distinct values,
+//	                        verified split, policy funnel — and with --type, a
+//	                        verbatim sample to label (read-only).
+//	triage record --type t --value v --label true|false [--category c] [--context x] [--bench csv]
+//	                        §3.107 append one labelled field row to the
+//	                        self-bench corpus (no --db needed).
 //
 // The migration runs on open (platform.OpenStore), so the columns exist on any
 // store copy — including the bench copy in /tmp. Network stays off in every
@@ -21,6 +28,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -42,11 +50,46 @@ type benchRow struct {
 }
 
 func main() {
-	dbPath := flag.String("db", "", "path to a sqlite store COPY (required)")
+	dbPath := flag.String("db", "", "path to a sqlite store COPY (required except for record)")
 	scanID := flag.String("scan", "", "introspect: restrict to one scan id")
 	limit := flag.Int("limit", 60, "correlate: report row limit")
+	dType := flag.String("type", "", "dossier: one detector type (with --samples, dumps verbatim rows); record: the detector type")
+	samples := flag.Int("samples", 5, "dossier --type: how many verbatim sample rows to dump")
+	bench := flag.String("bench", "internal/secrets/testdata/bench_self.csv", "record: path to the self-bench corpus")
+	label := flag.String("label", "", "record: true | false — whether the value is a real credential")
+	category := flag.String("category", "", "record: corpus category (e.g. field_slack_token_fp)")
+	benchCtx := flag.String("context", "plain", "record: corpus context column")
+	value := flag.String("value", "", "record: the verbatim value to record")
 	flag.CommandLine.Usage = func() { fmt.Fprintln(os.Stderr, usage) }
 	flag.Parse()
+
+	if flag.NArg() < 1 {
+		fail("missing subcommand (status | introspect | correlate | dossier | record)")
+	}
+
+	// record touches no store — it only appends to the corpus.
+	if flag.Arg(0) == "record" {
+		if *dType == "" || *value == "" || *label == "" {
+			fail("record needs --type, --value and --label true|false")
+		}
+		cat := *category
+		if cat == "" {
+			cat = "field_" + *dType
+		}
+		lab, err := strconv.ParseBool(*label)
+		if err != nil {
+			fail("--label must be true or false")
+		}
+		appended, err := appendBenchRow(*bench, lab, cat, *benchCtx, *value)
+		if err != nil {
+			fail("record: %v", err)
+		}
+		if appended {
+			fmt.Printf("recorded %s=%s in %s\nre-run TestSelfBenchCorpus — the corpus floors still apply\n", *dType, short(*value, 40), *bench)
+		}
+		return
+	}
+
 	if *dbPath == "" {
 		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)
@@ -57,9 +100,6 @@ func main() {
 	}
 	defer func() { _ = st.Close() }()
 
-	if flag.NArg() < 1 {
-		fail("missing subcommand (status | introspect | correlate)")
-	}
 	switch flag.Arg(0) {
 	case "status":
 		st0, err := correlate.Funnel(st.DB())
@@ -72,12 +112,17 @@ func main() {
 		runIntrospect(st.DB(), *scanID)
 	case "correlate":
 		runCorrelate(st.DB(), *limit)
+	case "dossier":
+		for _, line := range runDossier(st.DB(), *dType, *samples) {
+			fmt.Println(line)
+		}
 	default:
 		fail("unknown subcommand %q", flag.Arg(0))
 	}
 }
 
-const usage = `usage: triage --db <sqlite-copy> <status|introspect|correlate> [--scan id] [--limit n]`
+const usage = `usage: triage --db <sqlite-copy> <status|introspect|correlate|dossier> [--scan id] [--limit n] [--type t] [--samples n]
+       triage record --type t --value v --label true|false [--category c] [--context x] [--bench csv]`
 
 func fail(f string, a ...any) {
 	fmt.Fprintf(os.Stderr, f+"\n", a...)

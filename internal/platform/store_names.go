@@ -97,7 +97,7 @@ func dedupeSources(srcs []string) []string {
 // more work than reading four counters warrants.
 func (s *Store) EnumSummary(id string) (*EnumSummary, error) {
 	var raw string
-	if err := s.db.QueryRow(`SELECT enum_json FROM scans WHERE id=?`, id).Scan(&raw); err != nil {
+	if err := s.readDB().QueryRow(`SELECT enum_json FROM scans WHERE id=?`, id).Scan(&raw); err != nil {
 		return nil, err
 	}
 	if raw == "" || raw == "{}" {
@@ -118,7 +118,7 @@ func (s *Store) UpdateEnumSummary(id string, summary EnumSummary) error {
 }
 
 func (s *Store) loadNames(ctx context.Context, id string) ([]NameRow, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT name, sources_json FROM scan_names WHERE scan_id=? ORDER BY name`, id)
+	rows, err := s.readDB().QueryContext(ctx, `SELECT name, sources_json FROM scan_names WHERE scan_id=? ORDER BY name`, id)
 	if err != nil {
 		return nil, err
 	}

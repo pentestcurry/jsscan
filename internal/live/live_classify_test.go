@@ -119,7 +119,7 @@ func TestResolvingProviderTargetWith403IsNotTakeover(t *testing.T) {
 		addrs:  map[string][]string{"d999.cloudfront.net": {"127.0.0.1"}},
 		cnames: map[string]string{"live.example": "d999.cloudfront.net"},
 	}
-	provider, claimable, vulnerable := CheckTakeover(context.Background(), "d999.cloudfront.net", "Forbidden", 403, r)
+	provider, claimable, vulnerable := CheckTakeover(context.Background(), "d999.cloudfront.net", "Forbidden", 403, r, nil)
 	if vulnerable {
 		t.Errorf("live provider target flagged as takeover: provider=%q claimable=%v", provider, claimable)
 	}
@@ -131,7 +131,7 @@ func TestResolvingProviderTargetWith403IsNotTakeover(t *testing.T) {
 func TestResolvingCloudFrontOriginErrorIsNotTakeover(t *testing.T) {
 	r := cnameFake{addrs: map[string][]string{"d999.cloudfront.net": {"127.0.0.1"}}}
 
-	provider, claimable, vulnerable := CheckTakeover(context.Background(), "d999.cloudfront.net", "The request could not be satisfied", 502, r)
+	provider, claimable, vulnerable := CheckTakeover(context.Background(), "d999.cloudfront.net", "The request could not be satisfied", 502, r, nil)
 	if vulnerable {
 		t.Errorf("live distribution flagged as a takeover: provider=%q claimable=%v", provider, claimable)
 	}
@@ -142,7 +142,7 @@ func TestResolvingCloudFrontOriginErrorIsNotTakeover(t *testing.T) {
 
 // A transient resolver error must never be read as a dangling record.
 func TestTransientResolverErrorIsNotNXDOMAIN(t *testing.T) {
-	_, confirmed := cnameTargetState(context.Background(), errResolver{}, "flaky.example")
+	_, confirmed := cnameTargetState(context.Background(), errResolver{}, "flaky.example", nil)
 	if confirmed {
 		t.Errorf("timeout must not count as confirmed NXDOMAIN")
 	}

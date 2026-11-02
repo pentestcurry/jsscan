@@ -65,6 +65,16 @@ func CollectWayback(ctx context.Context, hc *http.Client, hosts []string, opts W
 	return res
 }
 
+// waybackMimetypeDetail renders the CDX mimetype as detail text, or "" when the
+// archive did not report one.
+func waybackMimetypeDetail(mt string) string {
+	mt = strings.TrimSpace(mt)
+	if mt == "" {
+		return ""
+	}
+	return "mimetype: " + mt
+}
+
 func collectWaybackHost(ctx context.Context, hc *http.Client, host string, opts WaybackOptions) ([]Row, []string) {
 	q := url.Values{}
 	q.Set("url", host+"/*")
@@ -161,8 +171,11 @@ func collectWaybackHost(ctx context.Context, hc *http.Client, host string, opts 
 			URL:        original,
 			Path:       path,
 			StatusCode: statusCode,
-			Title:      get("mimetype"),
-			FetchedAt:  now,
+			// The CDX mimetype is metadata, not a page title. Title stays empty
+			// (a Wayback row has no fetched document) and the mimetype travels in
+			// Note, which the Evidence table renders beside it.
+			Note:      waybackMimetypeDetail(get("mimetype")),
+			FetchedAt: now,
 		})
 	}
 	return rows, nil

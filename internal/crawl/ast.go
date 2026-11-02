@@ -318,12 +318,16 @@ func paramsFromAST(f *jsFile, sourceURL string) ([]ParamRecord, []ParamRecord, [
 	// The rows the tree could not bind. Only when the file produced no bound
 	// query at all: this pass reads every `?name=` in the bundle, and minified
 	// one-letter variables made it the top of the parameter list (r, e, t, n).
-	// A one-character name is never a query parameter here.
+	// A one-character name is dropped only when its value is a concatenation
+	// (`"?r="+e`); `?q=dsf` is a real query parameter and stays.
 	if len(queryParams) == 0 {
-		for _, m := range queryKeyRe.FindAllStringSubmatch(string(f.body), -1) {
-			if len(m[1]) >= 2 {
-				addQuery(m[1], "", "")
+		text := string(f.body)
+		for _, m := range queryKeyRe.FindAllStringSubmatchIndex(text, -1) {
+			name := text[m[2]:m[3]]
+			if len(name) == 1 && queryValueIsConcatenation(text, m[1]) {
+				continue
 			}
+			addQuery(name, "", "")
 		}
 	}
 

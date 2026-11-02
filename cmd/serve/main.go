@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"jsscan/internal/module"
 	"jsscan/internal/platform"
 )
 
@@ -25,9 +26,10 @@ func main() {
 	piBin := flag.String("pi-bin", "", "Pi executable (default: .pi-runtime/node_modules/.bin/pi in the repo, else pi from PATH)")
 	piModel := flag.String("pi-model", "", "optional model passed to Pi as --model")
 	piLog := flag.String("pi-log", "", "Pi RPC log file (default <data>/pi-agent.log)")
+	brand := flag.String("brand", defaultBrand, "platform name shown in the dashboard shell (each tool keeps its own name)")
 	flag.Parse()
 
-	if err := run(*addr, *dataDir, *policy, piOptions{
+	if err := run(*addr, *dataDir, *policy, *brand, piOptions{
 		Autostart:  *piAutostart,
 		AutoPolicy: *piAutoPolicy,
 		Bin:        *piBin,
@@ -39,7 +41,7 @@ func main() {
 	}
 }
 
-func run(addr, dataDir, policyPath string, pi piOptions) error {
+func run(addr, dataDir, policyPath, brand string, pi piOptions) error {
 	if !isLoopbackListenAddr(addr) {
 		return fmt.Errorf("server only accepts loopback listen addresses; remote access is disabled")
 	}
@@ -94,6 +96,7 @@ func run(addr, dataDir, policyPath string, pi piOptions) error {
 		vdpDir:     vdpDir,
 		vdpHTTP:    vdpHTTP,
 		policyPath: policyPath,
+		brand:      brand,
 	}
 
 	mux := http.NewServeMux()
@@ -151,7 +154,7 @@ func run(addr, dataDir, policyPath string, pi piOptions) error {
 		log.Printf("Pi supervisor: autostart on (bin %s, auto-policy %v, log %s)", sup.bin, pi.AutoPolicy, logPath)
 	}
 
-	log.Printf("JS Scanner dashboard → http://%s", addr)
+	log.Printf("%s dashboard → http://%s", brand, addr)
 	err = httpSrv.Serve(ln)
 	if err == http.ErrServerClosed {
 		return nil
@@ -176,8 +179,18 @@ type server struct {
 	// guard stops two browser clicks from running the same Wayback pass twice.
 	evidenceMu      sync.Mutex
 	evidenceRunning map[string]bool
+	// Network discovery is one-run-per-network: two sweeps of the same CIDR at
+	// once would double the packet rate the operator asked for.
+	netMu      sync.Mutex
+	netRunning map[string]bool
 	// pi is the supervised Pi session, when the dashboard keeps one alive.
 	// The model switch restarts it, because a session holds its model from
 	// the moment it starts.
 	pi *piSupervisor
+	// brand is the platform name the shell displays (--brand). Modules keep
+	// their own names; this is only what the platform calls itself.
+	brand string
+	// registry is the mounted tool list, built once by routes and read by
+	// GET /api/modules.
+	registry *module.Registry
 }

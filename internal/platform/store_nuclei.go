@@ -37,7 +37,7 @@ func (s *Store) SaveNuclei(id string, summary NucleiSummary, results []NucleiRes
 }
 
 func (s *Store) loadNuclei(ctx context.Context, id string) ([]NucleiResultRow, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readDB().QueryContext(ctx, `
 SELECT template_id, template, type, host, matched_at, matcher_name, extractor_results_json, ip, timestamp, curl_command, severity, tags_json, reference_json, description
 FROM scan_nuclei WHERE scan_id=? ORDER BY severity DESC, template_id`, id)
 	if err != nil {

@@ -44,6 +44,7 @@ const (
 	KindRedirect    = "redirect"
 	KindCORS        = "cors"
 	KindCache       = "cache"
+	KindMiddleware  = "middleware_bypass"
 	KindLeak        = "leak"
 	KindOpenAPI     = "openapi"
 	KindGraphQL     = "graphql"
@@ -120,7 +121,7 @@ func Score(f []Finding) {
 	for i := range f {
 		s := baseScore(f[i].Severity)
 		switch f[i].Kind {
-		case KindRedirect, KindLeak:
+		case KindRedirect, KindLeak, KindMiddleware:
 			s += 15
 		case KindReflect:
 			// B.1 rates an HTML-context reflection high; that is the confirmable one.
@@ -372,7 +373,15 @@ func numericClaim(v any) (int64, bool) {
 // --- Passive: JavaScript ------------------------------------------------------
 
 var (
-	domSinkRe     = regexp.MustCompile(`(?i)(innerHTML|outerHTML|document\.write|dangerouslySetInnerHTML|insertAdjacentHTML|eval\s*\(|new\s+Function)`)
+	domSinkRe = regexp.MustCompile(`(?i)(innerHTML|outerHTML|document\.write|dangerouslySetInnerHTML|insertAdjacentHTML|eval\s*\(|new\s+Function)`)
+	// The three classes below close the static gaps the first detector had:
+	// jQuery's markup inserters (a string argument is parsed as HTML), attribute
+	// writers (a dynamic value can become an event handler or URL), and
+	// navigation sinks (a dynamic value can become javascript:/data:). Each is
+	// its own pattern so one noisy class cannot spend the primary sink cap.
+	jquerySinkRe  = regexp.MustCompile(`(?i)\.(html|append|prepend|after|before|replaceWith|wrap)\s*\(`)
+	attrSinkRe    = regexp.MustCompile(`(?i)(setAttribute|setAttributeNS|\.attr)\s*\(`)
+	navSinkRe     = regexp.MustCompile(`(?i)(location\s*\.\s*(href|assign|replace)\s*[=(]|window\s*\.\s*location\s*=|document\s*\.\s*location\s*=|window\s*\.\s*open\s*\(|srcdoc\s*=)`)
 	postMessageRe = regexp.MustCompile(`addEventListener\s*\(\s*["']message["']`)
 	mergeCallRe   = regexp.MustCompile(`(?i)\b(merge|extend|defaults|assign)[A-Za-z]*\s*\(`)
 	// runtimeContextRe matches bundler runtime/HMR plumbing — webpack's hot-update
@@ -434,17 +443,29 @@ func AnalyzeJS(sourceURL, body string) []Finding {
 	host := hostOf(sourceURL)
 	var out []Finding
 
-	for _, loc := range domSinkRe.FindAllStringIndex(body, maxDOMSinksPerBody) {
+	addSink := func(loc []int, detail string) {
 		f := Finding{
 			Kind: KindDOMSink, Severity: SevLow, Host: host, URL: sourceURL,
 			Evidence: lineAt(body, loc[0]),
-			Detail:   "Sink that turns data into markup or code; whether it is reachable is not established here.",
+			Detail:   detail,
 		}
 		if runtimeContextAt(body, loc[0]) {
 			f.Severity = SevInfo
 			f.Detail += runtimeContextNote
 		}
 		out = append(out, f)
+	}
+	for _, loc := range domSinkRe.FindAllStringIndex(body, maxDOMSinksPerBody) {
+		addSink(loc, "Sink that turns data into markup or code; whether it is reachable is not established here.")
+	}
+	for _, loc := range jquerySinkRe.FindAllStringIndex(body, 10) {
+		addSink(loc, "jQuery markup sink: a string argument is parsed as HTML or inserted into the DOM.")
+	}
+	for _, loc := range attrSinkRe.FindAllStringIndex(body, 10) {
+		addSink(loc, "Attribute sink: a dynamic value can become an event handler or a URL attribute.")
+	}
+	for _, loc := range navSinkRe.FindAllStringIndex(body, 10) {
+		addSink(loc, "Navigation sink: a dynamic value can send the browser to a javascript:/data: URL.")
 	}
 
 	for _, loc := range postMessageRe.FindAllStringIndex(body, 8) {
@@ -1035,6 +1056,46 @@ func ConfirmRedirect(c *http.Client, rawURL, param, canary string) []Finding {
 		Evidence: "Location: " + loc,
 		Detail:   "Destination parameter redirects to an arbitrary host; not followed.",
 	}}
+}
+
+// ConfirmMiddlewareBypass probes one stored route twice with GET: first as the
+// route answers normally, then with the CVE-2025-29927 internal header. A route
+// that is walled (401/403) without the header and answers 2xx with it is the
+// bypass shape. A route that is already 2xx proves nothing, and a header that
+// changes nothing is not reported. The header value is the documented default;
+// the version-specific longer forms are not guessed at.
+func ConfirmMiddlewareBypass(c *http.Client, rawURL string) []Finding {
+	base, ok := middlewareStatus(c, rawURL, "")
+	if !ok || (base != http.StatusUnauthorized && base != http.StatusForbidden) {
+		return nil
+	}
+	withHeader, ok := middlewareStatus(c, rawURL, "middleware")
+	if !ok || withHeader < 200 || withHeader >= 300 {
+		return nil
+	}
+	return []Finding{{
+		Kind: KindMiddleware, Severity: SevHigh, Host: hostOf(rawURL), URL: rawURL,
+		Evidence: fmt.Sprintf("x-middleware-subrequest: middleware changed %d to %d", base, withHeader),
+		Detail:   "The Next.js middleware header turned a refused route into a success; middleware authorization does not cover this route. GET only, no payload.",
+	}}
+}
+
+func middlewareStatus(c *http.Client, rawURL, headerValue string) (int, bool) {
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		return 0, false
+	}
+	req.Header.Set("User-Agent", UserAgentForHost(hostOf(rawURL)))
+	if headerValue != "" {
+		req.Header.Set("x-middleware-subrequest", headerValue)
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		return 0, false
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	return resp.StatusCode, true
 }
 
 // ConfirmCORS sends one GET with a foreign Origin and reads what the server says about

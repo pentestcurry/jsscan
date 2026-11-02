@@ -28,11 +28,16 @@ func TestNoCgoUnboundQueryPassIsGated(t *testing.T) {
 	for _, p := range unbound {
 		got[p.Name] = true
 	}
-	if !got["filter"] {
-		t.Errorf("a context-less name was dropped although nothing was bound: %v", got)
+	if !got["filter"] || !got["r"] {
+		t.Errorf("literal one-character query names are real parameters: %v", got)
 	}
-	if got["r"] {
-		t.Errorf("a one-character name became a parameter: %v", got)
+	// The noise is a one-character name whose value is a concatenation.
+	concat, _, _ := paramsFromAST(newJSFile([]byte(`const u = "?r="+e;`)),
+		"https://app.example.com/app.js")
+	for _, p := range concat {
+		if p.Name == "r" {
+			t.Errorf("a concatenated one-character name became a parameter: %+v", concat)
+		}
 	}
 }
 

@@ -108,13 +108,15 @@ func paramsFromAST(f *jsFile, sourceURL string) ([]ParamRecord, []ParamRecord, [
 	// Keys outside any recognised call keep the context-less row — but only when
 	// the file produced no bound query at all. This pass reads every `?name=` in
 	// the bundle, and minified one-letter variables made it the top of the
-	// parameter list (r, e, t, n). A one-character name is never a query
-	// parameter here.
+	// parameter list (r, e, t, n). A one-character name is dropped only when its
+	// value is a concatenation (`"?r="+e`); `?q=dsf` is real and stays.
 	if len(queryParams) == 0 {
-		for _, m := range queryKeyRe.FindAllStringSubmatch(bodyStr, -1) {
-			if len(m[1]) >= 2 {
-				addQuery(m[1], "", "")
+		for _, m := range queryKeyRe.FindAllStringSubmatchIndex(bodyStr, -1) {
+			name := bodyStr[m[2]:m[3]]
+			if len(name) == 1 && queryValueIsConcatenation(bodyStr, m[1]) {
+				continue
 			}
+			addQuery(name, "", "")
 		}
 	}
 

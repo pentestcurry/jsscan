@@ -25,7 +25,7 @@ func TestByteBudgetChargesBytesReadNotRequestsMade(t *testing.T) {
 	budget := &byteBudget{limit: 4 << 20}
 	const requests = 100
 	for i := 0; i < requests; i++ {
-		if _, _, _, _, ok := fetch(context.Background(), srv.Client(), srv.URL, budget); !ok {
+		if _, _, _, _, ok, _ := fetch(context.Background(), srv.Client(), srv.URL, budget); !ok {
 			t.Fatalf("fetch %d of %d refused: used=%d limit=%d, after only %d KiB of bodies read",
 				i+1, requests, budget.used.Load(), budget.limit, (i*bodySize)/1024)
 		}

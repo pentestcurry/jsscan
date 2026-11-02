@@ -31,6 +31,11 @@ type Candidate struct {
 	// AWS signs a request with the access key *and* the secret access key, so an access
 	// key ID on its own is unverifiable. Empty means "no pair available".
 	Secret string
+	// Context carries the context keys a check needs but the value does not encode:
+	// the Algolia application id, the Shopify shop host, and the token_meta_json
+	// claims (org, tenant, account id, …). A check that requires one reports
+	// "context missing: <key>" rather than probing a guessed endpoint.
+	Context map[string]string
 }
 
 // Verdict is the outcome of one active check. Verified=false includes both
@@ -55,6 +60,22 @@ var verifiableTypes = map[string]bool{
 	// AWS is verifiable only as a pair: the verifier signs GetCallerIdentity with the
 	// access key id and the co-located secret access key.
 	"aws_access_key_id": true,
+	// Algolia is verifiable only with its application id, which the value does
+	// not encode; the context facet supplies it.
+	"algolia_admin_key": true,
+	// The provider batch (2026-10-23): one read-only identity GET each.
+	"pagerduty_token":               true,
+	"posthog_api_key":               true,
+	"circleci_token":                true,
+	"grafana_service_account_token": true,
+	// The E1 AI-provider batch: DeepSeek and Vercel have a balance/user read;
+	// the Hugging Face organization token shares the whoami endpoint.
+	"deepseek_api_key":      true,
+	"vercel_api_token":      true,
+	"huggingface_org_token": true,
+	// Okta is verifiable only against the org domain the bundle names.
+	"okta_api_token":       true,
+	"netlify_access_token": true,
 	// Provider keys with a read-only "who am I" endpoint of their own.
 	"twilio_api_key":       true,
 	"openai_api_key":       true,
@@ -146,7 +167,9 @@ var (
 	openAIModelsURL    = "https://api.openai.com/v1/models"
 	anthropicModelsURL = "https://api.anthropic.com/v1/models"
 	sendgridProfileURL = "https://api.sendgrid.com/v3/user/profile"
-	npmWhoamiURL       = "https://registry.npmjs.org/-/whoami"
+	// npm documents /-/npm/v1/user for authenticated callers; its measured
+	// unauthenticated answer is a 401 with an empty body (research note 26).
+	npmUserURL = "https://registry.npmjs.org/-/npm/v1/user"
 	// twilioAccountsURLPrefix has the credential's SID appended, with .json.
 	twilioAccountsURLPrefix = "https://api.twilio.com/2010-04-01/Accounts/"
 
@@ -176,7 +199,8 @@ var (
 
 	// The provider batch (2026-10-21). Each is a read-only GET against the
 	// provider's own identity endpoint: nothing is created, listed or deleted.
-	contentfulOrgsURL = "https://api.contentful.com/organizations"
+	// The measured AccessTokenInvalid body belongs to /users/me (note 26).
+	contentfulMeURL   = "https://api.contentful.com/users/me"
 	dopplerMeURL      = "https://api.doppler.com/v3/me"
 	airtableWhoamiURL = "https://api.airtable.com/v0/meta/whoami"
 	mailgunDomainsURL = "https://api.mailgun.net/v3/domains"
@@ -389,6 +413,12 @@ func (c Candidate) check(ctx context.Context, client *http.Client, limiter *prov
 	defer cancel()
 	limiter.wait(c.provider())
 
+	// The table owns the plain GET checks; the switch below is the remaining
+	// provider-specific shapes (pairs, bodies, query params, response parsing).
+	if ok, detail, handled := c.runTableCheck(ctx, client); handled {
+		return ok, detail
+	}
+
 	var (
 		req  *http.Request
 		err  error
@@ -403,268 +433,6 @@ func (c Candidate) check(ctx context.Context, client *http.Client, limiter *prov
 			return false, "no paired secret in this scan"
 		}
 		return verifyAWSPair(ctx, client, c.Value, c.Secret)
-
-	case "github_token":
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, githubUserURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.Header.Set("Authorization", "Bearer "+c.Value)
-		req.Header.Set("Accept", "application/vnd.github+json")
-		if code, body, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
-	case "github_fine_grained_pat":
-		// The fine-grained token is a bearer like the classic one, and the
-		// read-only identity endpoint is the same.
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, githubUserURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.Header.Set("Authorization", "Bearer "+c.Value)
-		req.Header.Set("Accept", "application/vnd.github+json")
-		if code, body, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
-	case "gitlab_routable_pat":
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, gitlabUserURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.Header.Set("PRIVATE-TOKEN", c.Value)
-		if code, body, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
-	case "notion_api_token":
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, notionMeURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.Header.Set("Authorization", "Bearer "+c.Value)
-		req.Header.Set("Notion-Version", "2022-06-28")
-		if code, body, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
-	case "datadog_access_token":
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, datadogValidateURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.Header.Set("DD-API-KEY", c.Value)
-		if code, body, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
-	// The AI-provider batch: one bearer GET each, against the provider's own
-	// identity endpoint. Nothing is created, listed or deleted.
-	case "openrouter_api_key":
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, openRouterKeyURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.Header.Set("Authorization", "Bearer "+c.Value)
-		if code, body, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
-	case "groq_api_key":
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, groqModelsURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.Header.Set("Authorization", "Bearer "+c.Value)
-		if code, body, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
-	case "xai_api_key":
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, xaiKeyURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.Header.Set("Authorization", "Bearer "+c.Value)
-		if code, body, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
-	case "replicate_api_token":
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, replicatePredictURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.Header.Set("Authorization", "Bearer "+c.Value)
-		if code, body, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
-	// The provider batch: one GET each, against the provider's own identity
-	// endpoint. Nothing is created, listed or deleted.
-	case "contentful_personal_access_token":
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, contentfulOrgsURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.Header.Set("Authorization", "Bearer "+c.Value)
-		if code, body, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
-	case "doppler_token":
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, dopplerMeURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.Header.Set("Authorization", "Bearer "+c.Value)
-		if code, body, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
-	case "airtable_personal_access_token":
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, airtableWhoamiURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.Header.Set("Authorization", "Bearer "+c.Value)
-		if code, body, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
-	case "mailgun_private_key":
-		// Mailgun authenticates with the API key as a basic-auth password.
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, mailgunDomainsURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.SetBasicAuth("api", c.Value)
-		if code, body, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
-	case "supabase_project_key":
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, supabaseProjectsURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.Header.Set("Authorization", "Bearer "+c.Value)
-		if code, body, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
-	case "notion_integration_secret":
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, notionUsersURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.Header.Set("Authorization", "Bearer "+c.Value)
-		req.Header.Set("Notion-Version", "2022-06-28")
-		if code, body, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		// Notion answers 401 for a bad key and 403 for a live one whose
-		// integration may not read this endpoint, so both mean the key works.
-		return code == http.StatusOK || code == http.StatusForbidden, probeNote(code)
-
-	// The keyword-anchored batch: one GET each, against the provider's own
-	// identity endpoint. Nothing is created, listed or deleted.
-	case "apollo_api_key":
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, apolloUsersURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.Header.Set("x-api-key", c.Value)
-		if code, body, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
-	case "bitly_access_token":
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, bitlyUserURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.Header.Set("Authorization", "Bearer "+c.Value)
-		if code, body, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
-	case "miro_api_token":
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, miroMeURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.Header.Set("Authorization", "Bearer "+c.Value)
-		req.Header.Set("Accept", "application/json")
-		if code, body, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
-	case "figma_personal_access_token":
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, figmaMeURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.Header.Set("X-Figma-Token", c.Value)
-		if code, body, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		// Figma answers 403 for every authentication failure, so a 403 is a
-		// dead token — the opposite of Notion's rule.
-		return code == http.StatusOK, probeNote(code)
-
-	case "clerk_secret_key":
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, clerkInstanceURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.Header.Set("Authorization", "Bearer "+c.Value)
-		if code, body, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
-	case "pdfshift_api_key":
-		// PDFShift authenticates with the key as a basic-auth password.
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, pdfshiftUsageURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.SetBasicAuth("api", c.Value)
-		if code, body, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
-	case "pdflayer_api_key":
-		// PDFLayer takes the key as a query parameter.
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet,
-			pdflayerCreditsURL+"?access_key="+url.QueryEscape(c.Value), nil)
-		if err != nil {
-			return false, "build error"
-		}
-		if code, body, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
 
 	case "slack_token":
 		req, err = http.NewRequestWithContext(ctx, http.MethodPost, slackAuthTestURL, nil)
@@ -726,40 +494,6 @@ func (c Candidate) check(ctx context.Context, client *http.Client, limiter *prov
 		}
 		return code == http.StatusOK, probeNote(code)
 
-	case "openai_api_key":
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, openAIModelsURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.Header.Set("Authorization", "Bearer "+c.Value)
-		if code, _, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
-	case "anthropic_api_key":
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, anthropicModelsURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.Header.Set("x-api-key", c.Value)
-		req.Header.Set("anthropic-version", "2023-06-01")
-		if code, _, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
-	case "sendgrid_api_key":
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, sendgridProfileURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.Header.Set("Authorization", "Bearer "+c.Value)
-		if code, _, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
 	case "shopify_access_token":
 		// Shopify tokens are shop-scoped: the shop hostname is not encoded in the token
 		// itself. Without the source URL this cannot be verified — report honestly rather
@@ -777,119 +511,6 @@ func (c Candidate) check(ctx context.Context, client *http.Client, limiter *prov
 			return false, "network error"
 		}
 		return code == http.StatusOK, probeNote(code)
-
-	case "npm_token":
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, npmWhoamiURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.Header.Set("Authorization", "Bearer "+c.Value)
-		if code, _, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
-	case "telegram_bot_token":
-		// getMe is the bot's own read-only identity call: 200 with ok:true proves the
-		// token is live without sending anything or reading any chat.
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, telegramGetMePrefix+c.Value+"/getMe", nil)
-		if err != nil {
-			return false, "build error"
-		}
-		if code, body, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		ok := code == http.StatusOK && jsonHasOKTrue(body)
-		return ok, probeNote(code)
-
-	case "discord_webhook_url":
-		// GET returns the webhook's metadata; posting needs POST, which the verifier
-		// never issues. The host allowlist keeps a crafted value from aiming the probe
-		// at an arbitrary address.
-		allowed := false
-		for _, p := range discordProbeHosts {
-			if strings.HasPrefix(c.Value, p) {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
-			return false, "host not allowed"
-		}
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, c.Value, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		if code, _, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
-	case "mapbox_secret_token":
-		// Listing the account's own tokens: 200 proves the secret token is live. A
-		// token narrowly scoped away from tokens:read can answer 403 while live; the
-		// check is deliberately literal about 200 and says so here.
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, mapboxTokensURL+url.QueryEscape(c.Value), nil)
-		if err != nil {
-			return false, "build error"
-		}
-		if code, _, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
-	case "huggingface_token":
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, huggingFaceWhoamiURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.Header.Set("Authorization", "Bearer "+c.Value)
-		if code, _, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
-	case "sentry_auth_token":
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, sentryOrganizationsURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.Header.Set("Authorization", "Bearer "+c.Value)
-		if code, _, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
-	case "brevo_api_key":
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, brevoAccountURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.Header.Set("api-key", c.Value)
-		if code, _, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		return code == http.StatusOK, probeNote(code)
-
-	case "resend_token":
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, resendDomainsURL, nil)
-		if err != nil {
-			return false, "build error"
-		}
-		req.Header.Set("Authorization", "Bearer "+c.Value)
-		if code, body, err = doProbe(client, req); err != nil {
-			return false, "network error"
-		}
-		if code == http.StatusOK {
-			return true, probeNote(code)
-		}
-		// Sending-only keys are refused by /domains by scope, not by liveness: the
-		// provider names the refusal, so it is reported as live-but-restricted
-		// instead of dead.
-		if (code == http.StatusUnauthorized || code == http.StatusForbidden) && strings.Contains(string(body), "restricted") {
-			return true, "live but scope-restricted"
-		}
-		return false, probeNote(code)
 
 	case "supabase_service_role_jwt":
 		// The REST root answers 200 to an accepted key and 401 once revoked — no table

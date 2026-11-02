@@ -3,10 +3,13 @@ package crawl
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -79,19 +82,20 @@ type GraphQLError struct {
 	Message string `json:"message"`
 }
 
-// IsGraphQLEndpoint checks if a URL is likely a GraphQL endpoint.
+// IsGraphQLEndpoint checks whether the URL's path is one of the discovery paths
+// graphw00f and this scanner try. It matches the path, not a substring: the old
+// `strings.Contains` marked every `/static/graphql-client.js` as an endpoint.
 func IsGraphQLEndpoint(rawURL string) bool {
-	lower := strings.ToLower(rawURL)
-	paths := []string{
-		"/graphql",
-		"/api/graphql",
-		"/gql",
-		"/v1/graphql",
-		"/v2/graphql",
-		"/graph",
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
 	}
-	for _, p := range paths {
-		if strings.Contains(lower, p) {
+	path := strings.ToLower(strings.TrimSuffix(u.Path, "/"))
+	for _, p := range []string{
+		"/graphql", "/api/graphql", "/gql", "/v1/graphql", "/v2/graphql", "/graph",
+		"/graphiql", "/api/graphiql", "/query", "/graphql/console", "/graphql.php",
+	} {
+		if path == p || strings.HasPrefix(path, p+"/") {
 			return true
 		}
 	}
@@ -286,84 +290,188 @@ type GraphQLProbeResult struct {
 	// It is passed to signals.AnalyzeGraphQL so the analyzer can inspect type/field names
 	// without the caller having to re-issue a query.
 	SchemaJSON []byte
-	Error      error
+	// Typename is the answer to the GET `{__typename}` probe.
+	Typename string
+	// APQEnabled is true when the endpoint speaks Apollo persisted queries
+	// (PersistedQueryNotFound is an enabled protocol, not a failure).
+	APQEnabled bool
+	// Suggestions are the bounded "Did you mean …" messages from the detection
+	// probe. Three at most, 160 characters each.
+	Suggestions []string
+	Error       error
 }
 
-// ProbeGraphQL probes a URL to detect and introspect GraphQL endpoints.
-func ProbeGraphQL(ctx context.Context, client *http.Client, url string) *GraphQLProbeResult {
-	// First, send a simple introspection query to check if it's a GraphQL endpoint
-	reqBody := map[string]string{
-		"query": "{ __schema { queryType { name } } }",
-	}
+const (
+	graphqlTypenameQuery  = "{__typename}"
+	maxGraphQLSuggestions = 3
+	maxGraphQLSuggestion  = 160
+)
 
-	jsonBody, err := json.Marshal(reqBody)
-	if err != nil {
-		return &GraphQLProbeResult{URL: url, Error: err}
-	}
+// GraphQL error messages that identify a GraphQL endpoint even when it refuses
+// the GET. A generic JSON error is not enough.
+var graphqlErrorMarkers = []string{
+	"graphql", "cannot query field", "syntax error", "did you mean",
+	"persistedquery", "must provide query", "introspection", "schema",
+}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(string(jsonBody)))
-	if err != nil {
-		return &GraphQLProbeResult{URL: url, Error: err}
+func looksGraphQLError(errors []GraphQLError) bool {
+	for _, e := range errors {
+		low := strings.ToLower(e.Message)
+		for _, m := range graphqlErrorMarkers {
+			if strings.Contains(low, m) {
+				return true
+			}
+		}
 	}
-	req.Header.Set("Content-Type", "application/json")
+	return false
+}
+
+func boundedSuggestions(errors []GraphQLError) []string {
+	var out []string
+	for _, e := range errors {
+		low := strings.ToLower(e.Message)
+		if !strings.Contains(low, "did you mean") && !strings.Contains(low, "suggest") {
+			continue
+		}
+		msg := strings.TrimSpace(e.Message)
+		if len(msg) > maxGraphQLSuggestion {
+			msg = msg[:maxGraphQLSuggestion] + "…"
+		}
+		out = append(out, msg)
+		if len(out) >= maxGraphQLSuggestions {
+			break
+		}
+	}
+	return out
+}
+
+type graphqlTypenameResponse struct {
+	Data *struct {
+		Typename string `json:"__typename"`
+	} `json:"data,omitempty"`
+	Errors []GraphQLError `json:"errors,omitempty"`
+}
+
+// graphqlGET sends one GET to the endpoint with the given query parameters. It
+// is the only safe way to fingerprint an endpoint a script merely named.
+func graphqlGET(ctx context.Context, client *http.Client, endpoint string, params url.Values) (int, []byte, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return 0, nil, err
+	}
+	q := u.Query()
+	for k, vals := range params {
+		for _, v := range vals {
+			q.Set(k, v)
+		}
+	}
+	u.RawQuery = q.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return 0, nil, err
+	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", signals.UserAgentForHost(req.URL.Hostname()))
 	req.Close = true
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	return resp.StatusCode, body, nil
+}
 
-	// Use a short timeout for the probe
+// graphqlTypenameProbe is the one request that fingerprints the endpoint: a GET
+// with `?query={__typename}`. It returns the typename when the server answers it,
+// and whether the response is GraphQL-shaped at all.
+func graphqlTypenameProbe(ctx context.Context, client *http.Client, endpoint string) (string, bool, []GraphQLError) {
+	status, body, err := graphqlGET(ctx, client, endpoint, url.Values{"query": {graphqlTypenameQuery}})
+	if err != nil || status == 0 {
+		return "", false, nil
+	}
+	var r graphqlTypenameResponse
+	if json.Unmarshal(body, &r) == nil {
+		if r.Data != nil && r.Data.Typename != "" {
+			return r.Data.Typename, true, r.Errors
+		}
+		if len(r.Errors) > 0 && looksGraphQLError(r.Errors) {
+			return "", true, r.Errors
+		}
+	}
+	return "", false, nil
+}
+
+// graphqlAPQProbe asks whether Apollo persisted queries are enabled. The GET
+// carries only the extensions object and the documented sha256 of
+// `{__typename}`; PersistedQueryNotFound means the protocol is enabled, and
+// PersistedQueryNotSupported means the endpoint is GraphQL but APQ is off.
+func graphqlAPQProbe(ctx context.Context, client *http.Client, endpoint string) (bool, bool, []GraphQLError) {
+	hash := sha256.Sum256([]byte(graphqlTypenameQuery))
+	ext := fmt.Sprintf(`{"persistedQuery":{"version":1,"sha256Hash":"%s"}}`, hex.EncodeToString(hash[:]))
+	status, body, err := graphqlGET(ctx, client, endpoint, url.Values{"extensions": {ext}})
+	if err != nil || status == 0 {
+		return false, false, nil
+	}
+	var r graphqlTypenameResponse
+	if json.Unmarshal(body, &r) != nil {
+		return false, false, nil
+	}
+	if r.Data != nil {
+		return true, true, r.Errors
+	}
+	enabled := false
+	graphql := false
+	for _, e := range r.Errors {
+		low := strings.ToLower(e.Message)
+		if strings.Contains(low, "persistedquerynotfound") {
+			enabled, graphql = true, true
+		}
+		if strings.Contains(low, "persistedquerynotsupported") {
+			graphql = true
+		}
+	}
+	return enabled, graphql, r.Errors
+}
+
+// ProbeGraphQL probes a URL without sending a write to an endpoint it has not
+// fingerprinted. It first GETs `{__typename}`; when that (or the one-request APQ
+// GET) proves the endpoint is GraphQL, the full introspection POST is allowed.
+// The caller's mode gate still decides whether this runs at all.
+func ProbeGraphQL(ctx context.Context, client *http.Client, endpoint string) *GraphQLProbeResult {
+	res := &GraphQLProbeResult{URL: endpoint}
 	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	resp, err := client.Do(req.WithContext(probeCtx))
+	typename, confirmed, errs := graphqlTypenameProbe(probeCtx, client, endpoint)
+	if confirmed {
+		res.IsGraphQL = true
+		res.Typename = typename
+		res.Suggestions = boundedSuggestions(errs)
+	}
+	if !res.IsGraphQL {
+		enabled, apqConfirmed, apqErrs := graphqlAPQProbe(probeCtx, client, endpoint)
+		if apqConfirmed {
+			res.IsGraphQL = true
+			res.APQEnabled = enabled
+			if len(res.Suggestions) == 0 {
+				res.Suggestions = boundedSuggestions(apqErrs)
+			}
+		}
+	}
+	if !res.IsGraphQL {
+		return res
+	}
+
+	// Fingerprinted: the full schema request is safe, and the caller's
+	// introspection gate (mode + endpoint detection) is what decided to get here.
+	params, schemaJSON, err := introspectGraphQLFull(probeCtx, client, endpoint)
 	if err != nil {
-		return &GraphQLProbeResult{URL: url, Error: err}
+		res.Error = err
+		return res
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return &GraphQLProbeResult{URL: url, IsGraphQL: false}
-	}
-
-	var probeResp GraphQLIntrospectionResponse
-	if err := json.NewDecoder(resp.Body).Decode(&probeResp); err != nil {
-		return &GraphQLProbeResult{URL: url, IsGraphQL: false}
-	}
-
-	// If we got a response with data.__schema, it's a GraphQL endpoint with introspection enabled
-	if probeResp.Data != nil && probeResp.Data.Schema.QueryType != nil {
-		// Full introspection — use the variant that also returns the raw schema bytes so
-		// the caller can pass them to signals.AnalyzeGraphQL for type/field name analysis.
-		params, schemaJSON, err := introspectGraphQLFull(ctx, client, url)
-		if err != nil {
-			return &GraphQLProbeResult{
-				URL:          url,
-				IsGraphQL:    true,
-				Introspected: false,
-				Error:        err,
-			}
-		}
-		return &GraphQLProbeResult{
-			URL:          url,
-			IsGraphQL:    true,
-			Introspected: true,
-			Params:       params,
-			SchemaJSON:   schemaJSON,
-		}
-	}
-
-	// Check if it's a GraphQL endpoint but introspection is disabled
-	if len(probeResp.Errors) > 0 {
-		for _, e := range probeResp.Errors {
-			if strings.Contains(strings.ToLower(e.Message), "introspection") ||
-				strings.Contains(strings.ToLower(e.Message), "schema") {
-				return &GraphQLProbeResult{
-					URL:          url,
-					IsGraphQL:    true,
-					Introspected: false,
-				}
-			}
-		}
-	}
-
-	return &GraphQLProbeResult{URL: url, IsGraphQL: false}
+	res.Introspected = true
+	res.Params = params
+	res.SchemaJSON = schemaJSON
+	return res
 }

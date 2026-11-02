@@ -116,8 +116,9 @@ func TestEveryDetectorStatesItsVerifierStatus(t *testing.T) {
 
 // A type listed as verifiable but never dispatched is a verifier that silently
 // does nothing: the row is written, the verdict is "not verified", and the
-// reader cannot tell that from a dead credential. The dispatch lives in a
-// switch inside check(), so the check reads the source.
+// reader cannot tell that from a dead credential. The dispatch lives in the
+// switch inside check() and in the verifierChecks table, so the check reads the
+// switch's source and the table's runtime index.
 func TestEveryVerifiableTypeIsDispatched(t *testing.T) {
 	src, err := os.ReadFile("verify.go")
 	if err != nil {
@@ -139,9 +140,12 @@ func TestEveryVerifiableTypeIsDispatched(t *testing.T) {
 			dispatched[ty[1]] = true
 		}
 	}
+	for ty := range verifierByType {
+		dispatched[ty] = true
+	}
 	for ty := range VerifiableTypes() {
 		if !dispatched[ty] {
-			t.Errorf("verifiableTypes names %q but check() never dispatches it — the verifier would report it as unverified", ty)
+			t.Errorf("verifiableTypes names %q but neither check() nor the table dispatches it — the verifier would report it as unverified", ty)
 		}
 	}
 }
