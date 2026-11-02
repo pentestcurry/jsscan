@@ -1282,14 +1282,20 @@
     const identityBadge = (host) => {
       const signals = arr(host.signals);
       const identity = arr(host.identity);
+      const score = Number(host.honeypot_score || 0);
+      const warningTitle = `${signals.join(" · ") || "contradictory evidence"} · score ${score}`;
       const warning = host.possible_honeypot
-        ? ` <span class="badge bad" title="${esc(signals.join(" · ") || "contradictory evidence")}">⚠ possible honeypot</span>`
+        ? ` <span class="badge bad" title="${esc(warningTitle)}">⚠ possible honeypot</span>`
         : "";
       const facts = [...identity, ...signals];
       const signalLine = facts.length
         ? `<div class="muted netvapt-signals">${facts.map(esc).join(" · ")}</div>`
         : "";
-      return `<div class="netvapt-identity"><span class="badge count" title="Role from names, vendor OUI, OS hint and services">${esc(host.device_type || "unknown")} · ${esc(host.device_confidence || "low")}</span>${warning}${signalLine}</div>`;
+      const cohort = host.cohort;
+      const cohortLine = cohort
+        ? `<div class="muted netvapt-signals" title="${esc(`Members: ${arr(cohort.members).join(", ")} · Shared: ${arr(cohort.shared).join(", ")}`)}">Cohort of ${esc(String(cohort.size))}${arr(cohort.outliers).length ? ` · outlier: ${esc(arr(cohort.outliers).join(" · "))}` : ""}</div>`
+        : "";
+      return `<div class="netvapt-identity"><span class="badge count" title="Role from names, vendor OUI, OS hint and services">${esc(host.device_type || "unknown")} · ${esc(host.device_confidence || "low")}</span>${warning}${signalLine}${cohortLine}</div>`;
     };
     const hostRows = hosts.map((h) => `<tr class="${h.excluded ? "excluded" : ""}">
       <td class="mono">${esc(h.ip)}${identityBadge(h)}</td>

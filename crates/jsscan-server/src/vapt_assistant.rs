@@ -9,7 +9,7 @@
 //! The LLM is deliberately absent here: the digest and the hypothesis object are the
 //! interface an LLM layer will use later. That keeps P0 offline, deterministic and cheap.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::process::{Command, Stdio};
@@ -557,17 +557,44 @@ fn device_signals(host: &HostEvidence) -> Vec<String> {
     {
         out.push("mixed roles (printer + remote/database)".to_string());
     }
+    if let Some(year) = http_date_year(host) {
+        let now = now_rfc3339_nano();
+        if let Some(local) = now.get(0..4).and_then(|value| value.parse::<i32>().ok()) {
+            if year < local - 1 || year > local + 1 {
+                out.push(format!("clock skew: HTTP Date year {year} vs local {local}"));
+            }
+        }
+    }
     if open_any(host, &[554, 8554]) && open_port(host, 445) {
         out.push("mixed roles (camera + SMB)".to_string());
     }
     out
 }
 
+fn signal_weight(signal: &str) -> u32 {
+    if signal == "all probed ports open" {
+        3
+    } else if signal.starts_with("virtual MAC")
+        || signal.starts_with("mixed roles")
+        || signal.starts_with("MAC shared")
+        || signal.starts_with("clock skew")
+        || signal.starts_with("banner")
+    {
+        2
+    } else {
+        1
+    }
+}
+
+fn honeypot_score(signals: &[String]) -> u32 {
+    signals.iter().map(|signal| signal_weight(signal)).sum()
+}
+
 fn possible_honeypot(signals: &[String]) -> bool {
-    signals.len() >= 2
-        || signals
-            .iter()
-            .any(|signal| signal == "all probed ports open")
+    signals
+        .iter()
+        .any(|signal| signal == "all probed ports open")
+        || honeypot_score(signals) >= 4
 }
 
 /// Cross-host contradictions: an emulator farm answers on many addresses with
@@ -626,6 +653,261 @@ fn cluster_signals(hosts: &[HostEvidence]) -> HashMap<String, Vec<String>> {
     out
 }
 
+/// Cohorts are the fleet the scan can see: hosts that agree on their observed
+/// features. A member carrying a port the rest do not, or lacking one most of
+/// them share, is an outlier. No vendor or port pair is special-cased; the
+/// cohort exists only when at least three active hosts agree.
+#[derive(Clone, Default)]
+struct CohortView {
+    id: String,
+    members: Vec<String>,
+    shared: Vec<String>,
+    outliers: Vec<String>,
+}
+
+#[derive(Default)]
+struct CohortReport {
+    by_ip: HashMap<String, CohortView>,
+    signals: HashMap<String, Vec<String>>,
+}
+
+#[derive(Default, Clone)]
+struct Features {
+    ports: BTreeSet<String>,
+    services: BTreeSet<String>,
+    identity: BTreeSet<String>,
+}
+
+fn features(host: &HostEvidence) -> Features {
+    let mut features = Features::default();
+    for service in open_services(host) {
+        let label = service
+            .service
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let port = if label.is_empty() {
+            service.port.to_string()
+        } else {
+            format!("{}/{}", service.port, label)
+        };
+        features.ports.insert(port);
+        if !label.is_empty() {
+            features.services.insert(label);
+        }
+        let product = service.product.trim().to_ascii_lowercase();
+        if !product.is_empty() {
+            features.services.insert(format!("product:{product}"));
+        }
+    }
+    if !host.vendor.trim().is_empty() {
+        features
+            .identity
+            .insert(format!("vendor:{}", host.vendor.trim().to_ascii_lowercase()));
+    }
+    if !host.os.trim().is_empty() {
+        features
+            .identity
+            .insert(format!("os:{}", host.os.trim().to_ascii_lowercase()));
+    }
+    for fact in &host.identity {
+        let Some((key, value)) = fact_key_value(fact) else {
+            continue;
+        };
+        if matches!(
+            key,
+            "manufacturer" | "model" | "model_number" | "device_type" | "server"
+        ) {
+            features
+                .identity
+                .insert(format!("{key}:{}", value.to_ascii_lowercase()));
+        }
+    }
+    features
+}
+
+fn jaccard(left: &BTreeSet<String>, right: &BTreeSet<String>) -> f64 {
+    if left.is_empty() && right.is_empty() {
+        return 0.0;
+    }
+    let shared = left.intersection(right).count() as f64;
+    let union = left.union(right).count() as f64;
+    if union == 0.0 {
+        0.0
+    } else {
+        shared / union
+    }
+}
+
+fn similarity(left: &Features, right: &Features) -> f64 {
+    let shared_ports = left.ports.intersection(&right.ports).count();
+    let shared_identity = left.identity.intersection(&right.identity).count();
+    if shared_ports < 2 && shared_identity == 0 {
+        return 0.0;
+    }
+    let mut score = 0.5 * jaccard(&left.ports, &right.ports)
+        + 0.3 * jaccard(&left.services, &right.services);
+    let mut weight = 0.8;
+    if !left.identity.is_empty() || !right.identity.is_empty() {
+        score += 0.2 * jaccard(&left.identity, &right.identity);
+        weight += 0.2;
+    }
+    score / weight
+}
+
+fn find(parent: &mut [usize], index: usize) -> usize {
+    if parent[index] != index {
+        parent[index] = find(parent, parent[index]);
+    }
+    parent[index]
+}
+
+fn shared_ports(members: &[usize], vectors: &[Features]) -> BTreeSet<String> {
+    let Some(first) = members.first() else {
+        return BTreeSet::new();
+    };
+    let mut shared = vectors[*first].ports.clone();
+    for index in members.iter().skip(1) {
+        shared.retain(|port| vectors[*index].ports.contains(port));
+    }
+    shared
+}
+
+fn shared_identity(members: &[usize], vectors: &[Features]) -> BTreeSet<String> {
+    let Some(first) = members.first() else {
+        return BTreeSet::new();
+    };
+    let mut shared = vectors[*first].identity.clone();
+    for index in members.iter().skip(1) {
+        shared.retain(|fact| vectors[*index].identity.contains(fact));
+    }
+    shared
+}
+
+fn majority_ports(members: &[usize], vectors: &[Features]) -> BTreeSet<String> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for index in members {
+        for port in &vectors[*index].ports {
+            *counts.entry(port.clone()).or_default() += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .filter(|(_, count)| count * 3 >= members.len() * 2)
+        .map(|(port, _)| port)
+        .collect()
+}
+
+fn cohort_analysis(hosts: &[HostEvidence]) -> CohortReport {
+    let vectors: Vec<Features> = hosts.iter().map(features).collect();
+    let active: Vec<usize> = (0..hosts.len())
+        .filter(|index| !hosts[*index].excluded)
+        .collect();
+    let mut parent: Vec<usize> = (0..active.len()).collect();
+    for left in 0..active.len() {
+        for right in left + 1..active.len() {
+            if similarity(&vectors[active[left]], &vectors[active[right]]) >= 0.6 {
+                let left_root = find(&mut parent, left);
+                let right_root = find(&mut parent, right);
+                if left_root != right_root {
+                    parent[right_root] = left_root;
+                }
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (position, index) in active.iter().enumerate() {
+        let root = find(&mut parent, position);
+        groups.entry(root).or_default().push(*index);
+    }
+
+    let mut report = CohortReport::default();
+    let mut number = 0;
+    for members in groups.into_values() {
+        if members.len() < 3 {
+            continue;
+        }
+        number += 1;
+        let ips: Vec<String> = members
+            .iter()
+            .map(|index| hosts[*index].ip.clone())
+            .collect();
+        let id = format!("cohort-{number}-{}", ips[0].replace('.', "-"));
+        let ports = shared_ports(&members, &vectors);
+        let identity = shared_identity(&members, &vectors);
+        let majority = majority_ports(&members, &vectors);
+        let mut shared: Vec<String> = ports.iter().cloned().collect();
+        shared.extend(identity.iter().cloned());
+        shared.sort();
+        shared.truncate(8);
+
+        for (position, index) in members.iter().enumerate() {
+            let mut rare: Vec<&String> = vectors[*index]
+                .ports
+                .iter()
+                .filter(|port| {
+                    let count = members
+                        .iter()
+                        .filter(|other| vectors[**other].ports.contains(*port))
+                        .count();
+                    count * 3 <= members.len()
+                })
+                .collect();
+            rare.sort();
+            let mut outliers: Vec<String> = rare
+                .first()
+                .map(|port| vec![format!("has {port} (rare in cohort)")])
+                .unwrap_or_default();
+            if outliers.is_empty() {
+                let mut missing: Vec<&String> = majority
+                    .iter()
+                    .filter(|port| !vectors[*index].ports.contains(*port))
+                    .collect();
+                missing.sort();
+                if let Some(port) = missing.first() {
+                    outliers.push(format!("lacks {port} shared by the cohort"));
+                }
+            }
+            let view = CohortView {
+                id: id.clone(),
+                members: ips.clone(),
+                shared: shared.clone(),
+                outliers: outliers.clone(),
+            };
+            report.by_ip.insert(ips[position].clone(), view);
+            if let Some(outlier) = outliers.first() {
+                report
+                    .signals
+                    .entry(ips[position].clone())
+                    .or_default()
+                    .push(format!("cohort outlier: {outlier}"));
+            }
+        }
+    }
+    report
+}
+
+/// The year a service published in its HTTP Date header, if any. A stale year
+/// is an inconsistency signal, not a verdict.
+fn http_date_year(host: &HostEvidence) -> Option<i32> {
+    for service in open_services(host) {
+        let detail = service.extrainfo.as_str();
+        let Some(index) = detail.find("date: ") else {
+            continue;
+        };
+        for token in detail[index + 6..].split_whitespace() {
+            let digits = token.trim_matches(|character: char| !character.is_ascii_digit());
+            if digits.len() == 4 {
+                if let Ok(year) = digits.parse::<i32>() {
+                    return Some(year);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Filtered ports are the evidence for a firewall guess. `filtered` means no
 /// response at all; `partially-filtered` means some services answered while
 /// others were silently dropped. This is the signal the adaptive probe step
@@ -663,6 +945,7 @@ fn host_view(host: &HostEvidence) -> Value {
         "device_type": device_type(host),
         "device_confidence": device_confidence(host),
         "signals": signals,
+        "honeypot_score": honeypot_score(&signals),
         "possible_honeypot": honeypot,
         "firewall": firewall,
         "filtered_ports": filtered_ports,
@@ -1364,12 +1647,24 @@ fn engagement_response(store: &Store, engagement: &Engagement) -> Response {
         *counts.entry(hypothesis.host.as_str()).or_default() += 1;
     }
     let clusters = cluster_signals(&hosts);
+    let cohorts = cohort_analysis(&hosts);
     let host_views: Vec<Value> = hosts
         .iter()
         .map(|host| {
             let mut view = host_view(host);
             view["hypothesis_count"] = json!(counts.get(host.ip.as_str()).copied().unwrap_or(0));
-            if let Some(extra) = clusters.get(&host.ip) {
+            if let Some(cohort) = cohorts.by_ip.get(&host.ip) {
+                view["cohort"] = json!({
+                    "id": cohort.id,
+                    "size": cohort.members.len(),
+                    "members": &cohort.members,
+                    "shared": &cohort.shared,
+                    "outliers": &cohort.outliers,
+                });
+            }
+            let mut extra: Vec<String> = clusters.get(&host.ip).cloned().unwrap_or_default();
+            extra.extend(cohorts.signals.get(&host.ip).cloned().unwrap_or_default());
+            if !extra.is_empty() {
                 let mut signals: Vec<String> = view["signals"]
                     .as_array()
                     .map(|rows| {
@@ -1378,7 +1673,8 @@ fn engagement_response(store: &Store, engagement: &Engagement) -> Response {
                             .collect()
                     })
                     .unwrap_or_default();
-                signals.extend(extra.iter().cloned());
+                signals.extend(extra);
+                view["honeypot_score"] = json!(honeypot_score(&signals));
                 view["possible_honeypot"] = json!(possible_honeypot(&signals));
                 view["signals"] = json!(signals);
             }
@@ -3167,6 +3463,29 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_http_date_is_a_clock_skew_signal_but_not_a_verdict() {
+        let mut host = host_with_ports(&[(80, "http")]);
+        host.services.get_mut(&80).expect("service").extrainfo =
+            "HTTP/1.1 200 OK · date: Wed, 21 Oct 2015 07:28:00 GMT".to_string();
+        let signals = device_signals(&host);
+        assert!(signals
+            .iter()
+            .any(|signal| signal.starts_with("clock skew")));
+        assert_eq!(honeypot_score(&signals), 2);
+        assert!(!possible_honeypot(&signals));
+    }
+
+    #[test]
+    fn the_honeypot_score_weights_stronger_contradictions() {
+        let signals = vec![
+            "virtual MAC (hypervisor OUI)".to_string(),
+            "clock skew: HTTP Date year 2015 vs local 2026".to_string(),
+        ];
+        assert_eq!(honeypot_score(&signals), 4);
+        assert!(possible_honeypot(&signals));
+    }
+
+    #[test]
     fn a_shared_odd_service_fingerprint_is_a_cluster_signal() {
         let hosts: Vec<HostEvidence> = (0..3)
             .map(|index| {
@@ -3201,6 +3520,78 @@ mod tests {
             assert_eq!(device_confidence(host), "medium");
             assert!(!possible_honeypot(&device_signals(host)));
         }
+    }
+
+    #[test]
+    fn a_cohort_flags_a_rare_port_but_not_the_fleet() {
+        let mut hosts: Vec<HostEvidence> = (0..3)
+            .map(|index| {
+                let mut host = host_with_ports(&[(80, "http"), (443, "https")]);
+                host.ip = format!("192.168.1.{}", 10 + index);
+                host.vendor = "TP-Link".to_string();
+                host
+            })
+            .collect();
+        let mut odd = host_with_ports(&[(80, "http"), (443, "https"), (445, "smb")]);
+        odd.ip = "192.168.1.20".to_string();
+        odd.vendor = "TP-Link".to_string();
+        hosts.push(odd);
+
+        let report = cohort_analysis(&hosts);
+        let cohort = report
+            .by_ip
+            .get("192.168.1.20")
+            .expect("the odd host is still in the cohort");
+        assert_eq!(cohort.members.len(), 4);
+        assert!(cohort
+            .outliers
+            .iter()
+            .any(|outlier| outlier.contains("445/smb")));
+        assert!(report.signals.contains_key("192.168.1.20"));
+        assert!(!report.signals.contains_key("192.168.1.10"));
+    }
+
+    #[test]
+    fn two_similar_hosts_are_not_a_cohort() {
+        let hosts: Vec<HostEvidence> = (0..2)
+            .map(|index| {
+                let mut host = host_with_ports(&[(80, "http"), (443, "https")]);
+                host.ip = format!("192.168.1.{}", 10 + index);
+                host
+            })
+            .collect();
+        let report = cohort_analysis(&hosts);
+        assert!(report.by_ip.is_empty());
+        assert!(report.signals.is_empty());
+    }
+
+    #[test]
+    fn published_identity_can_form_a_cohort_without_shared_ports() {
+        let mut hosts: Vec<HostEvidence> = (0..3)
+            .map(|index| {
+                let mut host = host_with_ports(&[(80, "http")]);
+                host.ip = format!("192.168.1.{}", 10 + index);
+                host.identity = vec!["mdns:model=IP Camera".to_string()];
+                host
+            })
+            .collect();
+        let mut printer = host_with_ports(&[(80, "http")]);
+        printer.ip = "192.168.1.20".to_string();
+        printer.identity = vec!["mdns:model=Laser Printer".to_string()];
+        hosts.push(printer);
+
+        let report = cohort_analysis(&hosts);
+        let camera = report
+            .by_ip
+            .get("192.168.1.10")
+            .expect("cameras form a cohort");
+        assert_eq!(camera.members.len(), 3);
+        assert!(camera
+            .shared
+            .iter()
+            .any(|feature| feature.contains("model:ip camera")));
+        assert!(!report.by_ip.contains_key("192.168.1.20"));
+        assert!(report.signals.is_empty());
     }
 
     #[test]

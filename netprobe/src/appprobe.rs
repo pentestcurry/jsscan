@@ -217,9 +217,14 @@ fn plain(service: &'static str, product: &str, detail: impl AsRef<str>) -> Found
 
 fn http_found(buf: &[u8]) -> Found {
     let text = String::from_utf8_lossy(buf);
+    let head = text
+        .split_once("\r\n\r\n")
+        .map(|(head, _)| head)
+        .unwrap_or(text.as_ref());
     let mut product = String::new();
     let mut version = String::new();
-    for line in text.lines() {
+    let mut date = String::new();
+    for line in head.lines() {
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
@@ -228,7 +233,9 @@ fn http_found(buf: &[u8]) -> Found {
             let (p, v) = value.split_once('/').unwrap_or((value, ""));
             product = p.trim().to_string();
             version = v.trim().to_string();
-            break;
+        }
+        if name.eq_ignore_ascii_case("date") {
+            date = value.trim().to_string();
         }
     }
     let body = text
@@ -241,6 +248,9 @@ fn http_found(buf: &[u8]) -> Found {
     }
     if let Some(generator) = meta_generator(body) {
         detail.push_str(&format!(" · generator: {generator}"));
+    }
+    if !date.is_empty() {
+        detail.push_str(&format!(" · date: {date}"));
     }
     Found {
         service: "http",
@@ -634,6 +644,17 @@ mod tests {
         assert_eq!(found.product, "nginx");
         assert_eq!(found.version, "1.24.0");
         assert_eq!(found.detail, "HTTP/1.1 200 OK");
+    }
+
+    #[test]
+    fn http_date_header_is_kept_for_skew() {
+        let response = b"HTTP/1.1 200 OK\r\nServer: nginx/1.24.0\r\nDate: Wed, 21 Oct 2015 07:28:00 GMT\r\n\r\n";
+        let found = classify(response, 80).expect("http");
+        assert!(
+            found.detail.contains("date: Wed, 21 Oct 2015 07:28:00 GMT"),
+            "{}",
+            found.detail
+        );
     }
 
     #[test]
