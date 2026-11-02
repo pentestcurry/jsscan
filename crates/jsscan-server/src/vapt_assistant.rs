@@ -1021,9 +1021,18 @@ fn engagement_view(engagement: &Engagement) -> Value {
 }
 
 /// A safe, unchecked hypothesis is worth running when it is uncertain, severe,
-/// and about a feature the cohort does not share. The score is a ranking, not a
+/// and about a feature the cohort does not share. Operator labels on the same
+/// fingerprint adjust the ranking: a confirmation elsewhere is evidence for the
+/// rule; a dismissal is evidence against it. The score is a ranking, not a
 /// confidence claim; the reason travels with it so the operator can disagree.
-fn probe_score(confidence: &str, severity: &str, outlier: bool, retry: bool) -> i32 {
+fn probe_score(
+    confidence: &str,
+    severity: &str,
+    outlier: bool,
+    retry: bool,
+    confirmed: i32,
+    dismissed: i32,
+) -> i32 {
     let confidence = match confidence {
         "low" => 3,
         "medium" => 2,
@@ -1044,11 +1053,24 @@ fn probe_score(confidence: &str, severity: &str, outlier: bool, retry: bool) -> 
     if retry {
         score += 1;
     }
-    score
+    score += confirmed.min(2);
+    score -= dismissed.min(2);
+    score.max(0)
 }
 
 fn select_next_probe(hypotheses: &[Hypothesis], cohorts: &CohortReport) -> Option<Value> {
-    let mut candidates: Vec<(i32, &Hypothesis, bool)> = Vec::new();
+    let mut outcomes: HashMap<&str, (i32, i32)> = HashMap::new();
+    for hypothesis in hypotheses {
+        let entry = outcomes
+            .entry(hypothesis.fingerprint.as_str())
+            .or_default();
+        match hypothesis.status.as_str() {
+            "confirmed" => entry.0 += 1,
+            "dismissed" => entry.1 += 1,
+            _ => {}
+        }
+    }
+    let mut candidates: Vec<(i32, &Hypothesis, bool, i32, i32)> = Vec::new();
     for hypothesis in hypotheses {
         if hypothesis.check_status != "none"
             || hypothesis.check_class != "safe"
@@ -1062,8 +1084,19 @@ fn select_next_probe(hypotheses: &[Hypothesis], cohorts: &CohortReport) -> Optio
                 .iter()
                 .any(|value| value.contains(&format!("{}/", hypothesis.port)))
         });
-        let score = probe_score(&hypothesis.confidence, &hypothesis.severity, outlier, false);
-        candidates.push((score, hypothesis, outlier));
+        let (confirmed, dismissed) = outcomes
+            .get(hypothesis.fingerprint.as_str())
+            .copied()
+            .unwrap_or_default();
+        let score = probe_score(
+            &hypothesis.confidence,
+            &hypothesis.severity,
+            outlier,
+            false,
+            confirmed,
+            dismissed,
+        );
+        candidates.push((score, hypothesis, outlier, confirmed, dismissed));
     }
     candidates.sort_by(|left, right| {
         right
@@ -1072,7 +1105,7 @@ fn select_next_probe(hypotheses: &[Hypothesis], cohorts: &CohortReport) -> Optio
             .then_with(|| left.1.host.cmp(&right.1.host))
             .then_with(|| left.1.port.cmp(&right.1.port))
     });
-    let (score, hypothesis, outlier) = candidates.first().copied()?;
+    let (score, hypothesis, outlier, confirmed, dismissed) = candidates.first().copied()?;
     let mut reason = vec![
         format!("{} severity", hypothesis.severity),
         format!("{} confidence", hypothesis.confidence),
@@ -1080,6 +1113,12 @@ fn select_next_probe(hypotheses: &[Hypothesis], cohorts: &CohortReport) -> Optio
     ];
     if outlier {
         reason.push("rare port in cohort".to_string());
+    }
+    if confirmed > 0 {
+        reason.push(format!("confirmed on {confirmed} host(s)"));
+    }
+    if dismissed > 0 {
+        reason.push(format!("dismissed on {dismissed} host(s)"));
     }
     Some(json!({
         "id": hypothesis.id,
@@ -3541,15 +3580,24 @@ mod tests {
     #[test]
     fn probe_score_prefers_uncertainty_severity_and_rarity() {
         assert!(
-            probe_score("low", "high", false, false) > probe_score("high", "low", false, false)
+            probe_score("low", "high", false, false, 0, 0)
+                > probe_score("high", "low", false, false, 0, 0)
         );
         assert_eq!(
-            probe_score("low", "high", true, false),
-            probe_score("low", "high", false, false) + 2
+            probe_score("low", "high", true, false, 0, 0),
+            probe_score("low", "high", false, false, 0, 0) + 2
         );
         assert_eq!(
-            probe_score("low", "high", false, true),
-            probe_score("low", "high", false, false) + 1
+            probe_score("low", "high", false, true, 0, 0),
+            probe_score("low", "high", false, false, 0, 0) + 1
+        );
+        assert_eq!(
+            probe_score("medium", "medium", false, false, 1, 0),
+            probe_score("medium", "medium", false, false, 0, 0) + 1
+        );
+        assert_eq!(
+            probe_score("medium", "medium", false, false, 0, 1),
+            probe_score("medium", "medium", false, false, 0, 0) - 1
         );
     }
 
