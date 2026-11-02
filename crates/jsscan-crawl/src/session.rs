@@ -233,7 +233,11 @@ impl Session {
             }
         }
 
-        let cap = if url.ends_with(".js") || parsed.path().is_empty() || parsed.path() == "/" {
+        let cap = if url.ends_with(".js")
+            || url.ends_with(".json")
+            || parsed.path().is_empty()
+            || parsed.path() == "/"
+        {
             DOCUMENT_CAP
         } else {
             PAGE_CAP

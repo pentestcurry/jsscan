@@ -166,6 +166,7 @@ impl App {
                 crate::knowledge::gaps_response(self.store.as_ref(), request)
             }
             "/api/m/netvapt/knowledge/methods" => crate::knowledge::methods_response(),
+            "/api/m/netvapt/intel" => crate::vapt_intel::lookup(request),
             "/api/m/netvapt/interfaces" => crate::netvapt_module::interfaces(),
             "/api/m/netvapt/profiles" => crate::netvapt_module::profiles(),
             "/api/m/netvapt/engagements" => {

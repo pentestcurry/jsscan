@@ -154,6 +154,7 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/api/build", &["GET"]),
     ("/api/modules", &["GET"]),
     ("/api/m/netvapt/catalog", &["GET"]),
+    ("/api/m/netvapt/intel", &["GET"]),
     ("/api/m/netvapt/interfaces", &["GET"]),
     ("/api/m/netvapt/profiles", &["GET"]),
     ("/api/m/netvapt/engagements", &["GET", "POST"]),
@@ -426,6 +427,7 @@ pub mod ui;
 pub mod vapt_approaches;
 pub mod vapt_assistant;
 pub mod vapt_catalog;
+pub mod vapt_intel;
 pub mod vapt_queue;
 pub use app::App;
 pub use serve::Server;

@@ -1577,6 +1577,15 @@
           <h2 class="netvapt-sub">Hypotheses (${hypotheses.length})</h2>
           <p class="muted">Grouped by device; expand a device to see the hypotheses for each open port. “Recompile hypotheses” rebuilds these from linked run evidence; it does not rescan or run checks.</p>
           ${nextProbe ? `<div class="vapt-next-probe"><strong>Next probe</strong> ${esc(nextProbe.host)}:${esc(String(nextProbe.port))} — ${esc(nextProbe.claim)}<div class="muted">Why: ${esc(nextProbe.reason)}. ${esc(nextProbe.check_action)}</div></div>` : ""}
+          <details class="collapsible">
+            <summary>Intel lookup (NVD, KEV, EPSS)</summary>
+            <p class="muted">Look up a CPE 2.3 name or CVE id. This is a keyed lookup, not a crawl; results are leads with source and fetch time and never change a hypothesis.</p>
+            <div style="display:flex;gap:.5rem;align-items:center;margin:.4rem 0">
+              <input id="vapt-intel-key" style="flex:1;min-width:0" placeholder="cpe:2.3:a:vendor:product:version:*:*:*:*:*:*:* or CVE-2024-12345" />
+              <button type="button" class="btn small" id="vapt-intel-go">Look up</button>
+            </div>
+            <div id="vapt-intel-result"></div>
+          </details>
           ${groupedCards || `<p class="muted">No hypotheses yet. Recompile once the linked run has hosts.</p>`}
         </div>
 
@@ -1633,6 +1642,26 @@
       restore();
       requestAnimationFrame(restore);
     }
+
+    document.getElementById("vapt-intel-go")?.addEventListener("click", async () => {
+      const input = document.getElementById("vapt-intel-key");
+      const output = document.getElementById("vapt-intel-result");
+      const key = input?.value.trim();
+      if (!key || !output) return;
+      output.innerHTML = `<p class="muted">Looking up ${esc(key)}…</p>`;
+      try {
+        const data = await api(`/api/m/netvapt/intel?key=${encodeURIComponent(key)}`);
+        const rows = arr(data.cves)
+          .map((cve) => `<tr><td class="mono">${esc(cve.id)}</td><td>${esc(cve.severity || "unknown")}</td><td>${cve.cvss ?? "—"}</td><td>${cve.kev ? "yes" : "—"}</td><td>${cve.epss ?? "—"}</td><td>${esc(cve.description || "")}</td></tr>`)
+          .join("");
+        const provenance = arr(data.provenance)
+          .map((entry) => `${esc(entry.source)} ${entry.cached ? "cached" : "fresh"} ${esc(entry.fetched_at)}`)
+          .join(" · ");
+        output.innerHTML = `${rows ? `<table class="table netvapt-table"><thead><tr><th>CVE</th><th>Severity</th><th>CVSS</th><th>KEV</th><th>EPSS</th><th>Description</th></tr></thead><tbody>${rows}</tbody></table>` : `<p class="muted">No CVEs returned.</p>`}<p class="muted">${provenance}</p><p class="muted">${arr(data.notes).map(esc).join(" · ")}</p>`;
+      } catch (error) {
+        output.innerHTML = `<p class="err">${esc(error.message)}</p>`;
+      }
+    });
 
     document.getElementById("eng-refresh")?.addEventListener("click", async (event) => {
       const btn = event.currentTarget;
