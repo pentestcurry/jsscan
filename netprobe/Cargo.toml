@@ -1,0 +1,24 @@
+[package]
+name = "netprobe"
+version = "0.1.0"
+edition = "2021"
+description = "Passive-first LAN device discovery and fingerprinting for the Attack Surface Platform"
+license = "MIT"
+
+[[bin]]
+name = "netprobe"
+path = "src/main.rs"
+
+[dependencies]
+pnet = "0.35"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The workspace already pins this parser for the crawler's TLS analysis; the
+# helper uses it only to read the subject/SAN/issuer of a certificate it was
+# just offered. No validation, no trust decision.
+x509-parser = "0.18"
+
+[profile.release]
+opt-level = 2
+lto = true
+strip = true
