@@ -1014,4 +1014,11 @@ a.tool-card:hover{border-color:var(--accent);box-shadow:var(--shadow-md);transfo
   font-size:.72rem;line-height:1.5;white-space:pre;color:var(--fg);
 }
 
+.vapt-next-probe{
+  margin:0 0 .75rem;padding:.65rem .8rem;
+  border:1px solid var(--line);border-radius:var(--r-md);
+  background:var(--surface-2);
+}
+.vapt-next-probe .muted{margin-top:.3rem;line-height:1.45}
+
 

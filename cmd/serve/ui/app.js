@@ -1228,6 +1228,7 @@
     const eng = data.engagement || {};
     const hosts = arr(data.hosts);
     const hypotheses = arr(data.hypotheses);
+    const nextProbe = data.next_probe;
     const runs = arr(data.runs);
     const ledger = arr(data.assistant_runs);
     const findings = arr(data.findings);
@@ -1575,6 +1576,7 @@
         <div class="vapt-panel" id="vapt-panel-hypotheses" data-vapt-panel="hypotheses" role="tabpanel"${panelHidden("hypotheses")}>
           <h2 class="netvapt-sub">Hypotheses (${hypotheses.length})</h2>
           <p class="muted">Grouped by device; expand a device to see the hypotheses for each open port. “Recompile hypotheses” rebuilds these from linked run evidence; it does not rescan or run checks.</p>
+          ${nextProbe ? `<div class="vapt-next-probe"><strong>Next probe</strong> ${esc(nextProbe.host)}:${esc(String(nextProbe.port))} — ${esc(nextProbe.claim)}<div class="muted">Why: ${esc(nextProbe.reason)}. ${esc(nextProbe.check_action)}</div></div>` : ""}
           ${groupedCards || `<p class="muted">No hypotheses yet. Recompile once the linked run has hosts.</p>`}
         </div>
 

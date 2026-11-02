@@ -1020,6 +1020,80 @@ fn engagement_view(engagement: &Engagement) -> Value {
     })
 }
 
+/// A safe, unchecked hypothesis is worth running when it is uncertain, severe,
+/// and about a feature the cohort does not share. The score is a ranking, not a
+/// confidence claim; the reason travels with it so the operator can disagree.
+fn probe_score(confidence: &str, severity: &str, outlier: bool, retry: bool) -> i32 {
+    let confidence = match confidence {
+        "low" => 3,
+        "medium" => 2,
+        "high" => 1,
+        _ => 1,
+    };
+    let severity = match severity {
+        "critical" => 4,
+        "high" => 3,
+        "medium" => 2,
+        "low" => 1,
+        _ => 0,
+    };
+    let mut score = confidence + severity;
+    if outlier {
+        score += 2;
+    }
+    if retry {
+        score += 1;
+    }
+    score
+}
+
+fn select_next_probe(hypotheses: &[Hypothesis], cohorts: &CohortReport) -> Option<Value> {
+    let mut candidates: Vec<(i32, &Hypothesis, bool)> = Vec::new();
+    for hypothesis in hypotheses {
+        if hypothesis.check_status != "none"
+            || hypothesis.check_class != "safe"
+            || hypothesis.check_id.is_empty()
+        {
+            continue;
+        }
+        let outlier = cohorts.by_ip.get(&hypothesis.host).is_some_and(|cohort| {
+            cohort
+                .outliers
+                .iter()
+                .any(|value| value.contains(&format!("{}/", hypothesis.port)))
+        });
+        let score = probe_score(&hypothesis.confidence, &hypothesis.severity, outlier, false);
+        candidates.push((score, hypothesis, outlier));
+    }
+    candidates.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| left.1.host.cmp(&right.1.host))
+            .then_with(|| left.1.port.cmp(&right.1.port))
+    });
+    let (score, hypothesis, outlier) = candidates.first().copied()?;
+    let mut reason = vec![
+        format!("{} severity", hypothesis.severity),
+        format!("{} confidence", hypothesis.confidence),
+        "safe check pending".to_string(),
+    ];
+    if outlier {
+        reason.push("rare port in cohort".to_string());
+    }
+    Some(json!({
+        "id": hypothesis.id,
+        "host": hypothesis.host,
+        "port": hypothesis.port,
+        "service": hypothesis.service,
+        "claim": hypothesis.claim,
+        "check_action": hypothesis.check_action,
+        "check_class": hypothesis.check_class,
+        "score": score,
+        "reason": reason.join(" · "),
+    }))
+}
+
 fn hypothesis_view(hypothesis: &Hypothesis) -> Value {
     json!({
         "id": hypothesis.id,
@@ -1648,6 +1722,7 @@ fn engagement_response(store: &Store, engagement: &Engagement) -> Response {
     }
     let clusters = cluster_signals(&hosts);
     let cohorts = cohort_analysis(&hosts);
+    let next_probe = select_next_probe(&hypotheses, &cohorts);
     let host_views: Vec<Value> = hosts
         .iter()
         .map(|host| {
@@ -1699,6 +1774,7 @@ fn engagement_response(store: &Store, engagement: &Engagement) -> Response {
             "digest": digest,
             "diff": diff,
             "hypotheses": hypotheses.iter().map(hypothesis_view).collect::<Vec<Value>>(),
+            "next_probe": next_probe,
             "findings": findings.iter().map(finding_view).collect::<Vec<Value>>(),
             "checks": checks.iter().map(check_view).collect::<Vec<Value>>(),
             "assistant_runs": assistant_runs.iter().map(|run| json!({
@@ -3460,6 +3536,21 @@ mod tests {
             .any(|signal| signal.contains("all probed ports open")));
         assert!(signals.iter().any(|signal| signal.contains("virtual MAC")));
         assert!(possible_honeypot(&signals), "two signals raise the warning");
+    }
+
+    #[test]
+    fn probe_score_prefers_uncertainty_severity_and_rarity() {
+        assert!(
+            probe_score("low", "high", false, false) > probe_score("high", "low", false, false)
+        );
+        assert_eq!(
+            probe_score("low", "high", true, false),
+            probe_score("low", "high", false, false) + 2
+        );
+        assert_eq!(
+            probe_score("low", "high", false, true),
+            probe_score("low", "high", false, false) + 1
+        );
     }
 
     #[test]
