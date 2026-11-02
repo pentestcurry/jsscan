@@ -17,6 +17,7 @@
     "smb-signing",
     "smbv1",
     "smb-discovery",
+    "smb-readonly",
     "rdp-exposed",
     "winrm-exposed",
     "telnet-exposed",
@@ -35,7 +36,7 @@
     "vmware-auth-exposed",
     "version-lead"
   ],
-  "knowledge_version": "netvapt-20261102-35dabf2b9ad5",
+  "knowledge_version": "netvapt-20261102-ef71b1e407e4",
   "methods": [
     {
       "box": "Both",
@@ -30172,7 +30173,7 @@
       "cpes": [],
       "gain": "medium",
       "id": "netvapt.445.authn-null-session-to-ipc",
-      "interpreter": "",
+      "interpreter": "smb-readonly",
       "kind": "scenario",
       "legacy_id": "",
       "origin": "ports/445-smb.md",
@@ -30184,9 +30185,9 @@
       "products": [],
       "proto": "tcp",
       "rationale": "`STATUS_ACCESS_DENIED` versus a successful anonymous session",
-      "reviewed_at": "",
+      "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "aa70d606a355addbff4f608beb0ae22f127457eb872213a5cbf9626d1f26ba01",
+      "row_hash": "f4c158c515077e37162a6460f87ac7f40be4c5af82d83384ce8ae0f8fa3ea39c",
       "safety": "safe",
       "service": "smb",
       "services": [],
@@ -30196,8 +30197,12 @@
       "source_retrieved_at": "",
       "source_url": "",
       "states": [],
-      "status": "manual",
-      "tools": [],
+      "status": "implemented",
+      "tools": [
+        {
+          "kind": "smb-evidence"
+        }
+      ],
       "versions": []
     },
     {
@@ -30382,7 +30387,7 @@
       "cpes": [],
       "gain": "medium",
       "id": "netvapt.445.authz-anonymous-read-of-sysvol-netlogon",
-      "interpreter": "",
+      "interpreter": "smb-readonly",
       "kind": "scenario",
       "legacy_id": "",
       "origin": "ports/445-smb.md",
@@ -30394,9 +30399,9 @@
       "products": [],
       "proto": "tcp",
       "rationale": "listing returned anonymously",
-      "reviewed_at": "",
+      "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "82a956e5120fb7e6e6dc5a762c9ee6e7861563c1b7dde92bebee22a9f811fe98",
+      "row_hash": "fdbfcef428b316c3d37ed6a851699f96db43c16565a4c9059bf484bce07d14fd",
       "safety": "safe",
       "service": "smb",
       "services": [],
@@ -30406,8 +30411,12 @@
       "source_retrieved_at": "",
       "source_url": "",
       "states": [],
-      "status": "manual",
-      "tools": [],
+      "status": "implemented",
+      "tools": [
+        {
+          "kind": "smb-evidence"
+        }
+      ],
       "versions": []
     },
     {
@@ -30872,7 +30881,7 @@
       "cpes": [],
       "gain": "medium",
       "id": "netvapt.445.configuration-multi-channel-exposure",
-      "interpreter": "",
+      "interpreter": "smb-readonly",
       "kind": "scenario",
       "legacy_id": "",
       "origin": "ports/445-smb.md",
@@ -30884,9 +30893,9 @@
       "products": [],
       "proto": "tcp",
       "rationale": "capability bit",
-      "reviewed_at": "",
+      "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "654fc703a5fc36e4633a6883217584a4b5201a939efd634312488b39c3a44235",
+      "row_hash": "ec5b20b0b67d41c519c5d006535659b063b8ec0bbefd451da755594e9f1f5680",
       "safety": "passive",
       "service": "smb",
       "services": [],
@@ -30896,8 +30905,12 @@
       "source_retrieved_at": "",
       "source_url": "",
       "states": [],
-      "status": "manual",
-      "tools": [],
+      "status": "implemented",
+      "tools": [
+        {
+          "kind": "smb-evidence"
+        }
+      ],
       "versions": []
     },
     {
@@ -31047,7 +31060,7 @@
       "cpes": [],
       "gain": "medium",
       "id": "netvapt.445.configuration-smb1-removal-posture",
-      "interpreter": "",
+      "interpreter": "smb-readonly",
       "kind": "scenario",
       "legacy_id": "",
       "origin": "ports/445-smb.md",
@@ -31059,9 +31072,9 @@
       "products": [],
       "proto": "tcp",
       "rationale": "dialect accepted plus OS build",
-      "reviewed_at": "",
+      "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "2c3c812a22f56b8edde6f70e53712b557020774641aedee7ea6f222507a804dc",
+      "row_hash": "501e7d169f269189e8abd4e3d1801c3d0f4091770d9d02590c1bdebf0a1670ed",
       "safety": "safe",
       "service": "smb",
       "services": [],
@@ -31071,8 +31084,12 @@
       "source_retrieved_at": "",
       "source_url": "",
       "states": [],
-      "status": "manual",
-      "tools": [],
+      "status": "implemented",
+      "tools": [
+        {
+          "kind": "smb-evidence"
+        }
+      ],
       "versions": []
     },
     {
@@ -31082,7 +31099,7 @@
       "cpes": [],
       "gain": "medium",
       "id": "netvapt.445.configuration-smb1-signing-legacy-state",
-      "interpreter": "",
+      "interpreter": "smb-readonly",
       "kind": "scenario",
       "legacy_id": "",
       "origin": "ports/445-smb.md",
@@ -31094,9 +31111,9 @@
       "products": [],
       "proto": "tcp",
       "rationale": "`smb-security-mode` output",
-      "reviewed_at": "",
+      "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "84d51f9c0d1b3784fef773af5f46c93f9977bf22b8c691a99c29dde841558be8",
+      "row_hash": "60772c99f30aa9bbef9845016bf905070025718686299d02528f6ccbdf617546",
       "safety": "passive",
       "service": "smb",
       "services": [],
@@ -31106,8 +31123,12 @@
       "source_retrieved_at": "",
       "source_url": "",
       "states": [],
-      "status": "manual",
-      "tools": [],
+      "status": "implemented",
+      "tools": [
+        {
+          "kind": "smb-evidence"
+        }
+      ],
       "versions": []
     },
     {
@@ -31117,7 +31138,7 @@
       "cpes": [],
       "gain": "medium",
       "id": "netvapt.445.configuration-unix-extensions-samba",
-      "interpreter": "",
+      "interpreter": "smb-readonly",
       "kind": "scenario",
       "legacy_id": "",
       "origin": "ports/445-smb.md",
@@ -31129,9 +31150,9 @@
       "products": [],
       "proto": "tcp",
       "rationale": "`unix extensions` capability",
-      "reviewed_at": "",
+      "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "1d2bb1a51ee5065670cb7df97dce1e13fa7a0764984d9d02adfb94bbca4c4599",
+      "row_hash": "32e5242231e1f50af9a49f335d97f44694e06a228360dc3447a44fe4c4eb81e6",
       "safety": "passive",
       "service": "smb",
       "services": [],
@@ -31141,8 +31162,12 @@
       "source_retrieved_at": "",
       "source_url": "",
       "states": [],
-      "status": "manual",
-      "tools": [],
+      "status": "implemented",
+      "tools": [
+        {
+          "kind": "smb-evidence"
+        }
+      ],
       "versions": []
     },
     {
@@ -31537,7 +31562,7 @@
       "cpes": [],
       "gain": "medium",
       "id": "netvapt.445.discovery-encryption-capability-vs-requirement",
-      "interpreter": "",
+      "interpreter": "smb-readonly",
       "kind": "scenario",
       "legacy_id": "",
       "origin": "ports/445-smb.md",
@@ -31549,9 +31574,9 @@
       "products": [],
       "proto": "tcp",
       "rationale": "capability present, plaintext connect accepted",
-      "reviewed_at": "",
+      "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "98318c7697cd6889421fcf45465f3ab8cf8398c6f012362bbc8e21d7d4aa4708",
+      "row_hash": "48f79434b6722747599e48c7dd1c0d85282bdf202d4bfb612b58539691caf237",
       "safety": "passive",
       "service": "smb",
       "services": [],
@@ -31561,8 +31586,12 @@
       "source_retrieved_at": "",
       "source_url": "",
       "states": [],
-      "status": "manual",
-      "tools": [],
+      "status": "implemented",
+      "tools": [
+        {
+          "kind": "smb-evidence"
+        }
+      ],
       "versions": []
     },
     {
@@ -31572,7 +31601,7 @@
       "cpes": [],
       "gain": "medium",
       "id": "netvapt.445.discovery-hidden-and-administrative-shares",
-      "interpreter": "",
+      "interpreter": "smb-readonly",
       "kind": "scenario",
       "legacy_id": "",
       "origin": "ports/445-smb.md",
@@ -31584,9 +31613,9 @@
       "products": [],
       "proto": "tcp",
       "rationale": "`$`-suffixed share names",
-      "reviewed_at": "",
+      "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "e073ac7b3c08d678265207729a44098c62f71549bcf192428b3c1ceeee99bad8",
+      "row_hash": "314a631ba36de5bcdf6a41d3734e32b85d5a2557cfb892087e011c22a66e1933",
       "safety": "safe",
       "service": "smb",
       "services": [],
@@ -31596,8 +31625,12 @@
       "source_retrieved_at": "",
       "source_url": "",
       "states": [],
-      "status": "manual",
-      "tools": [],
+      "status": "implemented",
+      "tools": [
+        {
+          "kind": "smb-evidence"
+        }
+      ],
       "versions": []
     },
     {
@@ -31642,7 +31675,7 @@
       "cpes": [],
       "gain": "medium",
       "id": "netvapt.445.discovery-negotiate-fingerprint-without-credentials",
-      "interpreter": "",
+      "interpreter": "smb-readonly",
       "kind": "scenario",
       "legacy_id": "",
       "origin": "ports/445-smb.md",
@@ -31654,9 +31687,9 @@
       "products": [],
       "proto": "tcp",
       "rationale": "single dialect selected, capability bitmask",
-      "reviewed_at": "",
+      "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "b9e93c8802893cb73cf007cb2832c4e067a7305bc0c51cce6ff1e403730a0eff",
+      "row_hash": "237a87976b8904b7b7b59614f8877c342e5b619617a0eb5ea847f91ed10bb80d",
       "safety": "safe",
       "service": "smb",
       "services": [],
@@ -31666,8 +31699,12 @@
       "source_retrieved_at": "",
       "source_url": "",
       "states": [],
-      "status": "manual",
-      "tools": [],
+      "status": "implemented",
+      "tools": [
+        {
+          "kind": "smb-evidence"
+        }
+      ],
       "versions": []
     },
     {
@@ -31747,7 +31784,7 @@
       "cpes": [],
       "gain": "medium",
       "id": "netvapt.445.discovery-share-enumeration",
-      "interpreter": "",
+      "interpreter": "smb-readonly",
       "kind": "scenario",
       "legacy_id": "",
       "origin": "ports/445-smb.md",
@@ -31759,9 +31796,9 @@
       "products": [],
       "proto": "tcp",
       "rationale": "share name, type, remark for each",
-      "reviewed_at": "",
+      "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "179f758d6d3dd405f31f8865c2402d37fc72ff06b2ba16fdd531e55c4ffbea15",
+      "row_hash": "48c500290b6a2cf63dd6df3213115fe33baf904b6d56802f0b8f9e4ef9a62d96",
       "safety": "passive",
       "service": "smb",
       "services": [],
@@ -31771,8 +31808,12 @@
       "source_retrieved_at": "",
       "source_url": "",
       "states": [],
-      "status": "manual",
-      "tools": [],
+      "status": "implemented",
+      "tools": [
+        {
+          "kind": "smb-evidence"
+        }
+      ],
       "versions": []
     },
     {
@@ -31782,7 +31823,7 @@
       "cpes": [],
       "gain": "medium",
       "id": "netvapt.445.discovery-share-remarks-leaking-ownership",
-      "interpreter": "",
+      "interpreter": "smb-readonly",
       "kind": "scenario",
       "legacy_id": "",
       "origin": "ports/445-smb.md",
@@ -31794,9 +31835,9 @@
       "products": [],
       "proto": "tcp",
       "rationale": "informational comment text",
-      "reviewed_at": "",
+      "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "01fa25f8c82e258ee8b1a9051f9eddcf72dda168d3c644d10a0e21024d8d37d3",
+      "row_hash": "a3342fd7dbe6192d816eaf603241486e2f87c1717c237f15747e255704822012",
       "safety": "passive",
       "service": "smb",
       "services": [],
@@ -31806,8 +31847,12 @@
       "source_retrieved_at": "",
       "source_url": "",
       "states": [],
-      "status": "manual",
-      "tools": [],
+      "status": "implemented",
+      "tools": [
+        {
+          "kind": "smb-evidence"
+        }
+      ],
       "versions": []
     },
     {
@@ -31852,7 +31897,7 @@
       "cpes": [],
       "gain": "medium",
       "id": "netvapt.445.discovery-smb-compression-capability",
-      "interpreter": "",
+      "interpreter": "smb-readonly",
       "kind": "scenario",
       "legacy_id": "",
       "origin": "ports/445-smb.md",
@@ -31864,9 +31909,9 @@
       "products": [],
       "proto": "tcp",
       "rationale": "compression algorithm list",
-      "reviewed_at": "",
+      "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "6c7dcddfe3ebc004a2158ecad0405187ca13ea5c367be41831631432af4acfc6",
+      "row_hash": "515bb91c5f38a680a9c12660794f6755f2c37ffc9b8d3b6d56d8e9f54244fb88",
       "safety": "passive",
       "service": "smb",
       "services": [],
@@ -31876,8 +31921,12 @@
       "source_retrieved_at": "",
       "source_url": "",
       "states": [],
-      "status": "manual",
-      "tools": [],
+      "status": "implemented",
+      "tools": [
+        {
+          "kind": "smb-evidence"
+        }
+      ],
       "versions": []
     },
     {
@@ -31992,7 +32041,7 @@
       "cpes": [],
       "gain": "medium",
       "id": "netvapt.445.discovery-smb2-3-dialect-ceiling",
-      "interpreter": "",
+      "interpreter": "smb-readonly",
       "kind": "scenario",
       "legacy_id": "",
       "origin": "ports/445-smb.md",
@@ -32004,9 +32053,9 @@
       "products": [],
       "proto": "tcp",
       "rationale": "e.g. 3.0.2 ceiling on a 2012 R2 host",
-      "reviewed_at": "",
+      "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "ef626f56dea854be79e445ad4a614e2242cfa3e14484f8cf509f40c3b7978032",
+      "row_hash": "86820fe87dfc9fc40d75cb5bac379b22808eef0f2657a8644b136a8e25161592",
       "safety": "safe",
       "service": "smb",
       "services": [],
@@ -32016,8 +32065,12 @@
       "source_retrieved_at": "",
       "source_url": "",
       "states": [],
-      "status": "manual",
-      "tools": [],
+      "status": "implemented",
+      "tools": [
+        {
+          "kind": "smb-evidence"
+        }
+      ],
       "versions": []
     },
     {
@@ -58573,6 +58626,7 @@
     "http-get",
     "openssl",
     "smbclient",
+    "smb-evidence",
     "showmount"
   ]
 }

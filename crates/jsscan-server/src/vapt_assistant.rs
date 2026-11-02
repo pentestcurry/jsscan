@@ -1211,6 +1211,31 @@ fn graph_view(
     })
 }
 
+/// A hypothesis dies before testing when the evidence that produced it is gone:
+/// the host disappeared, the port closed, or a version lead no longer matches
+/// the observed product/version. This is the false-positive gate.
+fn false_positive_reason(hypothesis: &Hypothesis, hosts: &[HostEvidence]) -> Option<String> {
+    let Some(host) = hosts.iter().find(|host| host.ip == hypothesis.host) else {
+        return Some("the host is no longer in the engagement evidence".to_string());
+    };
+    if hypothesis.port > 0 {
+        let Some(service) = host.services.get(&(hypothesis.port as i32)) else {
+            return Some("the port is no longer in the engagement evidence".to_string());
+        };
+        if service.state != "open" {
+            return Some(format!("port {} is {}", hypothesis.port, service.state));
+        }
+        if hypothesis.check_class == "version" {
+            let label = version_label(service);
+            return match knowledge::match_lead(&label) {
+                Some(lead) if lead.claim == hypothesis.claim => None,
+                _ => Some("no matching product/version evidence for this lead".to_string()),
+            };
+        }
+    }
+    None
+}
+
 fn hypothesis_view(hypothesis: &Hypothesis) -> Value {
     json!({
         "id": hypothesis.id,
@@ -2260,6 +2285,188 @@ fn http_details(output: &str) -> Value {
     json!({ "server": server, "title": title })
 }
 
+fn interpret_smb(claim: &str, output: &str) -> CheckOutcome {
+    let lower = output.to_ascii_lowercase();
+    let denied = lower.contains("nt_status_access_denied")
+        || lower.contains("logon_failure")
+        || lower.contains("access denied");
+    let dialects = lower.contains("dialects:")
+        || lower.contains("smb-protocols")
+        || lower.contains("smb2")
+        || lower.contains("smb 2");
+    let smb1 = lower.contains("nt lm 0.12")
+        || (lower.contains("smb1") && lower.contains("1.0"));
+    let shares = (lower.contains("sharename") || lower.contains("netname"))
+        && (lower.contains("disk") || lower.contains("ipc"));
+    let admin = lower.contains("admin$") || lower.contains(" c$") || lower.contains("ipc$");
+    let sysvol = lower.contains("sysvol") || lower.contains("netlogon");
+    let encryption = lower.contains("encryption");
+    let compression = lower.contains("compression");
+    let multichannel = lower.contains("multi-channel") || lower.contains("multi_channel");
+    let unix = lower.contains("unix") || lower.contains("posix");
+    let signing_off = lower.contains("message_signing: disabled")
+        || lower.contains("signing enabled but not required")
+        || lower.contains("signing: disabled");
+
+    if claim.contains("negotiate fingerprint") || claim.contains("dialect ceiling") {
+        if dialects {
+            negative(output, "SMB dialect negotiation was observed.")
+        } else {
+            unclear(output)
+        }
+    } else if claim.contains("SMB1 still enabled") || claim.contains("SMB1 removal") {
+        if smb1 {
+            positive(
+                "smb-readonly",
+                "SMBv1 is enabled",
+                "The SMB service accepted the legacy SMB1 dialect.",
+                "high",
+                output,
+            )
+        } else if dialects {
+            negative(output, "SMBv1 is disabled; only SMB2/3 dialects responded.")
+        } else {
+            unclear(output)
+        }
+    } else if claim.contains("share enumeration") {
+        if shares {
+            positive(
+                "smb-readonly",
+                "Anonymous share enumeration succeeded",
+                "The SMB service returned its share list to an unauthenticated client.",
+                "low",
+                output,
+            )
+        } else if denied {
+            negative(output, "Anonymous share enumeration was refused.")
+        } else {
+            unclear(output)
+        }
+    } else if claim.contains("hidden and administrative shares") {
+        if admin {
+            positive(
+                "smb-readonly",
+                "Administrative shares are visible",
+                "The anonymous share list exposes administrative or IPC shares.",
+                "low",
+                output,
+            )
+        } else if shares {
+            negative(output, "No administrative shares were visible anonymously.")
+        } else {
+            unclear(output)
+        }
+    } else if claim.contains("share remarks") {
+        if shares {
+            positive(
+                "smb-readonly",
+                "Share metadata is visible",
+                "The share list includes names or remarks visible to the client.",
+                "info",
+                output,
+            )
+        } else if denied {
+            negative(output, "Share metadata was refused.")
+        } else {
+            unclear(output)
+        }
+    } else if claim.contains("null session") {
+        if shares || admin {
+            positive(
+                "smb-readonly",
+                "Anonymous SMB session is accepted",
+                "An unauthenticated session returned share information.",
+                "high",
+                output,
+            )
+        } else if denied {
+            negative(output, "The anonymous session was refused.")
+        } else {
+            unclear(output)
+        }
+    } else if claim.contains("anonymous read of SYSVOL") {
+        if sysvol {
+            positive(
+                "smb-readonly",
+                "SYSVOL/NETLOGON is visible anonymously",
+                "The anonymous share list exposes a domain logon share.",
+                "high",
+                output,
+            )
+        } else if denied {
+            negative(output, "No anonymous SYSVOL/NETLOGON access was observed.")
+        } else {
+            unclear(output)
+        }
+    } else if claim.contains("encryption capability") {
+        if encryption && (shares || denied) {
+            positive(
+                "smb-readonly",
+                "SMB encryption is optional",
+                "The server advertises encryption while a plaintext SMB session is accepted.",
+                "medium",
+                output,
+            )
+        } else if encryption {
+            unclear(output)
+        } else {
+            negative(output, "SMB encryption capability was not advertised.")
+        }
+    } else if claim.contains("compression capability") {
+        if compression {
+            positive(
+                "smb-readonly",
+                "SMB compression is advertised",
+                "The negotiate response advertises SMB compression support.",
+                "info",
+                output,
+            )
+        } else {
+            negative(output, "SMB compression was not advertised.")
+        }
+    } else if claim.contains("multi-channel") {
+        if multichannel {
+            positive(
+                "smb-readonly",
+                "SMB multi-channel is advertised",
+                "The negotiate response advertises multi-channel support.",
+                "info",
+                output,
+            )
+        } else {
+            negative(output, "SMB multi-channel was not advertised.")
+        }
+    } else if claim.contains("Unix extensions") {
+        if unix {
+            positive(
+                "smb-readonly",
+                "Samba Unix extensions are advertised",
+                "The SMB service advertises Unix/POSIX extensions.",
+                "low",
+                output,
+            )
+        } else {
+            negative(output, "Unix/POSIX extensions were not advertised.")
+        }
+    } else if claim.contains("SMB1 signing") {
+        if signing_off {
+            positive(
+                "smb-readonly",
+                "Legacy SMB signing is not required",
+                "The SMB1 security mode allows unsigned sessions.",
+                "medium",
+                output,
+            )
+        } else if lower.contains("message_signing: required") {
+            negative(output, "Legacy SMB signing is required.")
+        } else {
+            unclear(output)
+        }
+    } else {
+        unclear(output)
+    }
+}
+
 fn interpret(check_id: &str, _port: i32, output: &str) -> CheckOutcome {
     let lower = output.to_ascii_lowercase();
     match check_id {
@@ -2732,6 +2939,7 @@ fn run_tool(
             let output = run_command("smbclient", &args, Duration::from_secs(30))?;
             Ok((command, output))
         }
+        "smb-evidence" => smb_evidence(host, port),
         "showmount" => showmount(host),
         other => Err(format!("unsupported tool kind {other}")),
     }
@@ -2783,6 +2991,24 @@ fn nmap_safe(host: &str, port: i32) -> Result<(String, String), String> {
     );
     let output = run_command("nmap", &args, Duration::from_secs(120))?;
     Ok((command, output))
+}
+
+fn smb_evidence(host: &str, port: i32) -> Result<(String, String), String> {
+    let scripts = "smb-protocols,smb2-security-mode,smb2-capabilities,smb2-time,smb-enum-shares,smb-os-discovery,smb-security-mode";
+    let (nmap_command, nmap_output) = nmap_script(host, port, scripts)?;
+    let args = vec![
+        "-L".to_string(),
+        format!("//{host}"),
+        "-N".to_string(),
+        "-p".to_string(),
+        port.to_string(),
+    ];
+    let smb_command = format!("smbclient -L //{host} -N -p {port}");
+    let smb_output = run_command("smbclient", &args, Duration::from_secs(30)).unwrap_or_default();
+    Ok((
+        format!("{nmap_command}; {smb_command}"),
+        format!("{nmap_output}\n[smbclient]\n{smb_output}"),
+    ))
 }
 
 fn nmap_script(host: &str, port: i32, script: &str) -> Result<(String, String), String> {
@@ -3035,7 +3261,11 @@ pub fn run_check(store: Option<&Store>, engagement_id: &str, hypothesis_id: &str
     };
     let (command, output) = action;
     let finished_at = now_rfc3339_nano();
-    let outcome = interpret(&hypothesis.check_id, hypothesis.port as i32, &output);
+    let outcome = if hypothesis.check_id == "smb-readonly" {
+        interpret_smb(&hypothesis.claim, &output)
+    } else {
+        interpret(&hypothesis.check_id, hypothesis.port as i32, &output)
+    };
     let result = json!({
         "verdict": outcome.verdict,
         "title": outcome.title,
@@ -3106,6 +3336,94 @@ pub fn run_check(store: Option<&Store>, engagement_id: &str, hypothesis_id: &str
             "check": check_view(&check),
             "finding": finding.as_ref().map(finding_view),
             "hypothesis": refreshed.as_ref().map(hypothesis_view),
+        }),
+    )
+}
+
+/// `POST /api/m/netvapt/engagements/{id}/assess` - apply the false-positive
+/// gate to every hypothesis, then run every safe, unchecked check and record
+/// the confirmations as findings. Manual and version rows are left untouched
+/// unless the evidence no longer supports them.
+pub fn assess(store: Option<&Store>, engagement_id: &str) -> Response {
+    let Some(store) = store else {
+        return Response::json(500, json!({ "error": "no store configured" }));
+    };
+    let Some(engagement) = store.get_engagement(engagement_id).ok().flatten() else {
+        return Response::json(404, json!({ "error": "engagement not found" }));
+    };
+    let hosts = match collect_evidence(store, &engagement) {
+        Ok(hosts) => hosts,
+        Err(error) => return Response::json(500, json!({ "error": error })),
+    };
+    let hypotheses = match store.hypotheses(engagement_id) {
+        Ok(rows) => rows,
+        Err(error) => return Response::json(500, json!({ "error": error.to_string() })),
+    };
+    let mut false_positives = 0usize;
+    let mut tested = 0usize;
+    let mut findings = 0usize;
+    let mut failed = 0usize;
+    let mut manual = 0usize;
+    let mut skipped = 0usize;
+    let queue_running = crate::vapt_queue::is_running(engagement_id);
+    for hypothesis in hypotheses {
+        if matches!(hypothesis.status.as_str(), "confirmed" | "dismissed") {
+            skipped += 1;
+            continue;
+        }
+        if let Some(reason) = false_positive_reason(&hypothesis, &hosts) {
+            let result = json!({
+                "verdict": "false-positive",
+                "summary": reason,
+                "evidence": "",
+            })
+            .to_string();
+            let _ = store.set_hypothesis_check(&hypothesis.id, "done", &result);
+            let _ = store.set_hypothesis_status(&hypothesis.id, "dismissed");
+            let _ = store.resolve_findings_for_hypothesis(
+                engagement_id,
+                &hypothesis.id,
+                "resolved",
+            );
+            false_positives += 1;
+            continue;
+        }
+        if hypothesis.check_class == "retired" {
+            skipped += 1;
+            continue;
+        }
+        if hypothesis.check_class != "safe" || hypothesis.check_id.is_empty() {
+            manual += 1;
+            continue;
+        }
+        if hypothesis.check_status != "none" {
+            skipped += 1;
+            continue;
+        }
+        if queue_running {
+            skipped += 1;
+            continue;
+        }
+        let response = run_check(Some(store), engagement_id, &hypothesis.id);
+        if response.status != 200 {
+            failed += 1;
+            continue;
+        }
+        tested += 1;
+        let parsed = serde_json::from_slice::<Value>(&response.body).unwrap_or(Value::Null);
+        if parsed["finding"].is_object() {
+            findings += 1;
+        }
+    }
+    Response::json(
+        200,
+        json!({
+            "false_positives": false_positives,
+            "tested": tested,
+            "findings": findings,
+            "failed": failed,
+            "manual": manual,
+            "skipped": skipped,
         }),
     )
 }
@@ -3714,6 +4032,49 @@ mod tests {
         assert_eq!(graph_stop_reason(0, 0, false), "no runnable edge");
         assert_eq!(graph_stop_reason(1, 1, true), "operator stopped");
         assert!(graph_stop_reason(GRAPH_BUDGET + 1, 0, false).starts_with("budget:"));
+    }
+
+    #[test]
+    fn smb_readonly_understands_share_and_signing_evidence() {
+        let shares = "Sharename       Type      Comment\n--------       ----      -------\nIPC$            IPC       Remote IPC\nC$              Disk      Default share";
+        let null = interpret_smb("AuthN — null session to IPC$", shares);
+        assert_eq!(null.verdict, "confirmed");
+        assert_eq!(null.severity, "high");
+
+        let denied = interpret_smb(
+            "AuthN — null session to IPC$",
+            "session setup failed: NT_STATUS_ACCESS_DENIED",
+        );
+        assert_eq!(denied.verdict, "negative");
+
+        let dialect = interpret_smb(
+            "Discovery — SMB2/3 dialect ceiling",
+            "| smb-protocols:\n|   dialects:\n|     2.0.2\n|_    3.1.1",
+        );
+        assert_eq!(dialect.verdict, "negative");
+
+        let signing = interpret_smb(
+            "Configuration — SMB1 signing (legacy) state",
+            "message_signing: disabled",
+        );
+        assert_eq!(signing.verdict, "confirmed");
+    }
+
+    #[test]
+    fn the_false_positive_gate_rejects_a_stale_version_lead() {
+        let mut host = host_with_ports(&[(445, "microsoft-ds")]);
+        host.ip = "192.168.1.10".to_string();
+        let mut lead = test_hypothesis(445, "proposed", "none");
+        lead.check_class = "version".to_string();
+        lead.check_id.clear();
+        lead.claim =
+            "Apache HTTP Server may match CVE-2021-41773 / CVE-2021-42013".to_string();
+        assert!(false_positive_reason(&lead, &[host.clone()]).is_some());
+
+        let mut manual = test_hypothesis(445, "proposed", "none");
+        manual.check_class = "manual".to_string();
+        manual.check_id.clear();
+        assert!(false_positive_reason(&manual, &[host]).is_none());
     }
 
     #[test]

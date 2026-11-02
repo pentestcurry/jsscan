@@ -164,6 +164,7 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ),
     ("/api/m/netvapt/engagements/{}/checks/queue/stop", &["POST"]),
     ("/api/m/netvapt/engagements/{}/analyze", &["POST"]),
+    ("/api/m/netvapt/engagements/{}/assess", &["POST"]),
     ("/api/m/netvapt/engagements/{}/authorization", &["POST"]),
     ("/api/m/netvapt/engagements/{}/hypotheses/{}", &["POST"]),
     ("/api/m/netvapt/engagements/{}/hypotheses/{}/run", &["POST"]),

@@ -1,5 +1,5 @@
 {
-  "_generated": "generated from netvapt-20261102-35dabf2b9ad5; do not edit",
+  "_generated": "generated from netvapt-20261102-ef71b1e407e4; do not edit",
   "approaches": [
     {
       "check": "nmap -Pn -p{port} --script ftp-anon {ip}",

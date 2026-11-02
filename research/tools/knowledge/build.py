@@ -24,10 +24,11 @@ LEGACY = ROOT / "data" / "vapt" / "approaches.json"
 SCHEMA_VERSION = 1
 TOOL_KINDS = [
     "nmap-script", "nmap-service", "tcp-banner", "tcp-probe",
-    "http-get", "openssl", "smbclient", "showmount",
+    "http-get", "openssl", "smbclient", "smb-evidence", "showmount",
 ]
 INTERPRETERS = [
-    "smb-signing", "smbv1", "smb-discovery", "rdp-exposed", "winrm-exposed",
+    "smb-signing", "smbv1", "smb-discovery", "smb-readonly",
+    "rdp-exposed", "winrm-exposed",
     "telnet-exposed", "ftp-exposed", "redis-open", "mongo-open", "elastic-open",
     "memcached-open", "database-exposed", "tls-endpoint", "http-surface",
     "printer-exposed", "nfs-exposed", "vnc-exposed", "ssh-exposed",
@@ -170,7 +171,7 @@ def port_rows(path: Path) -> list[dict]:
             "reviewed_at": cs[8],
             "gain": cs[9].lower(),
             "tools": parse_tools(cs[10]),
-            "interpreter": "",
+            "interpreter": cs[12].strip() if len(cs) > 12 and cs[12].strip() not in {"", "-"} else "",
             "rollback": "" if cs[11] in {"", "-"} else cs[11],
             "origin": f"ports/{path.name}",
         })

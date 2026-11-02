@@ -197,6 +197,13 @@ impl App {
                     Response::json(405, json!({ "error": "method not allowed" }))
                 }
             }
+            "/api/m/netvapt/engagements/{}/assess" => {
+                if method == "POST" {
+                    crate::vapt_assistant::assess(self.store.as_ref(), &params[0])
+                } else {
+                    Response::json(405, json!({ "error": "method not allowed" }))
+                }
+            }
             "/api/m/netvapt/engagements/{}/authorization" => {
                 if method == "POST" {
                     crate::vapt_assistant::set_authorization(

@@ -20,22 +20,22 @@
     },
     "netvapt": {
       "counts": {
-        "implemented": 24,
-        "manual": 1593,
+        "implemented": 37,
+        "manual": 1580,
         "out_of_scope": 0,
         "queued": 0,
         "retired": 2,
-        "runnable": 24,
+        "runnable": 37,
         "safe": 1537,
         "state_changing": 82
       },
       "file": "netvapt/catalog.json",
-      "knowledge_version": "netvapt-20261102-35dabf2b9ad5",
+      "knowledge_version": "netvapt-20261102-ef71b1e407e4",
       "rows": 1619,
       "schema_version": 1,
-      "sha256": "3d4b641b79a5c1cdd1f308c2e12ff6c8db26e773e6b985f159112dfc2ce5f078"
+      "sha256": "0e93aed4057d28f3fcb0f19aaaa179e8c25961720995664f51f11d2cc0b1ab56"
     }
   },
   "schema_version": 1,
-  "source_digest": "11146000fae1cbbe93a09eaf50caa5a9ae7e7418b5f603ef7a933ca5eae0103c"
+  "source_digest": "a0441a65282b9f9316d7395a13b7df8c36f88d2cfafb54b21357541002c217cc"
 }

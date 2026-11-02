@@ -148,6 +148,7 @@ const TOOL_KINDS: &[&str] = &[
     "http-get",
     "openssl",
     "smbclient",
+    "smb-evidence",
     "showmount",
 ];
 

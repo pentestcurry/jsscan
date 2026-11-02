@@ -1538,6 +1538,7 @@
 
         <div class="actions">
           <button type="button" class="btn" id="eng-refresh" title="Recompile hypotheses from the linked runs. This does not scan the network or execute checks.">Recompile hypotheses</button>
+          <button type="button" class="btn secondary" id="eng-assess" title="Dismiss hypotheses the evidence no longer supports, then run every safe unchecked check and record confirmations as findings.">Assess automatically</button>
           <span class="muted" id="eng-queue-status">Preparing safe checks…</span>
           <button type="button" class="btn ghost small" id="eng-queue-stop" hidden>Stop after current</button>
           <a class="btn secondary" href="/api/m/netvapt/engagements/${encodeURIComponent(id)}/report">Export report</a>
@@ -1679,6 +1680,26 @@
       } catch (err) {
         btn.disabled = false;
         btn.textContent = "Recompiling…";
+        showToast(err.message || String(err), "error");
+      }
+    });
+
+    document.getElementById("eng-assess")?.addEventListener("click", async (event) => {
+      const btn = event.currentTarget;
+      btn.disabled = true;
+      btn.textContent = "Assessing…";
+      try {
+        const result = await api(`/api/m/netvapt/engagements/${encodeURIComponent(id)}/assess`, {
+          method: "POST",
+        });
+        showToast(
+          `False positives ${result.false_positives} · tested ${result.tested} · findings ${result.findings} · manual ${result.manual}`,
+          "ok",
+        );
+        renderEngagement(id, { preserveScroll: true });
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = "Assess automatically";
         showToast(err.message || String(err), "error");
       }
     });
