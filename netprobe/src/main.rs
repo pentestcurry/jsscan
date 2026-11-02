@@ -16,6 +16,7 @@ mod passive;
 mod proto;
 mod ptr;
 mod route;
+mod ssdp;
 
 use pnet::datalink::{self, Channel, Config, DataLinkReceiver, DataLinkSender, NetworkInterface};
 use pnet::ipnetwork::IpNetwork;
@@ -947,6 +948,33 @@ fn run() -> Result<(), Fail> {
                 .map_err(io_fail)?;
             }
             pacer.wait();
+        }
+    }
+
+    // Phase 3.7 — SSDP/UPnP self-description. A device that publishes a name,
+    // manufacturer, model or device type is telling us what it is. The fetch is
+    // limited to the responder's own address inside the scanned CIDR.
+    let responders = ssdp::probe(&net, sender);
+    if !responders.is_empty() {
+        proto::emit(
+            &mut out,
+            &proto::Event::progress("ssdp", 0, responders.len() as u32, hosts.len() as u32),
+        )
+        .map_err(io_fail)?;
+        for responder in responders {
+            let facts = ssdp::facts(&responder);
+            record_host(
+                &mut out,
+                &mut hosts,
+                &oui,
+                responder.ip,
+                None,
+                "ssdp",
+                0,
+                &[],
+                &facts,
+            )
+            .map_err(io_fail)?;
         }
     }
 

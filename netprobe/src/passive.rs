@@ -226,11 +226,9 @@ fn dhcp_options(payload: &[u8]) -> (Option<String>, Vec<String>) {
                     hostname = Some(name);
                 }
             }
-            55 => {
-                if !value.is_empty() {
-                    let list: Vec<String> = value.iter().map(|byte| byte.to_string()).collect();
-                    facts.push(format!("prl={}", list.join(",")));
-                }
+            55 if !value.is_empty() => {
+                let list: Vec<String> = value.iter().map(|byte| byte.to_string()).collect();
+                facts.push(format!("prl={}", list.join(",")));
             }
             60 => {
                 let vendor = fact_text(value);
@@ -238,10 +236,8 @@ fn dhcp_options(payload: &[u8]) -> (Option<String>, Vec<String>) {
                     facts.push(format!("vendor_class={vendor}"));
                 }
             }
-            61 => {
-                if !value.is_empty() {
-                    facts.push(format!("client_id={}", fact_hex(value)));
-                }
+            61 if !value.is_empty() => {
+                facts.push(format!("client_id={}", fact_hex(value)));
             }
             _ => {}
         }
