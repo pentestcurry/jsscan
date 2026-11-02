@@ -22,6 +22,7 @@ use url::Url;
 
 use crate::html::resolve_ref;
 
+#[allow(clippy::expect_used)]
 fn loc_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)<loc>\s*([^<]+)\s*</loc>").expect("loc regex"))

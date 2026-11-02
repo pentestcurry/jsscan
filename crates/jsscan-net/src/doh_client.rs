@@ -42,7 +42,9 @@ impl<'a> DohClient<'a> {
     }
 
     /// Ask one endpoint. `None` means "no usable answer from this endpoint".
-    fn ask(&self, endpoint: &str, name: &str, qtype: u16) -> Option<(Vec<DnsAnswer>, u8)> {
+    /// `Some` carries the raw message and its RCODE — the raw bytes stay available
+    /// because owner names and compressed rdata parse only against the whole reply.
+    fn ask(&self, endpoint: &str, name: &str, qtype: u16) -> Option<(Vec<u8>, u8)> {
         let query = build_query(name, qtype);
         let (status, body) = self.transport.get(endpoint, &query).ok()?;
         if status != 200 {
@@ -51,7 +53,8 @@ impl<'a> DohClient<'a> {
         if body.len() > MAX_BODY_BYTES || body.len() < 12 {
             return None;
         }
-        parse_answers(&body).ok()
+        let (_, rcode) = parse_answers(&body).ok()?;
+        Some((body, rcode))
     }
 
     /// Ask every endpoint and report both the answers and what they collectively
@@ -62,10 +65,12 @@ impl<'a> DohClient<'a> {
 
         for endpoint in &self.endpoints {
             match self.ask(endpoint, name, qtype) {
-                Some((endpoint_answers, rcode)) => {
+                Some((body, rcode)) => {
                     results.push(EndpointResult::answered(rcode));
                     if answers.is_empty() {
-                        answers = endpoint_answers;
+                        if let Ok((endpoint_answers, _)) = parse_answers(&body) {
+                            answers = endpoint_answers;
+                        }
                     }
                 }
                 None => results.push(EndpointResult::failed()),
@@ -73,6 +78,31 @@ impl<'a> DohClient<'a> {
         }
 
         (answers, quorum(&results))
+    }
+
+    /// Ask every endpoint for one record type and return the first usable answer
+    /// message with what the endpoints collectively proved.
+    ///
+    /// The message is returned raw on purpose: owner names and compressed rdata
+    /// (`parse_named_records`) resolve only against the whole reply, so the caller
+    /// parses rather than this client copying fragments out of context.
+    pub fn query_message(&self, name: &str, qtype: u16) -> (Option<Vec<u8>>, Existence) {
+        let mut results = Vec::with_capacity(self.endpoints.len());
+        let mut message = None;
+
+        for endpoint in &self.endpoints {
+            match self.ask(endpoint, name, qtype) {
+                Some((body, rcode)) => {
+                    results.push(EndpointResult::answered(rcode));
+                    if message.is_none() {
+                        message = Some(body);
+                    }
+                }
+                None => results.push(EndpointResult::failed()),
+            }
+        }
+
+        (message, quorum(&results))
     }
 
     /// Does the host publish an ECH config?
@@ -196,5 +226,32 @@ mod tests {
         let client = DohClient::new(&fake, vec!["https://a.test/q".to_string()]);
         let (_, existence) = client.query("example.com", crate::dns::TYPE_HTTPS);
         assert_eq!(existence, Existence::Unknown, "8 bytes cannot be a header");
+    }
+
+    #[test]
+    fn query_message_returns_the_raw_reply_with_the_quorum_verdict() {
+        let fake = Fake::new(vec![Ok((200, header(3, 0, 0))), Ok((200, header(3, 0, 0)))]);
+        let client = DohClient::new(
+            &fake,
+            vec![
+                "https://a.test/q".to_string(),
+                "https://b.test/q".to_string(),
+            ],
+        );
+        let (message, existence) = client.query_message("gone.test", crate::dns::TYPE_A);
+        assert_eq!(existence, Existence::NxDomain);
+        assert!(message.is_some(), "a confirmed answer carries its bytes");
+
+        let failing = Fake::new(vec![Err("timeout".to_string()), Err("reset".to_string())]);
+        let client = DohClient::new(
+            &failing,
+            vec![
+                "https://a.test/q".to_string(),
+                "https://b.test/q".to_string(),
+            ],
+        );
+        let (message, existence) = client.query_message("gone.test", crate::dns::TYPE_A);
+        assert_eq!(existence, Existence::Unknown);
+        assert!(message.is_none(), "no endpoint answered, so no message");
     }
 }

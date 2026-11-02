@@ -4679,6 +4679,246 @@ machine's DNS. TTL, CNAME chains, the port sweep, TLS validity and tech hints ar
 rather than guessed: they need a DNS client that reports record data and a certificate
 verifier.
 
+### 3.169 P2: version leads, retest/resolution, diff and TLS/HTTP details (2026-11-01)
+
+A local, deterministic version-intelligence table now turns exposed service
+fingerprints into CVE leads: OpenSSH 8.5p1–9.7p1 (CVE-2024-6387), Apache 2.4.49/2.4.50
+(CVE-2021-41773/42013), vsftpd 2.3.4 (CVE-2011-2523), Exim 4.87–4.91 (CVE-2019-10149)
+and nginx 0.6.18–1.20.0 (CVE-2021-23017). Leads carry a CPE, severity and remediation,
+are cached by fingerprint, and are marked `version lead` — they are hypotheses to
+verify, never auto-confirmed.
+
+Findings can be retested or manually resolved. A retest reruns the underlying safe
+check; if it no longer reproduces, the finding is marked `resolved`, and reopening is
+one click. The API accepts a status transition and the report prints the finding state.
+
+The engagement page compares the two most recent completed runs: hosts added/removed and
+open ports added/removed, with both runs' profiles shown so a probe-vs-advanced comparison
+is explicit. TLS and HTTP check results now carry structured details (subject, issuer,
+expiry; server, title), displayed with the verdict.
+
+Verified on the lab engagement: the advanced run added `902` and `912` against the
+discovery run; a temporary finding was retested from `open` to `resolved` through the
+browser; TLS/HTTP parsers, CVE range matching and the check/finding store tests pass.
+Scheduled re-runs remain the next P2 item.
+
+### 3.168 P1: authorized safe checks, findings and report (2026-11-01)
+
+Hypotheses now carry a target port/service, a safe-check action and a check status.
+An engagement must have a non-empty authorization before any check runs; the target
+must be an in-scope host in the linked evidence; only `safe` actions are accepted.
+Intrusive actions are refused by the server, not merely hidden in the UI.
+
+The first safe-check library is read-only: SMB signing/protocols/OS discovery, RDP
+NTLM info, WinRM HTTP, Telnet/printer/database banner reads, anonymous FTP, Redis
+PING/INFO, MongoDB info, Elasticsearch root, Memcached stats, TLS certificate, HTTP
+headers/title, NFS exports, VNC info and SSH auth methods. Every execution is stored
+in `engagement_checks` with command, output, parsed verdict and timestamps.
+
+A confirmed check writes `engagement_findings` (severity, evidence, remediation),
+sets the hypothesis to `confirmed`, and shows a finding badge; a negative result
+dismisses the hypothesis; inconclusive output leaves it open. The engagement page
+now has an authorization form and check-locked warning, a Run safe check action,
+a findings section, a check audit and an Export report link. The Markdown report
+contains scope/authorization, devices, findings with evidence, hypotheses and the
+check audit.
+
+Verified on the lab segment: SMB signing was correctly required on `.97` and `.1`
+(negative, hypotheses dismissed); SMBv1 dialect parsing now dismisses when only
+SMB2/3 respond; the API refuses checks without authorization and the report renders.
+Unit tests cover confirmed SMB-signing and Redis outputs, negative signing, and the
+SMBv1 dialect case; the store test covers check and finding round-trips.
+
+### 3.167 Dashboard: the VAPT Assistant becomes a first-class tool (2026-11-01)
+
+The module registry now calls the network tool **VAPT Assistant** and points its home at
+`#/m/netvapt/engagements`. That page is the new overview: engagements, active count,
+hypotheses, tokens used and cache hits; the four-step flow; unlinked finished runs with a
+**Create engagement** action; and the engagement table. The discovery form is now
+**Network discovery**, step one, with a back link; the run and engagement pages link back
+to the assistant. The header nav, switcher, breadcrumb and page title follow the new name,
+and the Go descriptor is kept in parity.
+
+### 3.166 The VAPT assistant, P0: engagement, context compiler, hypotheses, budget (2026-11-01)
+
+Engagements are now a first-class object. A discovery run creates one
+(`POST /api/m/netvapt/engagements`); the run is linked, and every deep scan started
+from it carries `engagement_id`, so the assistant sees discovery and advanced-recon
+evidence together. The Network Recon page lists engagements; the run page links to
+its engagement. The one-click **Advanced recon** creates the engagement first when
+the discovery run has none.
+
+The **context compiler** merges linked runs into one compact digest: host, names,
+MAC/vendor/OS, open services and risk tags. In the lab run that is 154 tokens for the
+discovery evidence and 223 once the advanced run is linked — compiled locally, with no
+model call. The digest is what an LLM layer will receive; raw nmap/nuclei output never
+is.
+
+A deterministic rule set turns services into hypotheses: SMB signing/SMBv1/OS
+disclosure, RDP, WinRM, Telnet, FTP, Redis/Mongo/Elasticsearch/Memcached, exposed
+SQL databases, TLS, HTTP surfaces, printers, NFS, VNC, SSH and unmanaged devices.
+Each hypothesis carries a claim, rationale, confidence, severity and a concrete check
+command. Templates are cached by a service/rule fingerprint; re-analysing the lab host
+created 0 new hypotheses and produced 3 cache hits.
+
+The assistant ledger records `model=rules`, `0/0` tokens, cache hits and the compiled
+context size. The engagement page shows the budget meter, device table, hypotheses
+with Confirm/Dismiss/Reopen, the compiled context and the ledger. The default budget is
+20,000 tokens and rules mode spends none of it.
+
+Verified: engagement create → 3 hypotheses / 154 context tokens; advanced recon linked
+→ 2 runs / 223 context tokens, services `135/msrpc`, `445/microsoft-ds`,
+`902/iss-realsecure`, `912/apex-mesh`; re-analyse → 0 new, 3 cache hits; confirm →
+persisted; browser panel and dashboard smoke pass.
+
+### 3.165 One-click Advanced recon after scope (2026-10-31)
+
+The deep-scan bar now has an **Advanced recon** action. It uses the checked hosts, or every
+in-scope host when nothing is checked, and starts a run with the new `advanced` profile:
+top-1000 TCP plus full `nmap -sV` version detection (no `--version-light`) on every open
+port. The profile is external-only and forces service detection; the server's catalog
+exposes it, so it is also selectable manually.
+
+This is the automated identify → scope → information-gathering path: discover, uncheck
+out-of-scope devices, press Advanced recon. The result carries ports, service/version
+labels, hostnames, MAC/vendor and OS hints, plus the risk badges. The next passes
+(web/database/CTF, TLS and credential validation) can build on the same in-scope set.
+
+### 3.164 Recon-first VAPT: identify, exclude, then scan (2026-10-31)
+
+The network module now follows the assessment order instead of jumping straight to a
+scan. A discovery run's device table has an **In scope** checkbox per host; unchecking
+one persists `net_hosts.excluded` through `POST /api/m/netvapt/runs/{id}/exclude`. An
+excluded device stays in the row set as evidence, dimmed, but is skipped by the header
+select-all, the new **Select in-scope** action, and the deep-scan selection. **Exclude
+selected** applies the same flag to every checked host in one call. Scope is per run, so
+the discovery run is the record of what the operator chose to assess.
+
+The run header now reports `N in scope · M excluded · K high-signal service(s)`, and each
+device's ports carry risk badges derived from the open set: SMB, RDP, WinRM, Telnet, FTP,
+database ports, printers, admin UIs, NFS and VNC. That is the recon finding — services
+that should not be reachable from the assessed segment — before any deep scan or exploit
+work starts. The intended flow is: discover → mark exclusions → Select in-scope → choose
+profile/engine → Scan selected (multiple hosts automatically use an external engine).
+
+### 3.163 Scan options stop being dropped; nuclei gets a real opt-out (2026-10-31)
+
+`POST /api/scans` used to rebuild the stored options from a two-field subset
+(`domain`, `archived_bundles`), so `unlimited`, the nuclei config and the crawl
+flags were silently discarded. The whole request body is now parsed as `Options`
+and stored, and the URI page's toggles are merged into the stored row before the
+crawl is queued. That makes "Unlimited nuclei + enum" real on both the start form
+and the URI page, and fixes every other toggle the URI page already exposed.
+
+Nuclei can now be opted out per scan (`skip_nuclei`, start-form checkbox and URI
+page "Run nuclei" toggle). The runner reads the stored flag and skips only the
+post-crawl vulnerability pass; the crawl, URLs, parameters and secrets are
+unaffected. The Nuclei tab says it was skipped instead of looking empty.
+
+The source/tool picker is gone: the start form caches `/api/tools` and sends every
+available passive source and installed tool. A scan with a non-empty source/tool
+list now enumerates even without `JSSCAN_ENUM`, so "use every tool" is the actual
+behaviour rather than a UI-only claim.
+
+Network Recon's runs list gained `Prev`/`Next` paging over the 200 fetched runs
+(the old "Show N" control only truncated the list), and the Started column now
+renders a local, human time with the raw ISO value in `title`.
+
+### 3.162 Network VAPT: Naabu, service labels, and discovery → select → deep scan (2026-10-31)
+
+The LAN module now treats discovery and targeted scanning as two steps. A finished run's
+device table carries a checkbox per host and a deep-scan bar (engine + profile + "Scan
+selected"); the selection becomes a comma-separated set of `/32` targets and starts a new run,
+so a `/24` sweep no longer has to be repeated with every wide profile. Multiple selected hosts
+and external-only profiles move the engine off the built-in helper automatically.
+
+`nmap -sV` runs once after a scan over the open ports (bounded to 256 hosts / 512 ports,
+cancellable, 150 s cap) and stores a service label per port; the UI folds it into the
+"Ports / services" column (`135/open · msrpc`). The pass is opt-out per run
+(`service_detection: false`) and silently no-ops when nmap is absent.
+
+Naabu joins nmap and RustScan as an external engine (`-host … -silent -json`, top-1000, full,
+rate), with a JSON-line parser; `~/go/bin` is searched so a `go install`ed binary is found.
+The profile catalog stays server-owned; top-1000 and full still require an external engine.
+
+Verified on 192.168.29.97: Naabu probe → 445, top-1000 → 135,445,902,912; built-in windows
+profile → `135/open · msrpc`, `445/open · microsoft-ds`; nmap deep scan over two selected hosts
+→ both rows; dashboard smoke and a browser check of the selection bar pass.
+
+### 3.161 Rust cutover, wave 46 follow-up 3: routed runs fill MAC and vendor (2026-10-31)
+
+A routed discovery probes through the gateway and cannot see ARP — the netvapt run worker
+now enriches its outcome through WSL interop: the Windows host's ARP cache (populated by the
+SYN sweep itself) fills the MAC (source `win-arp`), and the IEEE OUI table (`data/oui.txt`,
+40,426 vendors) fills the vendor. Multicast group memberships filtered. Verified on the
+operator's LAN: 18 of 19 MACs, 17 of 19 vendors. Interop-gated — a plain Linux deployment
+stays honestly empty.
+
+### 3.160 Rust cutover, wave 46 follow-up: the LAN module made whole (2026-10-31)
+
+Live use of the Network Recon page surfaced and fixed: the helper resolver hiding the
+deployed `bin/netprobe` (path-carrying candidates were PATH-joined instead of checked
+directly); delete-while-running leaving the per-network in-flight slot claimed (the probe
+now takes a cancellation switch — watchdog kills the helper, the run is stamped
+`cancelled · stopped by operator`, and DELETE waits for the unwind before removing rows);
+batch deletion in the runs list (checkboxes, select-all, Delete selected with per-run
+failures named); `os_hint` derived from each SYN reply's TTL — routed runs now classify
+every device (17/17 on the operator's LAN: Linux/Unix at TTL 63, Windows at 127); a
+routed-mode note in the run view explaining why MAC/vendor/names stay empty; and the
+navigation wiring — "Scan again" on the run detail, "← Network Recon" back link, the header
+switcher tracking the open module, and the header's Network Recon link hiding on the Tools
+landing where the tool cards are the navigation.
+
+### 3.159 Rust cutover, wave 46 retested; improvements (2026-10-31)
+
+The full battery re-ran after the wave: 844 workspace tests, clippy and fmt clean, the
+mutation gate identical, the route gate 33/34 with 0 differing, the stress API suite 115/115,
+the dashboard smoke green, and the CDP clicker 214/214 — on both servers. Three things came
+out of it:
+
+- **The export "slowness" was the debug build.** Release Rust serves the largest scan's
+  113 MB export in 3.3 s; Go takes 7.4 s — the port is more than twice as fast where it was
+  reported twice as slow.
+- **`jsscan-policy`'s test gap is closed** (`go_suite.rs`): the Go tier-0/tier-A suite
+  transcribed, passing unchanged.
+- **The clicker instrument was repaired three ways** and now runs green on both servers:
+  its flows target the current routes (`#/scan`, not the Tools landing at `#/`), wait for
+  controls instead of sleeping fixed intervals, and skip the destructive lifecycle controls
+  (Crawl start, Scan again, Clear crawl, Proxy replay, Render DOM, Verify secrets) whose
+  walk-clicks queued real runs that rewrote the seeded fixture — the root cause of the
+  URI-search flow finding an empty in-scope list on both servers.
+
+### 3.158 Rust cutover, wave 46: every button on the dashboard (2026-10-31)
+
+The stress API suite runs 115/115 against the Rust server: header names are canonical on
+the wire, HEAD is answered like Go's mux, a finished scan refuses a resume with 409, the
+server honours `--policy`/`--addr`, `POST /api/scans/{id}/replay` sends the scan's verified
+routes and replayable parameter rows through a loopback proxy (absolute-URI for http,
+CONNECT for https, 200-request cap, skips explained), and `GET /api/vdp/{domain}` runs the
+full authorisation lookup — security.txt, the five platform scope dumps, policy documents
+with markdown twins, the bounded own-site probe — storing the record and answering on the
+first click of a domain nobody scanned before. The dashboard smoke renders every view; the
+browser clicker sits at parity with the Go oracle in this environment.
+
+### 3.157 Rust cutover, wave 45: the live probe pipeline (2026-10-30)
+
+The Rust scan now runs the full liveness stage Go runs: DoH resolution (A/AAAA, CNAME chains,
+MX/TXT/NS records) with the system resolver as the outage fallback; one guarded socket per
+probe — no redirect followed, HTTP/1.1 only, the body capped at the wildcard's 4 KiB window;
+TLS validity from the presented chain against the webpki roots; the full TLS analyzer
+(version, cipher, ALPN, certificates, JA4S from the recorded server flight) on alive hosts
+and open TLS ports; the alternative-port sweep; takeover detection with the DoH quorum; and
+the ECH pass. Hosts classified `dangling`, `dns_only`, `alive_restricted` and
+`wildcard_clone` reach the store, the passive header/cookie/WAF observations from probe
+responses persist as findings, and stage warnings merge into `scans.warnings_json`.
+
+Armed by the same process-level switch as the nuclei pass; the runner's tests inject fake
+transports and run the same `check` orchestration with the optional halves absent. Known
+divergences are recorded in the module docs: DoH-first resolution (no `/etc/hosts` on the
+primary path), the quorum folded into the DoH resolver, no TLS 1.0/1.1 handshakes, and a
+`client_config_sha256` that identifies the Rust client. The first live scan from the Rust
+server is the value gate for the probe path.
+
 ### 3.156 Rust cutover, wave 44: the archived-bundle pass (2026-10-29)
 
 An opted-in scan now asks the public archive for the bundles the site used to serve, fetches a
@@ -4843,7 +5083,572 @@ stop is checked at a stage boundary so the partial data is persisted first. The 
 is twelve requests, identical, including the 409 text for a scan that is not running.
 
 
+### 3.142 Token accounting for VAPT engagements (2026-11-01)
 
+Every assistant call writes a ledger row with its purpose, model, input/output tokens, compiled
+context and cache hits. Engagement reads aggregate that ledger instead of trusting the old
+counters, and the budget reports input, output, compiled context, calls and remaining tokens.
+The engagements overview, the per-engagement table, the ledger table and the exported report
+all show the same numbers; the ledger adds purpose and context columns so the expensive call is
+identifiable.
+
+Rows written before the context column existed still carried the number in their note, so the
+one-time `backfill_assistant_context` migration recovers it rather than reporting zero.
+
+This build is rules-only: model input/output is zero by design, while compiled context is real
+and estimated from the digest size (four characters per token; 770 tokens over four calls in
+the lab engagement). The UI labels it "est." so it is not mistaken for billed model input.
+When an LLM is wired, its exact usage lands in the same rows and views — no new accounting
+path is needed to see where spend grows.
+
+
+### 3.143 VAPT coverage is derived from nmap, not a port table (2026-11-01)
+
+The assistant no longer depends on adding a rule every time a port appears. `vapt_catalog`
+reads `nmap-services` for the canonical TCP service name and `scripts/script.db` for scripts
+in nmap's `safe` category (both paths are env-overridable: `JSSCAN_NMAP_SERVICES`,
+`JSSCAN_NMAP_SCRIPT_DB`). The version probe's label is merged with the catalog name, so the
+same service is recognised on a non-standard port.
+
+Every open service now gets at least one hypothesis. A service with no specific rule gets
+`service-exposed`, whose check is `nmap -sV --script "safe and not broadcast and not external"`
+with a 20 s per-script timeout; the rationale lists the matching safe scripts. The check's
+evidence starts at the port report (pre-scan broadcast chatter is discarded) and a discovery
+result is `inconclusive`, not a fabricated finding.
+
+The high-value rules (SMB, RDP, WinRM, SSH, FTP, databases, etc.) now match **service names**
+rather than port numbers, and their checks use the hypothesis's actual port. `902`/`912` are
+named from nmap's database (`iss-realsecure`, `apex-mesh`) instead of the earlier wrong VMware
+guess.
+
+Measured on engagement `eng-d0658aaf`: 7 → 36 hypotheses, with 0 uncovered open ports across
+14, 1 and 13 open services on the three hosts. Next gap: nmap XML parsing so product, version,
+CPE and `extrainfo` are structured per service rather than living only in check evidence.
+
+
+### 3.144 Run all safe checks from the engagement (2026-11-01)
+
+The engagement now has **Run all safe checks**. It selects every hypothesis with a registered
+`safe` check (currently 35 of 36 on the lab engagement; the unmanaged-device lead has none),
+confirms the count, runs them sequentially with live `n/35` progress, and offers **Stop after
+current**. The completion notice separates successes from failures, and the page refreshes
+with scroll position preserved so findings and check results are visible.
+
+Browser verification intercepted the run endpoints: 35 requests, zero page errors, and the
+button returned to its idle label. Dashboard smoke passed. Generic service-discovery checks
+can take about a minute each, which the confirmation warns about.
+
+
+### 3.145 Structured nmap XML service metadata (2026-11-01)
+
+The version pass now runs `nmap -sV -oX -` and reads the XML `<service>` element instead of
+the greppable label. `product`, `version`, `extrainfo`, `cpe`, `tunnel` and `method` travel
+through `jsscan-netvapt::Port`, `net_ports` (six new columns) and the run/engagement JSON.
+The UI shows product/version beside the service and keeps CPE/extrainfo/method in the title;
+the generic hypothesis rationale includes the same detail and the safe-script list.
+
+This exposed and fixed a real gap: the old “version pass” never included `-sV`, so nmap only
+returned table names (`method="table"`) and no product or CPE. A targeted `.97` advanced run
+now reports `135/msrpc · Microsoft Windows RPC · cpe:/o:microsoft:windows` and
+`902/912 · vmware-auth · VMware Authentication Daemon 1.10/1.0 · tunnel ssl`; the catalog's
+less precise `iss-realsecure`/`apex-mesh` labels are superseded by the probe.
+
+Measured: 38 hypotheses, still 0 uncovered open ports (14/1/13). Existing rows written before
+the XML pass stay blank for the new fields; new scans populate them. Next: retire stale
+generic hypotheses when a newer run refines a service name (the old catalog names currently
+remain beside the new `vmware-auth` entries).
+
+
+### 3.146 Device/port grouping and lab-mode engagement UX (2026-11-01)
+
+Hypotheses are grouped by `host:port` in the engagement view: each group shows the device and
+port, the service name(s), the hypothesis count and how many checks have completed. The four
+hosts' 38 hypotheses render as 29 groups instead of an undifferentiated card wall; the group
+is collapsible and every card still carries its own evidence and actions.
+
+The authorization form is gone in lab mode. The UI stamps `Lab mode — authorized test network`
+on new engagements and on any empty existing engagement; the server-side authorization guard
+remains for API callers, and the stamp is visible in the engagement header/report.
+
+“Refresh analysis” is now **Recompile hypotheses**, with a tooltip and inline explanation:
+it rebuilds the rule evidence from linked runs, does not scan the network and does not execute
+checks. The client-side batch button remains until the server-side automatic check queue
+lands. Deferred to the next loop: file-driven approach catalog, automatic checks, multi-tool
+fallback, firewall-aware probing and mobile-device fingerprinting.
+
+
+### 3.147 Runtime approach catalog (2026-11-01)
+
+The 18 high-value rule definitions moved out of Rust into `data/vapt/approaches.json`
+(overridable with `JSSCAN_VAPT_APPROACHES`). `vapt_approaches` loads the file on every
+analysis; malformed or incomplete entries are dropped instead of guessed, and a missing or
+invalid file leaves the generic `service-exposed` fallback active. The rules no longer live in
+a compiled `RULES` table.
+
+The catalog matches on nmap service names and drives the existing safe-check IDs, so
+behavior is unchanged while edits are now data-only. Verification without a new scan:
+recompiling the lab engagement returns the same 38 hypotheses — 9 specific and 28 generic —
+with the SMB catalog entry still producing its check. Catalog tests cover the shipped file and
+malformed-entry rejection. Next: richer match conditions (product/version/CPE/state/prior
+result) and ordered tool/fallback chains, then the server-side automatic check queue.
+
+
+### 3.148 Catalog matching on port/state/product/version/CPE (2026-11-01)
+
+Approaches can now match any combination of service name, port, state, product, version and
+CPE, all supplied by the structured nmap XML fields. An entry is valid only when at least one
+match field is present; malformed or match-less entries are skipped. Services/products/
+versions/CPE are normalised to lowercase and matched as substrings.
+
+A data-only VMware entry demonstrates the richer shape:
+`services: ["vmware-auth"]` + `products: ["vmware authentication daemon"]`, with the
+`vmware-version` safe check. Recompiling the lab engagement (no scan) grew it from 38 to
+**40 hypotheses**: the two new high-severity VMware hypotheses on `.97:902` and `.97:912`,
+with 0 uncovered open ports. Catalog tests and clippy pass. Next: ordered tool/fallback
+chains in the same file, then the server-side automatic check queue.
+
+
+### 3.149 Server-side safe-check queue foundation (2026-11-01)
+
+Added `vapt_queue`, a per-engagement in-memory worker that runs pending registered safe
+checks sequentially off the request thread. It skips already-done/running hypotheses, records
+done/failed/remaining/current, and supports a cooperative stop after the in-flight check.
+
+Routes:
+- `POST /api/m/netvapt/engagements/{id}/checks/queue` — start (202), 409 if already running,
+  400 when nothing is pending.
+- `GET` on the same path — progress/status.
+- `POST .../checks/queue/stop` — stop after current.
+
+The idle `GET` was verified against the live engagement; queue unit tests cover idle status
+and the no-store error. No scan was started. The browser still uses its batch button until
+the next tick wires automatic start/polling and removes that button.
+
+
+### 3.150 Automatic queue in the engagement view (2026-11-01)
+
+The engagement page now starts the server queue itself for unchecked (`check_status=none`)
+safe hypotheses, polls progress every two seconds, shows `done/total · current`, exposes
+**Stop after current**, and refreshes once when the queue finishes so check results and
+findings appear. The old client-side “Run all safe checks” button is gone.
+
+The server selector changed to only `none` checks so a failed check is not auto-retried in a
+loop; individual hypothesis buttons remain for deliberate retries. Browser verification with
+mocked queue responses: one automatic POST, zero batch buttons, stop visible, progress text
+`Safe checks 1/3 · 192.168.29.1:445`, no page errors. Dashboard smoke passes. No network scan
+was started. Coverage remains 40 hypotheses and 0 uncovered open ports.
+
+
+### 3.151 Mobile-device fingerprint without a new probe (2026-11-01)
+
+The engagement host evidence now carries `device_type`. It is derived from data already
+collected: hostnames/vendor/OS hints containing phone/tablet words, and the iPhone
+lockdownd port 62078. A plain Apple MacBook is not labelled mobile. The engagement device
+table adds a `mobile` badge when matched.
+
+The lab inventory remains correctly `unknown` for DAITO and the silent host; the unit test
+covers an iPhone hostname, lockdownd and the MacBook negative case. No scan was started;
+coverage remains 40 hypotheses and 0 uncovered open ports.
+
+
+### 3.152 Filtered/firewall posture from existing evidence (2026-11-01)
+
+Engagement hosts now expose `firewall` (`filtered` when nothing answered, `partially-filtered`
+when some services answered) and `filtered_ports`. The computation uses the port states
+already merged from linked runs; it does not perform an active firewall probe or start a scan.
+The device table shows the badge with the filtered count in its tooltip.
+
+The lab has zero filtered ports, so all three hosts remain blank; the unit test covers a
+mixed open/filtered host, an all-filtered host and an empty host. This is the signal the next
+adaptive step will use to choose a compatible probe/tool instead of repeating the same nmap
+command on a filtered target.
+
+
+### 3.153 Adaptive generic probe on filtered segments (2026-11-01)
+
+When the host has filtered ports, generic service hypotheses now use `service-connect`:
+a direct, read-only TCP banner probe from the Rust helper (`tcp connect {ip}:{port}`) instead
+of the nmap safe-script pass. The rationale says so explicitly. Hosts without filtered ports
+keep `service-exposed` and the nmap path; specific approach checks are unchanged.
+
+The lab has no filtered hosts, so recompiling it stays at 40 hypotheses and 28
+`service-exposed` generics — the adaptive branch is covered by the firewall-state unit test
+and the service-connect action/interpretation compile path. No scan was started.
+
+
+### 3.154 Ordered tool/fallback chains in the catalog (2026-11-01)
+
+Approaches may now define `tools`, an ordered list of read-only adapters. `run_action` loads
+the catalog entry and tries each tool until one produces output; a failed or empty primary
+falls through to the next. Supported adapters: `nmap-script`, `nmap-service`, `tcp-banner`,
+`http-get` and `showmount`.
+
+Initial chains: VMware (nmap version probe → TCP banner), HTTP (nmap title/headers → curl),
+TLS (nmap cert scripts → TCP banner), SSH (nmap version → TCP banner). The remaining
+approaches keep their existing built-in dispatch until migrated.
+
+Catalog tests verify the VMware chain parses; clippy and dashboard smoke pass. No scan was
+started; the lab remains at 40 hypotheses with two VMware checks and full open-port coverage.
+
+
+### 3.155 SMB/Redis/Memcached fallback chains (2026-11-01)
+
+Added a read-only `tcp-probe` tool adapter with an optional payload, and migrated SMB, Redis
+and Memcached approaches to catalog tool chains. SMB tries its NSE script then a TCP banner;
+Redis tries `redis-info` then `PING/INFO`; Memcached tries `memcached-info` then `stats`.
+These are fallbacks for blocked/nmap-unavailable paths, not concurrent probes.
+
+Catalog tests still pass; clippy/smoke pass; no scan was started. Coverage remains 40
+hypotheses with 0 uncovered open ports. Next: add direct `smbclient`/`openssl` adapters and
+migrate the remaining approaches to data-only tool lists.
+
+
+### 3.156 Direct openssl and smbclient adapters (2026-11-01)
+
+Added `openssl` (`s_client -brief`) and `smbclient -L -N` to the tool adapters. TLS now tries
+nmap cert scripts, then OpenSSL, then a TCP banner; SMB discovery tries nmap, then an
+anonymous share list, then a TCP banner. Child processes get a null stdin so `s_client` cannot
+wait for interactive input.
+
+No scan was started; the lab remains at 40 hypotheses and full coverage. Clippy/tests and
+dashboard smoke pass. Next: migrate the remaining system checks (NFS/FTP/RDP/etc.) to catalog
+tool lists and retire the built-in dispatch.
+
+
+### 3.157 Remaining system approaches moved to catalog tools (2026-11-01)
+
+Nine more approaches now carry data-only tool lists: RDP (nmap NTLM info → TCP banner), FTP
+(nmap ftp-anon → banner), Telnet (banner), MongoDB (nmap mongodb-info → banner), Elastic
+(HTTP GET), databases (nmap version → banner), printers (banner), VNC (nmap vnc-info → banner)
+and NFS (showmount).
+
+The catalog was reloaded by recompiling the engagement — 40 hypotheses, 11 specific and 28
+generic, 0 uncovered open ports. No Rust code or network scan was needed for this migration.
+Remaining built-in adapters: WinRM's scheme choice and a few older paths.
+
+
+### 3.158 Catalog is authoritative for service checks (2026-11-01)
+
+WinRM now uses `http-get` with an `auto` scheme (https on 5986/9443/10443, http otherwise), so
+every approach has at least one catalog tool chain. The built-in `run_action` service branches
+were removed; only the generic `service-exposed`/`service-connect` paths remain in Rust. If the
+catalog is missing or malformed, a specific check reports that no catalog tools are registered
+instead of silently falling back to an old command.
+
+Catalog tests now enforce that every shipped approach has tools. Clippy/tests pass; the
+recompiled engagement remains 40 hypotheses (11 specific, 28 generic) with 0 uncovered open
+ports. No scan was started.
+
+
+### 3.159 Superseded generic hypotheses hidden from the view (2026-11-01)
+
+The engagement response now filters generic hypotheses that a specific approach covers on the
+same host:port, or whose service name no longer matches current evidence. Checked rows and
+their audit records are preserved, not deleted; the visible count is returned in the header.
+
+The lab view went from 40 to **35 hypotheses**: `.97:902/912` show only the VMware approach,
+`.1:139` shows only the three SMB approaches, and coverage remains 0 uncovered open ports.
+No scan was started. Next: apply the same current-state filter to the exported report and run
+list counts.
+
+
+### 3.160 Current-state counts in list and report (2026-11-01)
+
+The engagement list count, detail header and exported report now agree at **35 hypotheses**
+(was 40). The store's count subquery excludes a generic hypothesis when a specific approach
+covers the same host:port; the report reuses the same visibility filter as the API. Checked
+rows and the audit remain intact.
+
+No scan was started; coverage remains 0 uncovered open ports. Clippy and dashboard smoke
+pass.
+
+
+### 3.161 Report device/service inventory (2026-11-01)
+
+The exported report now has a per-device section: name, device type, OS/vendor, firewall
+posture, and a table of every open service with product, version and CPE. Markdown table cells
+escape pipes/newlines. This makes the assessment read as a device inventory first and a
+hypothesis list second.
+
+Verified on the lab engagement: `.97` shows `vmware-auth` / VMware Authentication Daemon and
+the 135 CPE; the stale `.1` ports still show the names that run actually recorded. No scan was
+started; the report hypothesis count remains 35 and coverage is complete.
+
+
+### 3.162 Per-service hypothesis counts in the report (2026-11-01)
+
+The device inventory now shows a hypothesis count per device and per open port alongside
+product/version/CPE. On the lab, `.1` reads 18 hypotheses with counts like `139:3`, `445:3`
+and the remaining single-service paths; the totals reconcile with the 35 visible hypotheses.
+
+`.1` service names are left as the recorded evidence (`iss-realsecure`, `apex-mesh`) rather
+than relabelled by guesswork; changing those requires a probe. No scan was started; clippy and
+dashboard smoke pass.
+
+
+### 3.163 Report opens with a per-device assessment (2026-11-01)
+
+The report now has an Assessment table before findings/inventory: device, type, firewall,
+open services, high+/medium/low hypothesis counts, finding count and risk labels. On the lab:
+`.1` 14 open / 4 high+ / 2 medium / 1 finding / SMB; `.25` 1 open / unmanaged; `.97` 13 open /
+4 high+ / SMB.
+
+No scan was started; counts reconcile with the 35 visible hypotheses, clippy is clean and
+dashboard smoke passes.
+
+
+### 3.164 Assessment table on the engagement page (2026-11-01)
+
+The engagement page now mirrors the report assessment above the grouped hypotheses: device,
+type, firewall, open services, high+/medium/low counts, finding count and risk labels. The
+table is derived from the already-loaded API arrays, so it does not add a request or a scan.
+
+Browser verification (queue mocked so no checks ran) rendered three rows:
+`.1 14 open / 4 high+ / 2 medium / 1 finding`, `.25 1 open / unmanaged`, `.97 13 open /
+4 high+`. Dashboard smoke passes; no scan was started.
+
+
+### 3.165 Machine-readable JSON assessment summary (2026-11-01)
+
+Added `GET /api/m/netvapt/engagements/{id}/summary` and an **Export JSON summary** link. The
+payload contains engagement identity, visible/current totals and a per-device assessment
+(device type, firewall/filtered count, open services, high/medium/low hypotheses, findings,
+risks). Totals include open/covered/uncovered service counts.
+
+Verified: 3 devices, 28 open services, **28 covered / 0 uncovered**, 35 visible hypotheses,
+1 finding, 39 checks. No scan was started; clippy and dashboard smoke pass.
+
+
+### 3.166 CSV service export (2026-11-01)
+
+Added `/summary.csv` and an **Export CSV** link. One row per open service with device identity,
+type/firewall, names/vendor/OS, port/service/product/version/CPE/tunnel/method, and
+per-service hypothesis/finding counts. Cells are quoted, pipes/newlines are neutralised, and
+formula-leading values are prefixed with `'` to avoid spreadsheet injection.
+
+Verified content type/disposition and rows on the lab (`139: 3 hypotheses / 1 finding`,
+`445: 3 hypotheses`, etc.). No scan started; clippy and dashboard smoke pass.
+
+
+### 3.167 Probe provenance for service names (2026-11-01)
+
+Service rows now expose the nmap probe method. The report adds a **Method** column and labels
+empty methods as `catalog`; the device table shows a `catalog N` badge when any service name
+came from nmap's port table or an older run rather than a probe. This makes `.1`'s
+`iss-realsecure`/`apex-mesh` names visibly unverified without inventing replacements.
+
+Verified: `.1` shows `catalog 14`; `.97` shows probed VMware entries and only the table-sourced
+SMB name flagged. No scan started; clippy and dashboard smoke pass.
+
+
+### 3.168 Selected-device check queue (2026-11-01)
+
+The assessment table now has a **Run** checkbox per device and a Select all toggle. The queue
+starts only for ticked hosts: the POST body carries `{"hosts":[...]}`, and the server filters
+pending safe checks to those devices. Selection is debounced 700 ms so ticking several devices
+starts one queue, not several. No selection means no automatic checks.
+
+The server keeps the old all-device behavior for an empty body. Browser verification with a
+mocked queue/engagement: selecting `.1` posted `{"hosts":["192.168.29.1"]}` and rendered
+`Safe checks 0/1 · 192.168.29.1:135`, with no page errors. No real checks or scans were
+started; clippy passes.
+
+
+### 3.169 Scoped recompile honors device selection (2026-11-01)
+
+**Recompile hypotheses** now reads the assessment checkboxes and posts `{"hosts":[...]}`.
+`analyze_engagement` filters evidence to those hosts and only prunes/updates within the
+selection; an empty selection still recompiles everything. Verified with `.97`: created 0,
+visible total 35, VMware hypotheses retained and no `.1` rows touched. No scan was started;
+clippy and dashboard smoke pass.
+
+
+### 3.170 Selection count and running-state lockout (2026-11-01)
+
+The assessment header shows `N of M selected`; Select all toggles to Clear selection. While the
+queue runs, per-device checkboxes, Recompile, Select all and individual Run buttons are
+disabled; Stop remains available. Verified with a mocked queue: selecting two devices rendered
+`2 of 3 selected`, posted `{"hosts":["192.168.29.1","192.168.29.25"]}`, and both Recompile and
+Select all became disabled. No real checks or scans started.
+
+
+### 3.171 Per-device queue progress (2026-11-01)
+
+The queue tracks each selected device's `total/done/failed/state` (`queued`, `checking`,
+`done`, `failed`, `stopped`) and returns it in the status payload. The assessment rows render
+a badge such as `checking 1/3` or `queued 0/2`; devices outside the queue stay blank.
+
+Verified with a mocked status: `.1` rendered `checking 1/3`, `.25` rendered `queued 0/2`, and
+the third device stayed empty. Dashboard smoke passes; no real checks or scans started.
+
+
+### 3.172 Retry failed checks (2026-11-01)
+
+A **Retry failed** button appears beside Select all and enables only when a selected device has
+an `error` hypothesis. It posts `{"hosts":[...],"retry_failed":true}`; the queue then includes
+only error checks, never completed ones, and marks those hypotheses running again.
+
+Verified with a mocked engagement: button disabled before selection, enabled after ticking
+`.1`, posted `retry_failed: true`, and rendered progress. No real checks or scans started;
+clippy and dashboard smoke pass.
+
+
+### 3.173 Recover checks interrupted by a restart (2026-11-01)
+
+The queue lives in server memory, so a crash or restart could leave hypotheses at `running`
+forever. On startup the server now calls `recover_interrupted_checks()`, which marks those rows
+`error` with `{"error":"interrupted by server restart"}` so **Retry failed** can pick them up.
+
+Verified on a scratch copy of the store: one forced `running` row became `error` with that
+message after startup. On the production store the first startup with this build recovered two
+stale `running` rows; both are now error hypotheses available to Retry failed. No scan started;
+clippy passes.
+
+
+### 3.174 Catalog load failures are no longer silent (2026-11-01)
+
+`vapt_approaches::load()` now logs once when the runtime catalog is missing or invalid, naming
+the path and error, instead of silently falling back to generic `service-exposed` checks. A
+valid catalog logs nothing.
+
+The production catalog loaded cleanly after restart. Clippy, tests and dashboard smoke pass; no
+scan started.
+
+
+### 3.175 Partial catalog corruption is reported (2026-11-01)
+
+A catalog that parses but drops malformed entries now logs once with the path and skipped
+count. Clean catalogs stay silent. A new test pins `(kept=1, total=2)` for the existing
+malformed-entry fixture. Production loaded 18 valid approaches with no skipped entries; clippy,
+tests and dashboard smoke pass. No scan started.
+
+
+### 3.176 Catalog tool-kind typos are caught at load (2026-11-01)
+
+`load()` now checks every tool against the eight implemented kinds (`nmap-script`,
+`nmap-service`, `tcp-banner`, `tcp-probe`, `http-get`, `openssl`, `smbclient`, `showmount`) and
+logs once for the first unsupported kind. Tests pin the shipped catalog as fully supported and
+detect a `nmap-scritp` typo. Production loaded no unsupported kinds; clippy and tests pass. No
+scan started.
+
+
+### 3.177 Interrupted scans recover; crawling scans can stop (2026-11-01)
+
+A scan's worker lives in memory, so a server restart left `upstox.com` (`scan-1793…`) showing
+`crawling` at 95% with no process behind it. `recover_interrupted_scans()` now runs at startup:
+active statuses (`queued`, `enumerating`, `probing`, `crawling`) become `error` with
+`interrupted by server restart; use Resume to continue`, while hosts and URLs are kept.
+
+The scan page now treats an interrupted error as resumable, and `crawling` is included in the
+running statuses so the Stop button is present. The stall banner no longer links to the
+nonexistent `/api/debug/goroutines`; it explains the restart-lost worker and the Stop → Resume
+recovery. Verified after restart: recovered 1 scan, the stuck row is `error`, Resume is present,
+and a mocked `crawling` shell shows Stop. No scan was restarted; clippy and dashboard smoke pass.
+
+
+### 3.178 Timestamps state their timezone (2026-11-01)
+
+The host clock was correct (Google's Date header matched UTC). The confusion came from reporting
+stored UTC times while the UI renders local time. `fmtTime` now includes the short timezone name,
+so history and assessment timestamps read like `01 Nov 2026, 10:23 PM GMT+5:30` instead of an
+unqualified local clock. No scan started.
+
+
+### 3.179 Stop button feedback (2026-11-01)
+
+The stop endpoint was verified directly: `POST /stop` returned `stopping` and the scan row was
+`stopped` with `stopped_stage=crawling` within one second. The button path also worked in a
+mocked browser run, but it could look inert while a crawl step finished. The button now disables
+and reads **Stopping…**, the progress line says the stop is requested, and the UI polls up to
+5×700 ms before repainting; if the worker is still inside a crawl call it shows a toast.
+
+The real `upstox.com` scan was stopped with partial data kept. No new scan was started; dashboard
+smoke passes.
+
+
+### 3.180 JS scanner regression: enumerated names were never stored (2026-11-01)
+
+Older Go scans of `upstox.com` stored 301 names; the new Rust run stored 0. The Rust runner
+resolved names for counts but never wrote `scan_names`, so the UI had no names and every
+source contribution disappeared. Added `Store::merge_names` (Go's `MergeEnum` semantics:
+upsert, union sources, dedupe), wired enumeration to persist names attributed to their actual
+source (`hackertarget`, `wayback`, `anubis`, `urlscan`, `ct`, `certspotter`, `github`,
+`subfinder-json`, etc.), and resolve the unique name set instead of duplicate seeds.
+
+Also deduped seeds before liveness: the new run carried 10,754 overlapping seeds and warned
+`skipped 10449 duplicate host name(s)`, wasting probe work. The enumeration test now asserts
+stored names and source attribution. No new network scan started; dashboard smoke passes.
+
+
+### 3.181 Enum summary restored (2026-11-01)
+
+`scan_names` alone left the scan page without `confirmed`, `sole`, and per-source quality
+counts because those come from `enum_json`, which the Rust runner also never wrote. Added
+`Store::set_enum_summary`; enumeration now derives `unique`, `confirmed`, `sole`, raw
+`source_counts`, `source_name_counts`, `source_sole_counts`, `source_resolves` and
+`source_totals` from the unique name set and the resolver report. The runner test asserts
+`unique=4`, `sole=4`, and `hackertarget=1` on the fixture. Clippy, test and dashboard smoke pass;
+no scan started.
+
+
+### 3.182 Resume/stop no longer clobbers live results (2026-11-01)
+
+The older done run had `urls=2498` and live `alive=57/dead=53`; the resumed-then-stopped Rust
+run had live `not_checked=109` and `urls=0`. A cancelled live pass was still calling
+`save_live`, replacing the previous alive/dead rows and counts with `not_checked` rows. The live
+stage now returns before persistence when its token is set, and the pipeline stops immediately
+after that stage as `stopped — partial live results kept` instead of starting a crawl with
+unverified seeds.
+
+Added a regression test that seeds a prior alive row, runs a cancelled pass, and asserts the
+old row and `alive=1` count survive. Test and clippy pass; no scan started.
+
+
+### 3.183 Crawl summary restored (2026-11-01)
+
+The older done run carried `crawl_json` (`mode=mild`, `urls=641`, `route_rows=1964`,
+`page=108`, `js=455`); the Rust runner only ever cleared it. Added
+`Store::save_crawl_summary`, which derives the summary from stored URL kinds (page/js/other,
+distinct and total routes) and writes it at normal completion and when a crawl is stopped.
+The enumeration test now asserts the shell has a crawl summary with at least four URLs.
+
+Clippy, test and dashboard smoke pass; no new network scan started.
+
+
+### 3.184 Params/Secrets tabs no longer depend on crawl_json (2026-11-01)
+
+A stopped scan with 2,594 parameter rows and 371 secret rows showed both tabs disabled because
+the gate was `scan.crawl || scan.urls`: this run had no crawl summary. The gate now uses any
+stored evidence (crawl summary, URL rows, host summary or host rows), so stored params/secrets
+remain reachable on stopped/partial runs. The APIs already returned the rows under `params` and
+`secrets`; no data was missing. Build and smoke verified; no scan started.
+
+
+### 3.185 VAPT catalog health endpoint (2026-11-01)
+
+`GET /api/m/netvapt/catalog` now reports the runtime catalog's path, presence, validity, loaded
+approach count, skipped entries, first unsupported tool kind and first duplicate id. It uses the
+same parser as `load()`, so the endpoint cannot disagree with analysis. Live response: 19 valid
+approaches, 0 skipped, no duplicate id, no unsupported tool kind. The route was added to the
+dispatch table; no scan or check started.
+
+### 3.186 The knowledge pipeline: research → compiled artifact → runtime (2026-11-02)
+
+`research/knowledge/` is now the only authoring surface; `data/knowledge/` is the tracked,
+versioned artifact (`manifest.json` + one `catalog.json` per pack). The build is
+`research/tools/knowledge/build.py`; the gate is `validate.py`, and `build.py --check` fails on
+a stale artifact. The netvapt pack compiles 1,593 port scenarios, 19 executable rules, 5 CVE
+leads, 9 scan profiles and 169 methods; the jsdetect pack records 15 detectors and the remaining
+114 registry types as explicit unmigrated gaps. Every row carries
+`safety`/`status`/`reviewed_at`/`gain`/`tools`; only implemented passive/safe rows are runnable,
+and `state_changing` is never auto-run. Rust now reads the catalog through
+`crates/jsscan-server/src/knowledge.rs`; `vapt_intel.rs`'s five CVE ranges and
+`netvapt_module.rs`'s nine profiles moved into data, so no port table or CVE range is hardcoded.
+`engagements.knowledge_version` pins a new engagement; `/api/m/netvapt/knowledge[/coverage|
+/gaps|/methods]` exposes version, per-port coverage and ranked gap candidates. Go loads the
+jsdetect pack for validation only (detection unchanged; bench stays 191/1.0000/1.0000) and
+pins the pack version into a new scan's options. `data/knowledge/` is unignored by a precise
+`.gitignore` negation; live scan data stays ignored.
 
 
 

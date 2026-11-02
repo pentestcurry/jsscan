@@ -183,7 +183,9 @@ fn worker(
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
         };
 
-        let _ = store.set_status(&job.scan_id, Status::Crawling, "");
+        if let Err(error) = store.set_status(&job.scan_id, Status::Crawling, "") {
+            eprintln!("scan status not stored: {error}");
+        }
         if let Ok(mut set) = running.lock() {
             set.insert(job.scan_id.clone());
         }
@@ -211,7 +213,9 @@ fn worker(
                 // the operator will retry without knowing why it never finished. The
                 // terminal frame is published here because the pipeline's failure paths
                 // deliberately do not publish one.
-                let _ = store.set_status(&job.scan_id, Status::Error, &error);
+                if let Err(error) = store.set_status(&job.scan_id, Status::Error, &error) {
+                    eprintln!("scan status not stored: {error}");
+                }
                 if let Some(hub) = &hub {
                     crate::hub::Publisher::new(&store, Some(hub), &job.scan_id).done(&error);
                 }

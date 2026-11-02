@@ -20,6 +20,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 use url::Url;
 
+#[allow(clippy::expect_used)]
 fn re_href() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -27,6 +28,7 @@ fn re_href() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn re_action() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -34,6 +36,7 @@ fn re_action() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn re_script() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -41,21 +44,25 @@ fn re_script() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn re_title() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?is)<title[^>]*>(.*?)</title>").expect("title"))
 }
 
+#[allow(clippy::expect_used)]
 fn re_abs_url() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r#"https?://[^\s"'<>]+"#).expect("absolute url"))
 }
 
+#[allow(clippy::expect_used)]
 fn re_script_tag() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?is)<script\b([^>]*)>(.*?)</script>").expect("script tag"))
 }
 
+#[allow(clippy::expect_used)]
 fn re_script_src_attr() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)\bsrc\s*=").expect("script src attr"))

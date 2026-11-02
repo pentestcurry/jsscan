@@ -1,0 +1,3348 @@
+//! The VAPT assistant's deterministic first layer.
+//!
+//! The expensive part of an assistant is context. This module compiles the linked net
+//! runs into one compact digest (host -> open services -> risks), runs a local rule set,
+//! and caches each hypothesis template by a service/rule fingerprint. A cache hit costs
+//! zero tokens; the assistant ledger records the budget even when, as in this layer, no
+//! model was called.
+//!
+//! The LLM is deliberately absent here: the digest and the hypothesis object are the
+//! interface an LLM layer will use later. That keeps P0 offline, deterministic and cheap.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use jsscan_core::timeutil::now_rfc3339_nano;
+use jsscan_store::engagements::{
+    AssistantRun, CachedHypothesis, Engagement, EngagementCheck, EngagementFinding, Hypothesis,
+};
+use jsscan_store::netvapt::{NetPort, NetRun};
+use jsscan_store::Store;
+use serde_json::{json, Value};
+
+use crate::knowledge::{self, Row};
+use crate::{Request, Response};
+
+const DEFAULT_TOKEN_BUDGET: i64 = 20_000;
+const MAX_CONTEXT_HOSTS: usize = 256;
+
+/// One service on one device, merged across every linked run.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ServiceEvidence {
+    pub(crate) port: i32,
+    pub(crate) state: String,
+    pub(crate) service: String,
+    pub(crate) product: String,
+    pub(crate) version: String,
+    pub(crate) extrainfo: String,
+    pub(crate) cpe: Vec<String>,
+    pub(crate) tunnel: String,
+    pub(crate) method: String,
+}
+
+/// One device in the compiled context.
+#[derive(Debug, Clone, Default)]
+struct HostEvidence {
+    ip: String,
+    names: Vec<String>,
+    mac: String,
+    vendor: String,
+    os: String,
+    sources: Vec<String>,
+    /// `source:key=value` facts the device published about itself.
+    identity: Vec<String>,
+    excluded: bool,
+    services: BTreeMap<i32, ServiceEvidence>,
+}
+
+/// Every open port must produce at least one hypothesis. Specific rules above
+/// describe known services; this is the deterministic fallback for the rest
+/// (dynamic RPC ports, vendor agents, unknown listeners).
+const GENERIC_RULE_ID: &str = "service-exposed";
+const GENERIC_CLAIM: &str = "Open {service} service on {ip}:{port} needs validation";
+const GENERIC_RATIONALE: &str =
+    "The {service} port is reachable ({service_detail}). Nmap safe checks can tell us more: {scripts}.";
+const GENERIC_CHECK: &str = "nmap -Pn -p{port} -sV --script \"safe and not broadcast and not external\" --script-timeout 20s {ip}";
+const GENERIC_CONNECT_ID: &str = "service-connect";
+const GENERIC_CONNECT_RATIONALE: &str =
+    "The {service} port is reachable ({service_detail}) on a filtered segment; a direct read-only TCP banner probe is used instead of nmap's script pass.";
+const GENERIC_CONNECT_CHECK: &str = "tcp connect {ip}:{port} (read-only banner)";
+
+fn new_id(prefix: &str) -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    let random = std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .is_ok();
+    if !random {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let seed = format!("{nanos}-{}", std::process::id());
+        for (index, byte) in seed.bytes().enumerate() {
+            bytes[index % 16] ^= byte;
+        }
+    }
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{prefix}-{hex}")
+}
+
+fn fingerprint(port: i32, rule: &str, service: &str, version: &str) -> String {
+    let raw = format!(
+        "{port}|{rule}|{}|{}",
+        service.to_ascii_lowercase(),
+        version.to_ascii_lowercase()
+    );
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in raw.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn fill(template: &str, host: &HostEvidence, service: &ServiceEvidence) -> String {
+    let service_name = if service.service.is_empty() {
+        "unknown".to_string()
+    } else {
+        service.service.clone()
+    };
+    let scripts = crate::vapt_catalog::safe_scripts_for(&service_name);
+    let script_list = if scripts.is_empty() {
+        "nmap's safe script set".to_string()
+    } else {
+        scripts.join(", ")
+    };
+    let detail = [
+        service.product.clone(),
+        service.version.clone(),
+        service.extrainfo.clone(),
+        service.cpe.join(", "),
+        service.tunnel.clone(),
+        service.method.clone(),
+    ]
+    .into_iter()
+    .filter(|part| !part.trim().is_empty())
+    .collect::<Vec<_>>()
+    .join(" | ");
+    let detail = if detail.is_empty() {
+        "no version metadata".to_string()
+    } else {
+        detail
+    };
+    template
+        .replace("{ip}", &host.ip)
+        .replace("{port}", &service.port.to_string())
+        .replace("{service}", &service_name)
+        .replace("{scripts}", &script_list)
+        .replace("{service_detail}", &detail)
+}
+
+fn risks(host: &HostEvidence) -> Vec<&'static str> {
+    let open: std::collections::HashSet<i32> = host
+        .services
+        .values()
+        .filter(|service| service.state == "open")
+        .map(|service| service.port)
+        .collect();
+    let mut out = Vec::new();
+    if open.contains(&445) {
+        out.push("SMB");
+    }
+    if open.contains(&3389) {
+        out.push("RDP");
+    }
+    if open.contains(&5985) || open.contains(&5986) {
+        out.push("WinRM");
+    }
+    if open.contains(&23) {
+        out.push("Telnet");
+    }
+    if open.contains(&21) {
+        out.push("FTP");
+    }
+    if [1433, 1521, 3306, 5432, 6379, 9200, 11211, 27017]
+        .iter()
+        .any(|port| open.contains(port))
+    {
+        out.push("Database");
+    }
+    if open.contains(&631) || open.contains(&9100) {
+        out.push("Printer");
+    }
+    if [8080, 8443, 9000, 9090, 10000]
+        .iter()
+        .any(|port| open.contains(port))
+    {
+        out.push("Admin UI");
+    }
+    if open.contains(&2049) {
+        out.push("NFS");
+    }
+    if open.contains(&5900) || open.contains(&5901) {
+        out.push("VNC");
+    }
+    if host.names.is_empty() && host.vendor.is_empty() {
+        out.push("Unmanaged");
+    }
+    out
+}
+
+fn open_services(host: &HostEvidence) -> impl Iterator<Item = &ServiceEvidence> {
+    host.services
+        .values()
+        .filter(|service| service.state == "open")
+}
+
+/// Every name the service answers to: the version probe's label, its first
+/// token (nmap often appends the product/version), and the catalog name for
+/// the port. Rules are matched against these rather than against port numbers.
+fn service_names(service: &ServiceEvidence) -> Vec<String> {
+    let mut names = Vec::new();
+    let stored = service.service.trim().to_ascii_lowercase();
+    if !stored.is_empty() {
+        if let Some(first) = stored.split_whitespace().next() {
+            names.push(first.to_string());
+        }
+        names.push(stored.clone());
+        if let Some(after_slash) = stored.rsplit('/').next() {
+            if !after_slash.is_empty() {
+                names.push(after_slash.to_string());
+            }
+        }
+    }
+    if let Some(catalog) = crate::vapt_catalog::service_for_port(service.port) {
+        names.push(catalog.to_ascii_lowercase());
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The label the local CVE table is matched against: product + version + extra,
+/// falling back to the service name when nmap gave no product metadata. Matching
+/// only `service` (for example "ssh") can never fire a version lead, because the
+/// lead's range parser needs a version token.
+fn version_label(service: &ServiceEvidence) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let product = service.product.trim();
+    if !product.is_empty() {
+        parts.push(product);
+    } else if !service.service.trim().is_empty() {
+        parts.push(service.service.trim());
+    }
+    if !service.version.trim().is_empty() {
+        parts.push(service.version.trim());
+    }
+    if !service.extrainfo.trim().is_empty() {
+        parts.push(service.extrainfo.trim());
+    }
+    parts.join(" ")
+}
+
+fn rule_matches(rule: &Row, service: &ServiceEvidence, names: &[String]) -> bool {
+    knowledge::matches(rule, service, names)
+}
+
+fn collect_evidence(store: &Store, engagement: &Engagement) -> Result<Vec<HostEvidence>, String> {
+    let runs = store
+        .net_runs_for_engagement(&engagement.id)
+        .map_err(|error| error.to_string())?;
+    let mut by_ip: BTreeMap<String, HostEvidence> = BTreeMap::new();
+    for run in runs {
+        let hosts = store.net_hosts(&run.id).unwrap_or_default();
+        let ports = store.net_ports(&run.id).unwrap_or_default();
+        let mut ports_by_ip: HashMap<String, Vec<NetPort>> = HashMap::new();
+        for port in ports {
+            ports_by_ip.entry(port.ip.clone()).or_default().push(port);
+        }
+        for host in hosts {
+            let entry = by_ip
+                .entry(host.ip.clone())
+                .or_insert_with(|| HostEvidence {
+                    ip: host.ip.clone(),
+                    ..Default::default()
+                });
+            if entry.mac.is_empty() {
+                entry.mac = host.mac;
+            }
+            if entry.vendor.is_empty() {
+                entry.vendor = host.vendor;
+            }
+            if entry.os.is_empty() {
+                entry.os = host.os_hint;
+            }
+            entry.excluded |= host.excluded;
+            for name in host.hostnames.split(',').map(str::trim) {
+                if !name.is_empty() && !entry.names.iter().any(|known| known == name) {
+                    entry.names.push(name.to_string());
+                }
+            }
+            for source in host.sources.split(',').map(str::trim) {
+                if !source.is_empty() && !entry.sources.iter().any(|known| known == source) {
+                    entry.sources.push(source.to_string());
+                }
+            }
+            for fact in host.identity.split(',').map(str::trim) {
+                if fact.is_empty() {
+                    continue;
+                }
+                if !entry.identity.iter().any(|known| known == fact) {
+                    entry.identity.push(fact.to_string());
+                }
+                // A manufacturer the device published is a stronger vendor
+                // signal than an OUI prefix; a friendly name is a name.
+                if let Some((key, value)) = fact_key_value(fact) {
+                    match key {
+                        "manufacturer" | "vendor" if entry.vendor.is_empty() => {
+                            entry.vendor = value.to_string();
+                        }
+                        "friendly_name" if entry.names.is_empty() => {
+                            entry.names.push(value.to_string());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for port in ports_by_ip.get(&host.ip).into_iter().flatten() {
+                let service =
+                    entry
+                        .services
+                        .entry(port.port as i32)
+                        .or_insert_with(|| ServiceEvidence {
+                            port: port.port as i32,
+                            ..Default::default()
+                        });
+                if service.state.is_empty() {
+                    service.state = port.state.clone();
+                }
+                if service.service.is_empty() && !port.service.is_empty() {
+                    service.service = port.service.clone();
+                }
+                if service.service.is_empty() || service.service == "unknown" {
+                    if let Some(name) = crate::vapt_catalog::service_for_port(service.port) {
+                        service.service = name;
+                    }
+                }
+                if service.product.is_empty() {
+                    service.product = port.product.clone();
+                }
+                if service.version.is_empty() {
+                    service.version = port.version.clone();
+                }
+                if service.extrainfo.is_empty() {
+                    service.extrainfo = port.extrainfo.clone();
+                }
+                if service.cpe.is_empty() && !port.cpe.is_empty() {
+                    service.cpe = port.cpe.split(',').map(str::to_string).collect();
+                }
+                if service.tunnel.is_empty() {
+                    service.tunnel = port.tunnel.clone();
+                }
+                if service.method.is_empty() {
+                    service.method = port.method.clone();
+                }
+            }
+        }
+    }
+    let mut hosts: Vec<HostEvidence> = by_ip.into_values().collect();
+    hosts.truncate(MAX_CONTEXT_HOSTS);
+    Ok(hosts)
+}
+
+/// `mdns:model=Printer` -> ("model", "Printer"). The source prefix stays in the
+/// stored fact but not in the key.
+fn fact_key_value(fact: &str) -> Option<(&str, &str)> {
+    let (_, rest) = fact.split_once(':')?;
+    let (key, value) = rest.split_once('=')?;
+    Some((key.trim(), value.trim()))
+}
+
+fn open_port(host: &HostEvidence, port: i32) -> bool {
+    host.services
+        .values()
+        .any(|service| service.state == "open" && service.port == port)
+}
+
+fn open_any(host: &HostEvidence, ports: &[i32]) -> bool {
+    host.services
+        .values()
+        .any(|service| service.state == "open" && ports.contains(&service.port))
+}
+
+fn mentions(haystack: &str, words: &[&str]) -> bool {
+    words.iter().any(|word| haystack.contains(word))
+}
+
+const NETWORK_VENDORS: &[&str] = &[
+    "tp-link", "netgear", "dlink", "ubiquiti", "mikrotik", "linksys",
+];
+
+struct DeviceClass {
+    kind: &'static str,
+    confidence: &'static str,
+}
+
+/// Classify from evidence, not from a vendor name. A TP-Link OUI proves the
+/// manufacturer, not the role: a mesh node, a USB Wi-Fi adapter and a router
+/// share it. When only the vendor supports a role, the answer is the neutral
+/// `network device` at low confidence, and the signal list explains why.
+fn classify(host: &HostEvidence) -> DeviceClass {
+    let names = host.names.join(" ").to_ascii_lowercase();
+    let vendor = host.vendor.to_ascii_lowercase();
+    let os = host.os.to_ascii_lowercase();
+    let facts = format!(
+        "{names} {vendor} {os} {}",
+        host.identity.join(" ").to_ascii_lowercase()
+    );
+    let class = |kind, confidence| DeviceClass { kind, confidence };
+
+    let mobile_words = [
+        "iphone", "ipad", "android", "galaxy", "pixel", "oneplus", "redmi", "xiaomi", "oppo",
+        "vivo", "samsung", "huawei", "phone", "mobile",
+    ];
+    if open_port(host, 62078) || mentions(&names, &mobile_words) || mentions(&os, &mobile_words) {
+        return class("mobile", "high");
+    }
+    if mentions(&vendor, &mobile_words) {
+        return class("mobile", "medium");
+    }
+
+    let camera_words = ["camera", "ipcam", "hikvision", "dahua", "axis", "nvr"];
+    if mentions(&facts, &camera_words) {
+        return class("camera", "high");
+    }
+    if open_any(host, &[554, 8554]) {
+        return class("camera", "medium");
+    }
+
+    let printer_words = ["printer", "epson", "canon", "brother", "lexmark", "xerox"];
+    if mentions(&facts, &printer_words) {
+        return class("printer", "high");
+    }
+    if open_any(host, &[631, 9100]) {
+        return class("printer", "medium");
+    }
+
+    let nas_words = [
+        "nas",
+        "synology",
+        "diskstation",
+        "qnap",
+        "freenas",
+        "truenas",
+        "unraid",
+    ];
+    if mentions(&facts, &nas_words) {
+        return class("nas", "high");
+    }
+    if open_any(host, &[445, 139]) && open_any(host, &[5000, 5001, 2049]) {
+        return class("nas", "medium");
+    }
+
+    let router_words = ["router", "gateway", "openwrt", "fritz"];
+    if mentions(&facts, &router_words) {
+        return class("router", "high");
+    }
+    // A DNS server that advertises over SSDP and runs a management plane is a
+    // gateway even when it publishes no name.
+    if open_port(host, 53)
+        && open_any(host, &[80, 443])
+        && host.sources.iter().any(|source| source == "ssdp")
+    {
+        return class("router", "medium");
+    }
+
+    // Manufacturer evidence only. A network-gear OUI with a non-Windows OS and a
+    // management plane is a network device; 80/443 alone must not promote it to
+    // "server". A Windows host with a network-card vendor stays a Windows host.
+    if mentions(&vendor, NETWORK_VENDORS) && !mentions(&os, &["windows", "macos", "mac os"]) {
+        let confidence = if open_any(host, &[80, 443, 8080, 8443]) || open_port(host, 53) {
+            "medium"
+        } else {
+            "low"
+        };
+        return class("network device", confidence);
+    }
+
+    let iot_words = ["espressif", "tuya", "shelly", "sonoff", "tasmota", "iot"];
+    if mentions(&facts, &iot_words) {
+        return class("iot", "high");
+    }
+    if open_port(host, 1883) {
+        return class("iot", "medium");
+    }
+
+    if mentions(&os, &["windows"]) {
+        return class("windows", "high");
+    }
+    if open_any(host, &[3389, 5985, 5986]) || (open_port(host, 445) && open_port(host, 135)) {
+        return class("windows", "medium");
+    }
+
+    let open = host
+        .services
+        .values()
+        .filter(|service| service.state == "open")
+        .count();
+    if open_any(
+        host,
+        &[25, 110, 143, 993, 995, 3306, 5432, 6379, 9200, 27017],
+    ) || (open >= 3 && open_any(host, &[22, 80, 443, 8080, 8443]))
+    {
+        return class("server", "medium");
+    }
+
+    if mentions(
+        &facts,
+        &["macbook", "imac", "laptop", "desktop", "workstation"],
+    ) || mentions(&vendor, &["apple"])
+    {
+        return class("workstation", "medium");
+    }
+    if mentions(&os, &["linux", "unix"]) {
+        return class("linux", "high");
+    }
+    if open_port(host, 22) {
+        return class("linux", "medium");
+    }
+    class("unknown", "low")
+}
+
+fn device_type(host: &HostEvidence) -> &'static str {
+    classify(host).kind
+}
+
+fn device_confidence(host: &HostEvidence) -> &'static str {
+    classify(host).confidence
+}
+
+fn is_virtual_mac(mac: &str) -> bool {
+    let hex: String = mac.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if hex.len() < 6 {
+        return false;
+    }
+    let prefix = hex[..6].to_ascii_lowercase();
+    matches!(
+        prefix.as_str(),
+        // VMware, VirtualBox, QEMU/KVM, Xen, Hyper-V
+        "000569" | "000c29" | "005056" | "080027" | "525400" | "00163e" | "00155d"
+    )
+}
+
+/// Contradictions that a single device rarely produces but a honeypot or an
+/// emulator often does. These are signals for the operator, never a verdict.
+fn device_signals(host: &HostEvidence) -> Vec<String> {
+    let mut out = Vec::new();
+    let open = host
+        .services
+        .values()
+        .filter(|service| service.state == "open")
+        .count();
+    if open >= 5 && open == host.services.len() {
+        out.push("all probed ports open".to_string());
+    }
+    if !host.mac.is_empty() && is_virtual_mac(&host.mac) {
+        out.push("virtual MAC (hypervisor OUI)".to_string());
+    }
+    if host.names.is_empty() && host.vendor.is_empty() && open >= 3 {
+        out.push("no advertised identity".to_string());
+    }
+    if (open_port(host, 631) || open_port(host, 9100))
+        && (open_any(host, &[3389, 5900]) || open_any(host, &[3306, 5432, 6379, 9200, 27017]))
+    {
+        out.push("mixed roles (printer + remote/database)".to_string());
+    }
+    if open_any(host, &[554, 8554]) && open_port(host, 445) {
+        out.push("mixed roles (camera + SMB)".to_string());
+    }
+    out
+}
+
+fn possible_honeypot(signals: &[String]) -> bool {
+    signals.len() >= 2
+        || signals
+            .iter()
+            .any(|signal| signal == "all probed ports open")
+}
+
+/// Cross-host contradictions: an emulator farm answers on many addresses with
+/// one service fingerprint or one MAC. Ordinary fleets share a vendor, so the
+/// fingerprint and the MAC are the useful joins, not the OUI.
+const COMMON_PORTS: &[i32] = &[
+    21, 22, 23, 25, 53, 80, 110, 139, 143, 443, 445, 631, 993, 995, 1883, 3389, 5000, 5900, 8080,
+    8443, 9100,
+];
+
+fn cluster_signals(hosts: &[HostEvidence]) -> HashMap<String, Vec<String>> {
+    let mut by_fingerprint: HashMap<String, Vec<String>> = HashMap::new();
+    let mut by_mac: HashMap<String, Vec<String>> = HashMap::new();
+    for host in hosts {
+        let mut numbers: Vec<i32> = open_services(host).map(|service| service.port).collect();
+        numbers.sort();
+        let mut ports: Vec<String> = open_services(host)
+            .map(|service| format!("{}/{}", service.port, service.service.to_ascii_lowercase()))
+            .collect();
+        ports.sort();
+        // A fleet of identical routers or Windows PCs shares the common set; that
+        // is normal. Only a shared set containing a non-standard port is worth a
+        // signal, because an emulator farm reuses the same odd fingerprint.
+        if ports.len() >= 2 && numbers.iter().any(|port| !COMMON_PORTS.contains(port)) {
+            by_fingerprint
+                .entry(ports.join(","))
+                .or_default()
+                .push(host.ip.clone());
+        }
+        if !host.mac.is_empty() {
+            by_mac
+                .entry(host.mac.to_ascii_lowercase())
+                .or_default()
+                .push(host.ip.clone());
+        }
+    }
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for ips in by_fingerprint.values() {
+        if ips.len() >= 3 {
+            for ip in ips {
+                out.entry(ip.clone())
+                    .or_default()
+                    .push(format!("service fingerprint shared by {} hosts", ips.len()));
+            }
+        }
+    }
+    for ips in by_mac.values() {
+        if ips.len() >= 2 {
+            for ip in ips {
+                out.entry(ip.clone())
+                    .or_default()
+                    .push(format!("MAC shared by {} addresses", ips.len()));
+            }
+        }
+    }
+    out
+}
+
+/// Filtered ports are the evidence for a firewall guess. `filtered` means no
+/// response at all; `partially-filtered` means some services answered while
+/// others were silently dropped. This is the signal the adaptive probe step
+/// will use, not an active firewall test.
+fn firewall_state(host: &HostEvidence) -> (&'static str, usize) {
+    let mut filtered = 0usize;
+    let mut open = 0usize;
+    for service in host.services.values() {
+        match service.state.as_str() {
+            "filtered" => filtered += 1,
+            "open" => open += 1,
+            _ => {}
+        }
+    }
+    if filtered == 0 {
+        ("", 0)
+    } else if open == 0 {
+        ("filtered", filtered)
+    } else {
+        ("partially-filtered", filtered)
+    }
+}
+
+fn host_view(host: &HostEvidence) -> Value {
+    let (firewall, filtered_ports) = firewall_state(host);
+    let signals = device_signals(host);
+    let honeypot = possible_honeypot(&signals);
+    json!({
+        "ip": host.ip,
+        "names": host.names,
+        "mac": host.mac,
+        "vendor": host.vendor,
+        "os": host.os,
+        "identity": host.identity,
+        "device_type": device_type(host),
+        "device_confidence": device_confidence(host),
+        "signals": signals,
+        "possible_honeypot": honeypot,
+        "firewall": firewall,
+        "filtered_ports": filtered_ports,
+        "sources": host.sources,
+        "excluded": host.excluded,
+        "risks": risks(host),
+        "services": open_services(host)
+            .map(|service| json!({
+                "port": service.port,
+                "service": service.service,
+                "product": service.product,
+                "version": service.version,
+                "extrainfo": service.extrainfo,
+                "cpe": service.cpe,
+                "tunnel": service.tunnel,
+                "method": service.method,
+            }))
+            .collect::<Vec<Value>>(),
+    })
+}
+
+fn build_digest(
+    engagement: &Engagement,
+    runs: &[jsscan_store::netvapt::NetRun],
+    hosts: &[HostEvidence],
+) -> (Value, i64) {
+    let mut digest = json!({
+        "engagement": {
+            "id": engagement.id,
+            "name": engagement.name,
+            "cidr": engagement.cidr,
+            "iface": engagement.iface,
+            "authorization": engagement.authorization,
+        },
+        "runs": runs.iter().map(|run| json!({
+            "id": run.id,
+            "cidr": run.cidr,
+            "engine": run.engine,
+            "profile": run.profile,
+            "status": run.status,
+            "created_at": run.created_at,
+        })).collect::<Vec<Value>>(),
+        "hosts": hosts.iter().map(host_view).collect::<Vec<Value>>(),
+    });
+    let tokens = serde_json::to_string(&digest)
+        .unwrap_or_default()
+        .len()
+        .div_ceil(4) as i64;
+    digest["context_tokens"] = json!(tokens);
+    (digest, tokens)
+}
+
+fn engagement_view(engagement: &Engagement) -> Value {
+    let spend = engagement.input_tokens + engagement.output_tokens;
+    json!({
+        "id": engagement.id,
+        "name": engagement.name,
+        "cidr": engagement.cidr,
+        "iface": engagement.iface,
+        "authorization": engagement.authorization,
+        "token_budget": engagement.token_budget,
+        "tokens_used": spend,
+        "input_tokens": engagement.input_tokens,
+        "output_tokens": engagement.output_tokens,
+        "context_tokens": engagement.context_tokens,
+        "assistant_calls": engagement.assistant_calls,
+        "cache_hits": engagement.cache_hits,
+        "status": engagement.status,
+        "created_at": engagement.created_at,
+        "hypothesis_count": engagement.hypothesis_count,
+        "finding_count": engagement.finding_count,
+    })
+}
+
+fn hypothesis_view(hypothesis: &Hypothesis) -> Value {
+    json!({
+        "id": hypothesis.id,
+        "host": hypothesis.host,
+        "claim": hypothesis.claim,
+        "rationale": hypothesis.rationale,
+        "confidence": hypothesis.confidence,
+        "severity": hypothesis.severity,
+        "status": hypothesis.status,
+        "fingerprint": hypothesis.fingerprint,
+        "check_action": hypothesis.check_action,
+        "created_at": hypothesis.created_at,
+        "updated_at": hypothesis.updated_at,
+        "port": hypothesis.port,
+        "service": hypothesis.service,
+        "check_id": hypothesis.check_id,
+        "check_class": hypothesis.check_class,
+        "check_status": hypothesis.check_status,
+        "check_result": hypothesis.check_result,
+    })
+}
+
+/// Run the deterministic assistant over the engagement's linked evidence. Returns
+/// `(created, cache_hits, context_tokens)`.
+fn analyze_engagement(
+    store: &Store,
+    engagement: &Engagement,
+    only_hosts: &std::collections::HashSet<String>,
+) -> Result<(usize, i64, i64), String> {
+    let mut hosts = collect_evidence(store, engagement)?;
+    if !only_hosts.is_empty() {
+        hosts.retain(|host| only_hosts.contains(&host.ip));
+    }
+    let runs = store
+        .net_runs_for_engagement(&engagement.id)
+        .map_err(|error| error.to_string())?;
+    let (_digest, context_tokens) = build_digest(engagement, &runs, &hosts);
+
+    let mut cache_hits = 0i64;
+    let mut created = 0usize;
+    let catalog = crate::knowledge::load();
+    let approaches = &catalog.rows;
+
+    for host in &hosts {
+        if host.excluded {
+            continue;
+        }
+        let (firewall, _) = firewall_state(host);
+        let filtered_segment = !firewall.is_empty();
+        let generic_id = if filtered_segment {
+            GENERIC_CONNECT_ID
+        } else {
+            GENERIC_RULE_ID
+        };
+        let generic_check = if filtered_segment {
+            GENERIC_CONNECT_CHECK
+        } else {
+            GENERIC_CHECK
+        };
+        let generic_rationale = if filtered_segment {
+            GENERIC_CONNECT_RATIONALE
+        } else {
+            GENERIC_RATIONALE
+        };
+        for service in open_services(host) {
+            let names = service_names(service);
+            let mut matched = false;
+            for rule in approaches {
+                if !rule_matches(rule, service, &names) {
+                    continue;
+                }
+                matched = true;
+                let fp = fingerprint(service.port, &rule.id, &service.service, &service.version);
+                let template = match store.cached_hypothesis(&fp).map_err(|e| e.to_string())? {
+                    Some(cached) => {
+                        store
+                            .bump_cached_hypothesis(&fp)
+                            .map_err(|e| e.to_string())?;
+                        cache_hits += 1;
+                        cached
+                    }
+                    None => {
+                        let cached = CachedHypothesis {
+                            fingerprint: fp.clone(),
+                            claim: rule.claim.to_string(),
+                            rationale: rule.rationale.to_string(),
+                            confidence: rule.confidence.to_string(),
+                            severity: rule.severity.to_string(),
+                            check_action: rule.check.to_string(),
+                            check_id: if rule.interpreter.is_empty() {
+                                rule.legacy_id.clone()
+                            } else {
+                                rule.interpreter.clone()
+                            },
+                            check_class: crate::knowledge::check_class(rule).to_string(),
+                            hits: 0,
+                            created_at: now_rfc3339_nano(),
+                        };
+                        store
+                            .add_cached_hypothesis(&cached)
+                            .map_err(|e| e.to_string())?;
+                        cached
+                    }
+                };
+                let stamp = now_rfc3339_nano();
+                let check_action = fill(&template.check_action, host, service);
+                let hypothesis = Hypothesis {
+                    id: new_id("hyp"),
+                    engagement_id: engagement.id.clone(),
+                    host: host.ip.clone(),
+                    claim: fill(&template.claim, host, service),
+                    rationale: fill(&template.rationale, host, service),
+                    confidence: template.confidence,
+                    severity: template.severity,
+                    status: "proposed".to_string(),
+                    fingerprint: fp.clone(),
+                    check_action: check_action.clone(),
+                    created_at: stamp.clone(),
+                    updated_at: stamp,
+                    port: service.port as i64,
+                    service: service.service.clone(),
+                    check_id: if rule.interpreter.is_empty() {
+                        rule.legacy_id.clone()
+                    } else {
+                        rule.interpreter.clone()
+                    },
+                    check_class: crate::knowledge::check_class(rule).to_string(),
+                    check_status: "none".to_string(),
+                    check_result: String::new(),
+                };
+                store
+                    .refresh_hypothesis_meta(
+                        &engagement.id,
+                        &host.ip,
+                        &fp,
+                        service.port as i64,
+                        &service.service,
+                        if rule.interpreter.is_empty() {
+                            &rule.legacy_id
+                        } else {
+                            &rule.interpreter
+                        },
+                        crate::knowledge::check_class(rule),
+                        &check_action,
+                    )
+                    .map_err(|e| e.to_string())?;
+                if store
+                    .add_hypothesis(&hypothesis)
+                    .map_err(|e| e.to_string())?
+                {
+                    created += 1;
+                }
+            }
+            if !matched {
+                let fp = fingerprint(service.port, generic_id, &service.service, "");
+                let template = match store.cached_hypothesis(&fp).map_err(|e| e.to_string())? {
+                    Some(cached) => {
+                        store
+                            .bump_cached_hypothesis(&fp)
+                            .map_err(|e| e.to_string())?;
+                        cache_hits += 1;
+                        cached
+                    }
+                    None => {
+                        let cached = CachedHypothesis {
+                            fingerprint: fp.clone(),
+                            claim: GENERIC_CLAIM.to_string(),
+                            rationale: generic_rationale.to_string(),
+                            confidence: "medium".to_string(),
+                            severity: "low".to_string(),
+                            check_action: generic_check.to_string(),
+                            check_id: generic_id.to_string(),
+                            check_class: "safe".to_string(),
+                            hits: 0,
+                            created_at: now_rfc3339_nano(),
+                        };
+                        store
+                            .add_cached_hypothesis(&cached)
+                            .map_err(|e| e.to_string())?;
+                        cached
+                    }
+                };
+                let stamp = now_rfc3339_nano();
+                let check_action = fill(&template.check_action, host, service);
+                let hypothesis = Hypothesis {
+                    id: new_id("hyp"),
+                    engagement_id: engagement.id.clone(),
+                    host: host.ip.clone(),
+                    claim: fill(&template.claim, host, service),
+                    rationale: fill(&template.rationale, host, service),
+                    confidence: template.confidence,
+                    severity: template.severity,
+                    status: "proposed".to_string(),
+                    fingerprint: fp.clone(),
+                    check_action: check_action.clone(),
+                    created_at: stamp.clone(),
+                    updated_at: stamp,
+                    port: service.port as i64,
+                    service: service.service.clone(),
+                    check_id: generic_id.to_string(),
+                    check_class: "safe".to_string(),
+                    check_status: "none".to_string(),
+                    check_result: String::new(),
+                };
+                store
+                    .refresh_hypothesis_meta(
+                        &engagement.id,
+                        &host.ip,
+                        &fp,
+                        service.port as i64,
+                        &service.service,
+                        generic_id,
+                        "safe",
+                        &check_action,
+                    )
+                    .map_err(|e| e.to_string())?;
+                if store
+                    .add_hypothesis(&hypothesis)
+                    .map_err(|e| e.to_string())?
+                {
+                    created += 1;
+                }
+            }
+            // Version -> CVE lead. Deterministic local intelligence; this is a lead,
+            // not a confirmed finding, and no active check is registered for it.
+            if let Some(lead) = knowledge::match_lead(&version_label(service)) {
+                let fp = fingerprint(service.port, &lead.id, &service.service, &service.version);
+                let template = match store.cached_hypothesis(&fp).map_err(|e| e.to_string())? {
+                    Some(cached) => {
+                        store
+                            .bump_cached_hypothesis(&fp)
+                            .map_err(|e| e.to_string())?;
+                        cache_hits += 1;
+                        cached
+                    }
+                    None => {
+                        let cached = CachedHypothesis {
+                            fingerprint: fp.clone(),
+                            claim: lead.claim.clone(),
+                            rationale: format!(
+                                "Affected range: {}. CPE: {}. {} Mitigation: {}. Reference: {}",
+                                lead.affected, lead.cpe, lead.exploit, lead.remediation, lead.source_url
+                            ),
+                            confidence: lead.confidence.clone(),
+                            severity: lead.severity.clone(),
+                            check_action: "Confirm the installed build and patch level, then check whether the vulnerable code path is reachable from this segment. This is a lead, not a confirmed finding.".to_string(),
+                            check_id: String::new(),
+                            check_class: "version".to_string(),
+                            hits: 0,
+                            created_at: now_rfc3339_nano(),
+                        };
+                        store
+                            .add_cached_hypothesis(&cached)
+                            .map_err(|e| e.to_string())?;
+                        cached
+                    }
+                };
+                let stamp = now_rfc3339_nano();
+                let hypothesis = Hypothesis {
+                    id: new_id("hyp"),
+                    engagement_id: engagement.id.clone(),
+                    host: host.ip.clone(),
+                    claim: template.claim.clone(),
+                    rationale: template.rationale.clone(),
+                    confidence: template.confidence,
+                    severity: template.severity,
+                    status: "proposed".to_string(),
+                    fingerprint: fp.clone(),
+                    check_action: template.check_action.clone(),
+                    created_at: stamp.clone(),
+                    updated_at: stamp,
+                    port: service.port as i64,
+                    service: service.service.clone(),
+                    check_id: String::new(),
+                    check_class: "version".to_string(),
+                    check_status: "none".to_string(),
+                    check_result: String::new(),
+                };
+                store
+                    .refresh_hypothesis_meta(
+                        &engagement.id,
+                        &host.ip,
+                        &fp,
+                        service.port as i64,
+                        &service.service,
+                        "",
+                        "version",
+                        &template.check_action,
+                    )
+                    .map_err(|e| e.to_string())?;
+                if store
+                    .add_hypothesis(&hypothesis)
+                    .map_err(|e| e.to_string())?
+                {
+                    created += 1;
+                }
+            }
+        }
+        // A device with no published name or vendor is a scope/ownership question before
+        // it is a technical one.
+        if host.names.is_empty() && host.vendor.is_empty() {
+            let fp = fingerprint(0, "unmanaged", "", "");
+            let template = match store.cached_hypothesis(&fp).map_err(|e| e.to_string())? {
+                Some(cached) => {
+                    store
+                        .bump_cached_hypothesis(&fp)
+                        .map_err(|e| e.to_string())?;
+                    cache_hits += 1;
+                    cached
+                }
+                None => {
+                    let cached = CachedHypothesis {
+                        fingerprint: fp.clone(),
+                        claim: "Unmanaged device needs ownership confirmation on {ip}".to_string(),
+                        rationale: "The device has no hostname or vendor. Confirm it is in scope before testing.".to_string(),
+                        confidence: "high".to_string(),
+                        severity: "info".to_string(),
+                        check_action: "Manual review of the device inventory".to_string(),
+                        check_id: String::new(),
+                        check_class: "none".to_string(),
+                        hits: 0,
+                        created_at: now_rfc3339_nano(),
+                    };
+                    store
+                        .add_cached_hypothesis(&cached)
+                        .map_err(|e| e.to_string())?;
+                    cached
+                }
+            };
+            let stamp = now_rfc3339_nano();
+            let placeholder = ServiceEvidence {
+                port: 0,
+                ..Default::default()
+            };
+            let hypothesis = Hypothesis {
+                id: new_id("hyp"),
+                engagement_id: engagement.id.clone(),
+                host: host.ip.clone(),
+                claim: fill(&template.claim, host, &placeholder),
+                rationale: fill(&template.rationale, host, &placeholder),
+                confidence: template.confidence,
+                severity: template.severity,
+                status: "proposed".to_string(),
+                fingerprint: fp.clone(),
+                check_action: template.check_action.clone(),
+                created_at: stamp.clone(),
+                updated_at: stamp,
+                port: 0,
+                service: String::new(),
+                check_id: String::new(),
+                check_class: "none".to_string(),
+                check_status: "none".to_string(),
+                check_result: String::new(),
+            };
+            store
+                .refresh_hypothesis_meta(
+                    &engagement.id,
+                    &host.ip,
+                    &fp,
+                    0,
+                    "",
+                    "",
+                    "none",
+                    &template.check_action,
+                )
+                .map_err(|e| e.to_string())?;
+            if store
+                .add_hypothesis(&hypothesis)
+                .map_err(|e| e.to_string())?
+            {
+                created += 1;
+            }
+        }
+    }
+
+    store
+        .add_assistant_run(&AssistantRun {
+            id: new_id("arun"),
+            engagement_id: engagement.id.clone(),
+            model: "rules".to_string(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_hits,
+            escalations: 0,
+            note: format!(
+                "deterministic context compiler; {context_tokens} context tokens compiled locally, no model call"
+            ),
+            purpose: "analyze".to_string(),
+            context_tokens,
+            created_at: now_rfc3339_nano(),
+        })
+        .map_err(|error| error.to_string())?;
+    prune_stale_generics(store, engagement, &hosts, only_hosts)?;
+    store
+        .add_engagement_usage(&engagement.id, 0, cache_hits)
+        .map_err(|error| error.to_string())?;
+    Ok((created, cache_hits, context_tokens))
+}
+
+/// Retire a generic hypothesis when a newer run gives the port a different
+/// service name, or when a specific approach now covers that host:port.
+/// Only untouched proposals are removed, never checked/finding-backed rows.
+fn prune_stale_generics(
+    store: &Store,
+    engagement: &Engagement,
+    hosts: &[HostEvidence],
+    only_hosts: &std::collections::HashSet<String>,
+) -> Result<(), String> {
+    let hypotheses = store
+        .hypotheses(&engagement.id)
+        .map_err(|error| error.to_string())?;
+    let mut current: HashMap<(String, i32), Vec<String>> = HashMap::new();
+    for host in hosts {
+        for service in open_services(host) {
+            let names = service_names(service);
+            let entry = current.entry((host.ip.clone(), service.port)).or_default();
+            for name in names {
+                if !entry.contains(&name) {
+                    entry.push(name);
+                }
+            }
+        }
+    }
+    let mut specific = std::collections::HashSet::new();
+    for hypothesis in &hypotheses {
+        if !hypothesis.check_id.is_empty()
+            && hypothesis.check_id != GENERIC_RULE_ID
+            && hypothesis.check_id != GENERIC_CONNECT_ID
+        {
+            specific.insert((hypothesis.host.clone(), hypothesis.port as i32));
+        }
+    }
+    for hypothesis in hypotheses {
+        if hypothesis.check_id != GENERIC_RULE_ID && hypothesis.check_id != GENERIC_CONNECT_ID {
+            continue;
+        }
+        if !only_hosts.is_empty() && !only_hosts.contains(&hypothesis.host) {
+            continue;
+        }
+        let key = (hypothesis.host.clone(), hypothesis.port as i32);
+        let service = hypothesis.service.to_ascii_lowercase();
+        let stale = if service.is_empty() {
+            !current.contains_key(&key)
+        } else {
+            current
+                .get(&key)
+                .map(|names| !names.iter().any(|name| name == &service))
+                .unwrap_or(true)
+        };
+        if stale || specific.contains(&key) {
+            let _ = store.delete_unused_generic_hypothesis(&engagement.id, &hypothesis.id);
+        }
+    }
+    Ok(())
+}
+
+fn open_ports_by_host(store: &Store, run_id: &str) -> BTreeMap<String, BTreeMap<i32, String>> {
+    let mut map: BTreeMap<String, BTreeMap<i32, String>> = BTreeMap::new();
+    for host in store.net_hosts(run_id).unwrap_or_default() {
+        map.entry(host.ip).or_default();
+    }
+    for port in store.net_ports(run_id).unwrap_or_default() {
+        if port.state == "open" {
+            map.entry(port.ip)
+                .or_default()
+                .insert(port.port as i32, port.service);
+        }
+    }
+    map
+}
+
+/// Compare the two most recent completed runs: new/removed hosts and open ports.
+fn build_diff(store: &Store, engagement: &Engagement) -> Value {
+    let runs: Vec<NetRun> = store
+        .net_runs_for_engagement(&engagement.id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|run| matches!(run.status.as_str(), "done" | "error" | "cancelled"))
+        .collect();
+    if runs.len() < 2 {
+        return json!({
+            "available": false,
+            "note": "Need at least two completed runs to compare.",
+        });
+    }
+    let head = &runs[0];
+    let base = &runs[1];
+    let head_ports = open_ports_by_host(store, &head.id);
+    let base_ports = open_ports_by_host(store, &base.id);
+
+    let hosts_added: Vec<String> = head_ports
+        .keys()
+        .filter(|ip| !base_ports.contains_key(*ip))
+        .cloned()
+        .collect();
+    let hosts_removed: Vec<String> = base_ports
+        .keys()
+        .filter(|ip| !head_ports.contains_key(*ip))
+        .cloned()
+        .collect();
+    let mut ports_added = Vec::new();
+    let mut ports_removed = Vec::new();
+    for (ip, ports) in &head_ports {
+        for (port, service) in ports {
+            if !base_ports
+                .get(ip)
+                .map(|known| known.contains_key(port))
+                .unwrap_or(false)
+            {
+                ports_added.push(json!({
+                    "host": ip,
+                    "port": port,
+                    "service": service,
+                }));
+            }
+        }
+    }
+    for (ip, ports) in &base_ports {
+        for (port, service) in ports {
+            if !head_ports
+                .get(ip)
+                .map(|known| known.contains_key(port))
+                .unwrap_or(false)
+            {
+                ports_removed.push(json!({
+                    "host": ip,
+                    "port": port,
+                    "service": service,
+                }));
+            }
+        }
+    }
+
+    json!({
+        "available": true,
+        "base": {
+            "id": base.id,
+            "profile": base.profile,
+            "engine": base.engine,
+            "created_at": base.created_at,
+        },
+        "head": {
+            "id": head.id,
+            "profile": head.profile,
+            "engine": head.engine,
+            "created_at": head.created_at,
+        },
+        "hosts_added": hosts_added,
+        "hosts_removed": hosts_removed,
+        "ports_added": ports_added,
+        "ports_removed": ports_removed,
+    })
+}
+
+/// The view keeps one current hypothesis per host:port where a specific
+/// approach exists, and hides a generic whose service name no longer matches
+/// the current evidence. Checked rows stay in the audit; nothing is destroyed.
+fn visible_hypotheses(hypotheses: &[Hypothesis], hosts: &[HostEvidence]) -> Vec<Hypothesis> {
+    let mut current: HashMap<(String, i32), Vec<String>> = HashMap::new();
+    for host in hosts {
+        for service in open_services(host) {
+            let names = service_names(service);
+            let entry = current.entry((host.ip.clone(), service.port)).or_default();
+            for name in names {
+                if !entry.contains(&name) {
+                    entry.push(name);
+                }
+            }
+        }
+    }
+    let mut specific = std::collections::HashSet::new();
+    for hypothesis in hypotheses {
+        if !hypothesis.check_id.is_empty()
+            && hypothesis.check_id != GENERIC_RULE_ID
+            && hypothesis.check_id != GENERIC_CONNECT_ID
+        {
+            specific.insert((hypothesis.host.clone(), hypothesis.port as i32));
+        }
+    }
+    hypotheses
+        .iter()
+        .filter(|hypothesis| {
+            if hypothesis.check_id != GENERIC_RULE_ID && hypothesis.check_id != GENERIC_CONNECT_ID {
+                return true;
+            }
+            let key = (hypothesis.host.clone(), hypothesis.port as i32);
+            let service = hypothesis.service.to_ascii_lowercase();
+            let stale = if service.is_empty() {
+                !current.contains_key(&key)
+            } else {
+                current
+                    .get(&key)
+                    .map(|names| !names.iter().any(|name| name == &service))
+                    .unwrap_or(true)
+            };
+            !stale && !specific.contains(&key)
+        })
+        .cloned()
+        .collect()
+}
+
+fn engagement_response(store: &Store, engagement: &Engagement) -> Response {
+    let runs = match store.net_runs_for_engagement(&engagement.id) {
+        Ok(runs) => runs,
+        Err(error) => return Response::json(500, json!({ "error": error.to_string() })),
+    };
+    let hosts = match collect_evidence(store, engagement) {
+        Ok(hosts) => hosts,
+        Err(error) => return Response::json(500, json!({ "error": error })),
+    };
+    let (digest, context_tokens) = build_digest(engagement, &runs, &hosts);
+    let diff = build_diff(store, engagement);
+    let all_hypotheses = match store.hypotheses(&engagement.id) {
+        Ok(hypotheses) => hypotheses,
+        Err(error) => return Response::json(500, json!({ "error": error.to_string() })),
+    };
+    let hypotheses = visible_hypotheses(&all_hypotheses, &hosts);
+    let assistant_runs = store.assistant_runs(&engagement.id, 10).unwrap_or_default();
+    let findings = store.findings(&engagement.id).unwrap_or_default();
+    let checks = store
+        .engagement_checks(&engagement.id, 50)
+        .unwrap_or_default();
+    let mut counts: HashMap<&str, i64> = HashMap::new();
+    for hypothesis in &hypotheses {
+        *counts.entry(hypothesis.host.as_str()).or_default() += 1;
+    }
+    let clusters = cluster_signals(&hosts);
+    let host_views: Vec<Value> = hosts
+        .iter()
+        .map(|host| {
+            let mut view = host_view(host);
+            view["hypothesis_count"] = json!(counts.get(host.ip.as_str()).copied().unwrap_or(0));
+            if let Some(extra) = clusters.get(&host.ip) {
+                let mut signals: Vec<String> = view["signals"]
+                    .as_array()
+                    .map(|rows| {
+                        rows.iter()
+                            .filter_map(|row| row.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                signals.extend(extra.iter().cloned());
+                view["possible_honeypot"] = json!(possible_honeypot(&signals));
+                view["signals"] = json!(signals);
+            }
+            view
+        })
+        .collect();
+    let mut engagement_json = engagement_view(engagement);
+    engagement_json["hypothesis_count"] = json!(hypotheses.len());
+    Response::json(
+        200,
+        json!({
+            "engagement": engagement_json,
+            "runs": runs.iter().map(|run| json!({
+                "id": run.id,
+                "cidr": run.cidr,
+                "engine": run.engine,
+                "profile": run.profile,
+                "status": run.status,
+                "created_at": run.created_at,
+            })).collect::<Vec<Value>>(),
+            "hosts": host_views,
+            "digest": digest,
+            "diff": diff,
+            "hypotheses": hypotheses.iter().map(hypothesis_view).collect::<Vec<Value>>(),
+            "findings": findings.iter().map(finding_view).collect::<Vec<Value>>(),
+            "checks": checks.iter().map(check_view).collect::<Vec<Value>>(),
+            "assistant_runs": assistant_runs.iter().map(|run| json!({
+                "id": run.id,
+                "model": run.model,
+                "purpose": run.purpose,
+                "input_tokens": run.input_tokens,
+                "output_tokens": run.output_tokens,
+                "context_tokens": run.context_tokens,
+                "cache_hits": run.cache_hits,
+                "escalations": run.escalations,
+                "note": run.note,
+                "created_at": run.created_at,
+            })).collect::<Vec<Value>>(),
+            "budget": {
+                "token_budget": engagement.token_budget,
+                "tokens_used": engagement.input_tokens + engagement.output_tokens,
+                "input_tokens": engagement.input_tokens,
+                "output_tokens": engagement.output_tokens,
+                "context_tokens": context_tokens,
+                "context_total": engagement.context_tokens,
+                "calls": engagement.assistant_calls,
+                "cache_hits": engagement.cache_hits,
+                "remaining": (engagement.token_budget
+                    - (engagement.input_tokens + engagement.output_tokens)).max(0),
+                "mode": "rules",
+            },
+        }),
+    )
+}
+
+/// `POST /api/m/netvapt/engagements` - create an engagement from a discovery run and
+/// immediately compile the first hypothesis set.
+pub fn create(store: Option<&Store>, request: &Request) -> Response {
+    let Some(store) = store else {
+        return Response::json(500, json!({ "error": "no store configured" }));
+    };
+    let body: Value = match serde_json::from_slice(&request.body) {
+        Ok(body) => body,
+        Err(_) => return Response::json(400, json!({ "error": "invalid JSON body" })),
+    };
+    let run_id = body["run_id"].as_str().unwrap_or("").trim();
+    if run_id.is_empty() {
+        return Response::json(400, json!({ "error": "run_id is required" }));
+    }
+    let run = match store.get_net_run(run_id) {
+        Ok(Some(run)) => run,
+        Ok(None) => return Response::json(404, json!({ "error": "net run not found" })),
+        Err(error) => return Response::json(500, json!({ "error": error.to_string() })),
+    };
+    if !run.engagement_id.is_empty() {
+        return Response::json(
+            409,
+            json!({
+                "error": "run already belongs to an engagement",
+                "engagement_id": run.engagement_id,
+            }),
+        );
+    }
+    let name = body["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&run.cidr)
+        .to_string();
+    let authorization = body["authorization"].as_str().unwrap_or("").to_string();
+    let engagement = Engagement {
+        id: new_id("eng"),
+        name,
+        cidr: run.cidr.clone(),
+        iface: run.iface.clone(),
+        authorization,
+        token_budget: DEFAULT_TOKEN_BUDGET,
+        tokens_used: 0,
+        cache_hits: 0,
+        status: "open".to_string(),
+        created_at: now_rfc3339_nano(),
+        knowledge_version: crate::knowledge::load().knowledge_version.clone(),
+        hypothesis_count: 0,
+        finding_count: 0,
+        assistant_calls: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        context_tokens: 0,
+    };
+    if let Err(error) = store.create_engagement(&engagement) {
+        return Response::json(500, json!({ "error": error.to_string() }));
+    }
+    if let Err(error) = store.set_net_run_engagement(run_id, &engagement.id) {
+        return Response::json(500, json!({ "error": error.to_string() }));
+    }
+    match analyze_engagement(store, &engagement, &std::collections::HashSet::new()) {
+        Ok((created, cache_hits, context_tokens)) => Response::json(
+            201,
+            json!({
+                "id": engagement.id,
+                "hypotheses_created": created,
+                "cache_hits": cache_hits,
+                "context_tokens": context_tokens,
+                "run_id": run_id,
+            }),
+        ),
+        Err(error) => Response::json(500, json!({ "error": error })),
+    }
+}
+
+/// `GET /api/m/netvapt/engagements`
+pub fn list(store: Option<&Store>) -> Response {
+    let Some(store) = store else {
+        return Response::json(500, json!({ "error": "no store configured" }));
+    };
+    match store.list_engagements(50) {
+        Ok(engagements) => Response::json(
+            200,
+            json!({
+                "engagements": engagements.iter().map(engagement_view).collect::<Vec<Value>>(),
+            }),
+        ),
+        Err(error) => Response::json(500, json!({ "error": error.to_string() })),
+    }
+}
+
+/// `GET /api/m/netvapt/engagements/{id}`
+pub fn get(store: Option<&Store>, id: &str) -> Response {
+    let Some(store) = store else {
+        return Response::json(500, json!({ "error": "no store configured" }));
+    };
+    match store.get_engagement(id) {
+        Ok(Some(engagement)) => engagement_response(store, &engagement),
+        Ok(None) => Response::json(404, json!({ "error": "engagement not found" })),
+        Err(error) => Response::json(500, json!({ "error": error.to_string() })),
+    }
+}
+
+/// `POST /api/m/netvapt/engagements/{id}/analyze` - recompile and add new hypotheses.
+/// Optional `{"hosts":[...]}` limits the recompilation to selected devices.
+pub fn analyze(store: Option<&Store>, id: &str, request: &Request) -> Response {
+    let Some(store) = store else {
+        return Response::json(500, json!({ "error": "no store configured" }));
+    };
+    let selected: std::collections::HashSet<String> =
+        serde_json::from_slice::<Value>(&request.body)
+            .ok()
+            .and_then(|body| {
+                body["hosts"].as_array().map(|hosts| {
+                    hosts
+                        .iter()
+                        .filter_map(|host| host.as_str())
+                        .map(str::to_string)
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
+    let engagement = match store.get_engagement(id) {
+        Ok(Some(engagement)) => engagement,
+        Ok(None) => return Response::json(404, json!({ "error": "engagement not found" })),
+        Err(error) => return Response::json(500, json!({ "error": error.to_string() })),
+    };
+    match analyze_engagement(store, &engagement, &selected) {
+        Ok((created, cache_hits, context_tokens)) => {
+            let refreshed = store
+                .get_engagement(id)
+                .ok()
+                .flatten()
+                .unwrap_or(engagement);
+            let mut response = engagement_response(store, &refreshed);
+            // Keep the response body JSON while adding the run summary.
+            if let Ok(mut value) = serde_json::from_slice::<Value>(&response.body) {
+                value["analyze"] = json!({
+                    "created": created,
+                    "cache_hits": cache_hits,
+                    "context_tokens": context_tokens,
+                });
+                if let Ok(body) = serde_json::to_vec(&value) {
+                    response.body = body;
+                }
+            }
+            response
+        }
+        Err(error) => Response::json(500, json!({ "error": error })),
+    }
+}
+
+/// `POST /api/m/netvapt/engagements/{id}/hypotheses/{hypothesis}` - confirm or dismiss.
+pub fn set_hypothesis(
+    store: Option<&Store>,
+    engagement_id: &str,
+    hypothesis_id: &str,
+    request: &Request,
+) -> Response {
+    let Some(store) = store else {
+        return Response::json(500, json!({ "error": "no store configured" }));
+    };
+    let body: Value = match serde_json::from_slice(&request.body) {
+        Ok(body) => body,
+        Err(_) => return Response::json(400, json!({ "error": "invalid JSON body" })),
+    };
+    let status = body["status"].as_str().unwrap_or("").trim();
+    if !matches!(status, "proposed" | "confirmed" | "dismissed") {
+        return Response::json(
+            400,
+            json!({ "error": "status must be proposed, confirmed or dismissed" }),
+        );
+    }
+    let belongs = store
+        .hypotheses(engagement_id)
+        .map(|rows| rows.iter().any(|row| row.id == hypothesis_id))
+        .unwrap_or(false);
+    if !belongs {
+        return Response::json(404, json!({ "error": "hypothesis not found" }));
+    }
+    match store.set_hypothesis_status(hypothesis_id, status) {
+        Ok(true) => Response::json(200, json!({ "updated": true, "status": status })),
+        Ok(false) => Response::json(404, json!({ "error": "hypothesis not found" })),
+        Err(error) => Response::json(500, json!({ "error": error.to_string() })),
+    }
+}
+
+// -- P1: safe checks, findings, report ---------------------------------------
+
+struct CheckOutcome {
+    verdict: String,
+    title: String,
+    summary: String,
+    severity: String,
+    evidence: String,
+    remediation: String,
+    details: Value,
+}
+
+fn clip(text: &str, max: usize) -> String {
+    let trimmed = text.trim();
+    let mut out: String = trimmed.chars().take(max).collect();
+    if trimmed.chars().count() > max {
+        out.push_str("...");
+    }
+    out
+}
+
+fn remediation(check_id: &str) -> &'static str {
+    match check_id {
+        "smb-signing" => "Require SMB signing (and preferably SMB encryption) via Group Policy.",
+        "smbv1" => "Disable SMBv1 on the host and across the network.",
+        "smb-discovery" => "Restrict SMB to trusted segments and remove legacy SMB features.",
+        "rdp-exposed" => "Restrict RDP to management networks and require NLA with TLS.",
+        "winrm-exposed" => {
+            "Restrict WinRM to management hosts; require HTTPS and strong authentication."
+        }
+        "telnet-exposed" => "Disable Telnet and migrate to SSH.",
+        "ftp-exposed" => "Disable anonymous FTP; use SFTP or FTPS.",
+        "redis-open" => "Bind Redis to a private interface and enable authentication.",
+        "mongo-open" => "Enable MongoDB authentication and restrict network exposure.",
+        "elastic-open" => "Enable Elasticsearch security and restrict the HTTP API.",
+        "memcached-open" => {
+            "Bind Memcached to private interfaces/firewall it; enable SASL where supported."
+        }
+        "database-exposed" => {
+            "Restrict the database port to application hosts and require strong authentication."
+        }
+        "tls-endpoint" => "Renew and validate the certificate, and disable weak protocol versions.",
+        "http-surface" => "Remove version headers and restrict administrative HTTP surfaces.",
+        "printer-exposed" => "Segment printers and disable raw/IPP exposure where possible.",
+        "nfs-exposed" => "Restrict NFS exports to known hosts and use root_squash.",
+        "vnc-exposed" => "Restrict VNC, require strong authentication, and tunnel it.",
+        "ssh-exposed" => "Restrict SSH access and enforce key-based authentication.",
+        "vmware-auth-exposed" => {
+            "Isolate VMware management interfaces and restrict the authentication daemon to management hosts."
+        }
+        "service-exposed" => {
+            "Identify the listener, then restrict it to the intended network or disable it."
+        }
+        _ => "Review the service exposure and restrict it to the intended network.",
+    }
+}
+
+fn positive(
+    check_id: &str,
+    title: &str,
+    summary: &str,
+    severity: &str,
+    output: &str,
+) -> CheckOutcome {
+    CheckOutcome {
+        verdict: "confirmed".to_string(),
+        title: title.to_string(),
+        summary: summary.to_string(),
+        severity: severity.to_string(),
+        evidence: clip(output, 1500),
+        remediation: remediation(check_id).to_string(),
+        details: Value::Null,
+    }
+}
+
+fn negative(output: &str, summary: &str) -> CheckOutcome {
+    CheckOutcome {
+        verdict: "negative".to_string(),
+        title: String::new(),
+        summary: summary.to_string(),
+        severity: "info".to_string(),
+        evidence: clip(output, 1500),
+        remediation: String::new(),
+        details: Value::Null,
+    }
+}
+
+fn unclear(output: &str) -> CheckOutcome {
+    CheckOutcome {
+        verdict: "inconclusive".to_string(),
+        title: String::new(),
+        summary: "The check completed, but its output neither confirmed nor denied the hypothesis."
+            .to_string(),
+        severity: "info".to_string(),
+        evidence: clip(output, 1500),
+        remediation: String::new(),
+        details: Value::Null,
+    }
+}
+
+fn tls_details(output: &str) -> Value {
+    let mut subject = String::new();
+    let mut issuer = String::new();
+    let mut not_after = String::new();
+    for line in output.lines() {
+        let lower = line.to_ascii_lowercase();
+        let Some((_, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if lower.contains("subject:") {
+            subject = value.to_string();
+        } else if lower.contains("issuer:") {
+            issuer = value.to_string();
+        } else if lower.contains("not valid after") {
+            not_after = value.to_string();
+        }
+    }
+    json!({
+        "subject": subject,
+        "issuer": issuer,
+        "not_after": not_after,
+    })
+}
+
+fn http_details(output: &str) -> Value {
+    let mut server = String::new();
+    let mut title = String::new();
+    for line in output.lines() {
+        let lower = line.to_ascii_lowercase();
+        let Some((_, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if lower.contains("server:") && server.is_empty() {
+            server = value.to_string();
+        } else if (lower.contains("http-title:") || lower.contains("<title")) && title.is_empty() {
+            title = value.to_string();
+        }
+    }
+    json!({ "server": server, "title": title })
+}
+
+fn interpret(check_id: &str, _port: i32, output: &str) -> CheckOutcome {
+    let lower = output.to_ascii_lowercase();
+    match check_id {
+        "smb-signing" => {
+            if lower.contains("signing: disabled")
+                || lower.contains("message signing enabled but not required")
+                || lower.contains("signing enabled but not required")
+            {
+                positive(
+                    check_id,
+                    "SMB signing is not required",
+                    "The SMB service accepts sessions without signing, enabling relay attacks.",
+                    "high",
+                    output,
+                )
+            } else if lower.contains("signing: enabled and required")
+                || lower.contains("message signing enabled and required")
+            {
+                negative(output, "SMB signing is enabled and required.")
+            } else {
+                unclear(output)
+            }
+        }
+        "smbv1" => {
+            if lower.contains("smbv1: true")
+                || lower.contains("smbv1: 1")
+                || lower.contains("smb1: true")
+            {
+                positive(
+                    check_id,
+                    "SMBv1 is enabled",
+                    "Legacy SMBv1 is enabled on the host.",
+                    "high",
+                    output,
+                )
+            } else if lower.contains("smbv1: false") || lower.contains("smb1: false") {
+                negative(output, "SMBv1 is disabled.")
+            } else if lower.contains("dialects:")
+                && !lower.contains("1.0")
+                && !lower.contains("nt lm 0.12")
+            {
+                // `smb-protocols` lists dialects but does not print an SMBv1 boolean.
+                negative(output, "SMBv1 is disabled; only SMB2/3 dialects responded.")
+            } else {
+                unclear(output)
+            }
+        }
+        "smb-discovery" => {
+            if lower.contains("computer name:")
+                || lower.contains("domain name:")
+                || lower.contains("os:")
+            {
+                positive(
+                    check_id,
+                    "SMB discloses host and domain details",
+                    "SMB negotiation exposes the OS, hostname or domain.",
+                    "medium",
+                    output,
+                )
+            } else {
+                unclear(output)
+            }
+        }
+        "rdp-exposed" => {
+            if lower.contains("target_name")
+                || lower.contains("netbios_computer_name")
+                || lower.contains("dns_computer_name")
+                || lower.contains("target name")
+            {
+                positive(
+                    check_id,
+                    "RDP discloses host information",
+                    "RDP negotiation exposes the host/domain identity.",
+                    "medium",
+                    output,
+                )
+            } else {
+                unclear(output)
+            }
+        }
+        "ftp-exposed" => {
+            if lower.contains("anonymous ftp login allowed") {
+                positive(
+                    check_id,
+                    "Anonymous FTP access is allowed",
+                    "The FTP service accepts anonymous logins.",
+                    "high",
+                    output,
+                )
+            } else if lower.contains("anonymous ftp login not allowed")
+                || lower.contains("not allowed")
+            {
+                negative(output, "Anonymous FTP access is not allowed.")
+            } else {
+                unclear(output)
+            }
+        }
+        "redis-open" => {
+            if lower.contains("+pong") || lower.contains("redis_version") {
+                positive(
+                    check_id,
+                    "Redis is unauthenticated",
+                    "Redis responds to PING/INFO without authentication.",
+                    "critical",
+                    output,
+                )
+            } else if lower.contains("noauth") {
+                negative(output, "Redis requires authentication.")
+            } else {
+                unclear(output)
+            }
+        }
+        "mongo-open" => {
+            if lower.contains("mongodb") || lower.contains("ismaster") {
+                positive(
+                    check_id,
+                    "MongoDB is exposed",
+                    "MongoDB information was returned without authentication.",
+                    "critical",
+                    output,
+                )
+            } else if lower.contains("requires authentication") || lower.contains("unauthorized") {
+                negative(output, "MongoDB requires authentication.")
+            } else {
+                unclear(output)
+            }
+        }
+        "elastic-open" => {
+            if lower.contains("cluster_name") || lower.contains("tagline") {
+                positive(
+                    check_id,
+                    "Elasticsearch is unauthenticated",
+                    "The Elasticsearch HTTP API returned cluster information.",
+                    "high",
+                    output,
+                )
+            } else if lower.contains("security_exception")
+                || lower.contains("401 unauthorized")
+                || lower.contains("missing authentication")
+            {
+                negative(output, "Elasticsearch rejects unauthenticated requests.")
+            } else if lower.contains("http/") {
+                positive(
+                    check_id,
+                    "Elasticsearch endpoint responds",
+                    "The endpoint is reachable; authentication posture is unclear.",
+                    "medium",
+                    output,
+                )
+            } else {
+                unclear(output)
+            }
+        }
+        "memcached-open" => {
+            if lower.contains("stat ") {
+                positive(
+                    check_id,
+                    "Memcached is exposed",
+                    "Memcached returned statistics without authentication.",
+                    "high",
+                    output,
+                )
+            } else if lower.contains("error") {
+                negative(output, "Memcached rejected the stats request.")
+            } else {
+                unclear(output)
+            }
+        }
+        "nfs-exposed" => {
+            if output.contains('/')
+                && !lower.contains("not found")
+                && !lower.contains("access denied")
+                && !lower.contains("permission denied")
+            {
+                positive(
+                    check_id,
+                    "NFS exports are readable",
+                    "The NFS server returned an export list.",
+                    "high",
+                    output,
+                )
+            } else if lower.contains("not found")
+                || lower.contains("access denied")
+                || lower.contains("permission denied")
+            {
+                negative(output, "The NFS export list was not readable.")
+            } else {
+                unclear(output)
+            }
+        }
+        "vnc-exposed" => {
+            if lower.contains("vnc") || lower.contains("authentication:") {
+                positive(
+                    check_id,
+                    "VNC is exposed",
+                    "The VNC service answered the version/authentication probe.",
+                    "high",
+                    output,
+                )
+            } else {
+                unclear(output)
+            }
+        }
+        "tls-endpoint" => {
+            let mut outcome = if lower.contains("expired") {
+                positive(
+                    check_id,
+                    "TLS certificate is expired",
+                    "The TLS certificate is past its validity window.",
+                    "high",
+                    output,
+                )
+            } else if lower.contains("self-signed") || lower.contains("self signed") {
+                positive(
+                    check_id,
+                    "TLS certificate is self-signed",
+                    "The certificate chain is not anchored to a trusted CA.",
+                    "high",
+                    output,
+                )
+            } else if lower.contains("subject:") || lower.contains("issuer:") {
+                positive(
+                    check_id,
+                    "TLS certificate is exposed",
+                    "The certificate was readable; verify expiry, SANs and chain.",
+                    "medium",
+                    output,
+                )
+            } else {
+                unclear(output)
+            };
+            outcome.details = tls_details(output);
+            outcome
+        }
+        "http-surface" => {
+            let server = output
+                .lines()
+                .find(|line| line.to_ascii_lowercase().contains("server:"))
+                .unwrap_or("")
+                .trim();
+            let mut outcome = if !server.is_empty() {
+                positive(
+                    check_id,
+                    "HTTP headers disclose server information",
+                    server,
+                    "low",
+                    output,
+                )
+            } else if lower.contains("http/") || lower.contains("<title") {
+                positive(
+                    check_id,
+                    "HTTP service responds",
+                    "The HTTP endpoint returned a response; inspect the title and headers.",
+                    "low",
+                    output,
+                )
+            } else {
+                unclear(output)
+            };
+            outcome.details = http_details(output);
+            outcome
+        }
+        "winrm-exposed" => {
+            if lower.contains("http/") || lower.contains("wsman") {
+                positive(
+                    check_id,
+                    "WinRM endpoint responds",
+                    "The WinRM management endpoint is reachable.",
+                    "high",
+                    output,
+                )
+            } else {
+                unclear(output)
+            }
+        }
+        "ssh-exposed" => {
+            if lower.contains("ssh-") || lower.contains("auth methods") {
+                positive(
+                    check_id,
+                    "SSH authentication methods are exposed",
+                    "SSH answered and exposed its authentication methods.",
+                    "low",
+                    output,
+                )
+            } else {
+                unclear(output)
+            }
+        }
+        "telnet-exposed" => positive(
+            check_id,
+            "Telnet service is exposed",
+            "The Telnet port accepted a read-only connection.",
+            "high",
+            output,
+        ),
+        "printer-exposed" => positive(
+            check_id,
+            "Printer service is exposed",
+            "The printer/IPP port accepted a read-only connection.",
+            "medium",
+            output,
+        ),
+        "database-exposed" => positive(
+            check_id,
+            "Database service is exposed",
+            "The database port accepted a read-only connection.",
+            "medium",
+            output,
+        ),
+        "vmware-auth-exposed" => {
+            if lower.contains("vmware") || lower.contains("version") {
+                positive(
+                    check_id,
+                    "VMware Authentication Daemon responds",
+                    "The VMware management service answered its version probe.",
+                    "high",
+                    output,
+                )
+            } else {
+                unclear(output)
+            }
+        }
+        "service-exposed" => {
+            // Drop the broadcast/pre-scan block; the port's own report and script
+            // output are what the operator needs to read.
+            let relevant = output.rsplit("Nmap scan report").next().unwrap_or(output);
+            let mut outcome = unclear(relevant);
+            outcome.summary =
+                "Safe NSE discovery completed; review the service details and script output."
+                    .to_string();
+            outcome
+        }
+        "service-connect" => {
+            let mut outcome = unclear(output);
+            outcome.summary =
+                "Direct read-only TCP banner probe completed on a filtered segment.".to_string();
+            outcome
+        }
+        _ => unclear(output),
+    }
+}
+
+fn run_command(program: &str, args: &[String], timeout: Duration) -> Result<String, String> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("{program}: {error}"))?;
+    let stdout = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = pipe.read_to_string(&mut text);
+            text
+        })
+    });
+    let stderr = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = pipe.read_to_string(&mut text);
+            text
+        })
+    });
+    let started = Instant::now();
+    let timed_out = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break false,
+            Ok(None) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        if started.elapsed() > timeout {
+            let _ = child.kill();
+            break true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let _ = child.wait();
+    let output = stdout
+        .map(|reader| reader.join().unwrap_or_default())
+        .unwrap_or_default();
+    let errors = stderr
+        .map(|reader| reader.join().unwrap_or_default())
+        .unwrap_or_default();
+    if timed_out {
+        return Err(format!("{program} timed out after {}s", timeout.as_secs()));
+    }
+    let mut combined = output;
+    if !errors.trim().is_empty() {
+        combined.push_str("\n[stderr]\n");
+        combined.push_str(&errors);
+    }
+    Ok(combined)
+}
+
+fn nmap_version(host: &str, port: i32) -> Result<(String, String), String> {
+    let args = vec![
+        "-Pn".to_string(),
+        "-n".to_string(),
+        format!("-p{port}"),
+        "-sV".to_string(),
+        "--version-light".to_string(),
+        host.to_string(),
+    ];
+    let command = format!("nmap -Pn -n -p{port} -sV --version-light {host}");
+    let output = run_command("nmap", &args, Duration::from_secs(60))?;
+    Ok((command, output))
+}
+
+fn run_tool(
+    tool: &crate::knowledge::Tool,
+    host: &str,
+    port: i32,
+) -> Result<(String, String), String> {
+    match tool.kind.as_str() {
+        "nmap-script" if !tool.script.is_empty() => nmap_script(host, port, &tool.script),
+        "nmap-service" => nmap_version(host, port),
+        "tcp-banner" => tcp_probe(host, port, None),
+        "tcp-probe" => tcp_probe(
+            host,
+            port,
+            if tool.payload.is_empty() {
+                None
+            } else {
+                Some(tool.payload.as_str())
+            },
+        ),
+        "http-get" => {
+            let scheme = if tool.scheme.is_empty() || tool.scheme == "auto" {
+                if [443, 5986, 8443, 9443, 10443].contains(&port) {
+                    "https"
+                } else {
+                    "http"
+                }
+            } else {
+                tool.scheme.as_str()
+            };
+            let path = if tool.path.is_empty() {
+                "/"
+            } else {
+                &tool.path
+            };
+            http_get(host, port, scheme, path)
+        }
+        "openssl" => {
+            let args = vec![
+                "s_client".to_string(),
+                "-connect".to_string(),
+                format!("{host}:{port}"),
+                "-servername".to_string(),
+                host.to_string(),
+                "-brief".to_string(),
+            ];
+            let command =
+                format!("openssl s_client -connect {host}:{port} -servername {host} -brief");
+            let output = run_command("openssl", &args, Duration::from_secs(20))?;
+            Ok((command, output))
+        }
+        "smbclient" => {
+            let args = vec![
+                "-L".to_string(),
+                format!("//{host}"),
+                "-N".to_string(),
+                "-p".to_string(),
+                port.to_string(),
+            ];
+            let command = format!("smbclient -L //{host} -N -p {port}");
+            let output = run_command("smbclient", &args, Duration::from_secs(30))?;
+            Ok((command, output))
+        }
+        "showmount" => showmount(host),
+        other => Err(format!("unsupported tool kind {other}")),
+    }
+}
+
+/// The catalog can give a check an ordered tool list. The first command that
+/// produces output wins; a failed primary silently falls through to the next
+/// safe alternative. `None` means this check has no catalog tool list and the
+/// built-in dispatch should be used.
+fn run_catalog_tools(
+    check_id: &str,
+    host: &str,
+    port: i32,
+) -> Option<Result<(String, String), String>> {
+    let catalog = crate::knowledge::load();
+    let approach = catalog.rows.iter().find(|row| {
+        row.id == check_id || row.legacy_id == check_id || row.interpreter == check_id
+    })?;
+    if approach.tools.is_empty() {
+        return None;
+    }
+    let mut last_error = "no tool produced output".to_string();
+    for tool in &approach.tools {
+        match run_tool(tool, host, port) {
+            Ok((command, output)) if !output.trim().is_empty() => {
+                return Some(Ok((command, output)));
+            }
+            Ok(_) => last_error = format!("{} produced no output", tool.kind),
+            Err(error) => last_error = error,
+        }
+    }
+    Some(Err(last_error))
+}
+
+fn nmap_safe(host: &str, port: i32) -> Result<(String, String), String> {
+    let args = vec![
+        "-Pn".to_string(),
+        "-n".to_string(),
+        format!("-p{port}"),
+        "-sV".to_string(),
+        "--script".to_string(),
+        "safe and not broadcast and not external".to_string(),
+        "--script-timeout".to_string(),
+        "20s".to_string(),
+        host.to_string(),
+    ];
+    let command = format!(
+        "nmap -Pn -n -p{port} -sV --script \"safe and not broadcast and not external\" --script-timeout 20s {host}"
+    );
+    let output = run_command("nmap", &args, Duration::from_secs(120))?;
+    Ok((command, output))
+}
+
+fn nmap_script(host: &str, port: i32, script: &str) -> Result<(String, String), String> {
+    let args = vec![
+        "-Pn".to_string(),
+        "-n".to_string(),
+        format!("-p{port}"),
+        "--script".to_string(),
+        script.to_string(),
+        host.to_string(),
+    ];
+    let command = format!("nmap -Pn -n -p{port} --script {script} {host}");
+    let output = run_command("nmap", &args, Duration::from_secs(90))?;
+    Ok((command, output))
+}
+
+fn http_get(host: &str, port: i32, scheme: &str, path: &str) -> Result<(String, String), String> {
+    let url = format!("{scheme}://{host}:{port}{path}");
+    let args: Vec<String> = [
+        "-k",
+        "-sS",
+        "--max-time",
+        "12",
+        "--connect-timeout",
+        "5",
+        "-D",
+        "-",
+        "-o",
+        "-",
+        url.as_str(),
+    ]
+    .iter()
+    .map(|arg| (*arg).to_string())
+    .collect();
+    let command = format!("curl -k -sS --max-time 12 -D - -o - {url}");
+    let output = run_command("curl", &args, Duration::from_secs(20))?;
+    Ok((command, output))
+}
+
+fn showmount(host: &str) -> Result<(String, String), String> {
+    let args = vec!["-e".to_string(), host.to_string()];
+    let command = format!("showmount -e {host}");
+    let output = run_command("showmount", &args, Duration::from_secs(20))?;
+    Ok((command, output))
+}
+
+fn tcp_probe(host: &str, port: i32, payload: Option<&str>) -> Result<(String, String), String> {
+    let ip: Ipv4Addr = host
+        .parse()
+        .map_err(|_| "target is not an IPv4 address".to_string())?;
+    if !(1..=65535).contains(&port) {
+        return Err("invalid port".to_string());
+    }
+    let addr = SocketAddr::from((ip, port as u16));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|error| format!("connect {host}:{port}: {error}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let command = match payload {
+        Some(payload) => {
+            stream
+                .write_all(payload.as_bytes())
+                .map_err(|error| format!("write {host}:{port}: {error}"))?;
+            format!("tcp {host}:{port} <- {:?}", payload)
+        }
+        None => format!("tcp {host}:{port} (read-only banner)"),
+    };
+    let mut out = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                out.extend_from_slice(&buffer[..read]);
+                if out.len() >= 16_384 {
+                    break;
+                }
+            }
+            Err(error) => {
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut
+                {
+                    break;
+                }
+                if out.is_empty() {
+                    return Err(format!("read {host}:{port}: {error}"));
+                }
+                break;
+            }
+        }
+    }
+    Ok((command, String::from_utf8_lossy(&out).into_owned()))
+}
+
+fn run_action(check_id: &str, host: &str, port: i32) -> Result<(String, String), String> {
+    if let Some(result) = run_catalog_tools(check_id, host, port) {
+        return result;
+    }
+    match check_id {
+        "service-exposed" => nmap_safe(host, port),
+        "service-connect" => tcp_probe(host, port, None),
+        _ => Err(format!("no catalog tools registered for {check_id}")),
+    }
+}
+
+fn check_view(check: &EngagementCheck) -> Value {
+    json!({
+        "id": check.id,
+        "hypothesis_id": check.hypothesis_id,
+        "host": check.host,
+        "action": check.action,
+        "class": check.class,
+        "status": check.status,
+        "command": check.command,
+        "output": clip(&check.output, 3000),
+        "parsed": check.parsed,
+        "error": check.error,
+        "started_at": check.started_at,
+        "finished_at": check.finished_at,
+    })
+}
+
+fn finding_view(finding: &EngagementFinding) -> Value {
+    json!({
+        "id": finding.id,
+        "hypothesis_id": finding.hypothesis_id,
+        "host": finding.host,
+        "title": finding.title,
+        "severity": finding.severity,
+        "status": finding.status,
+        "evidence": finding.evidence,
+        "remediation": finding.remediation,
+        "created_at": finding.created_at,
+        "updated_at": finding.updated_at,
+    })
+}
+
+/// `POST /api/m/netvapt/engagements/{id}/authorization` - record the engagement's
+/// authorisation. Active checks refuse to run until this is non-empty.
+pub fn set_authorization(store: Option<&Store>, id: &str, request: &Request) -> Response {
+    let Some(store) = store else {
+        return Response::json(500, json!({ "error": "no store configured" }));
+    };
+    let body: Value = match serde_json::from_slice(&request.body) {
+        Ok(body) => body,
+        Err(_) => return Response::json(400, json!({ "error": "invalid JSON body" })),
+    };
+    let authorization = body["authorization"].as_str().unwrap_or("").trim();
+    if authorization.chars().count() > 4000 {
+        return Response::json(400, json!({ "error": "authorization is too long" }));
+    }
+    if let Err(error) = store.set_engagement_authorization(id, authorization) {
+        return Response::json(500, json!({ "error": error.to_string() }));
+    }
+    Response::json(200, json!({ "authorization": authorization }))
+}
+
+/// `POST /api/m/netvapt/engagements/{id}/hypotheses/{hypothesis}/run` - run one
+/// safe, read-only check. Active checks never run without an authorisation and a
+/// non-excluded host in the engagement's evidence.
+pub fn run_check(store: Option<&Store>, engagement_id: &str, hypothesis_id: &str) -> Response {
+    let Some(store) = store else {
+        return Response::json(500, json!({ "error": "no store configured" }));
+    };
+    let engagement = match store.get_engagement(engagement_id) {
+        Ok(Some(engagement)) => engagement,
+        Ok(None) => return Response::json(404, json!({ "error": "engagement not found" })),
+        Err(error) => return Response::json(500, json!({ "error": error.to_string() })),
+    };
+    if engagement.authorization.trim().is_empty() {
+        return Response::json(
+            403,
+            json!({ "error": "record the engagement authorization before running checks" }),
+        );
+    }
+    let hypotheses = match store.hypotheses(engagement_id) {
+        Ok(hypotheses) => hypotheses,
+        Err(error) => return Response::json(500, json!({ "error": error.to_string() })),
+    };
+    let Some(hypothesis) = hypotheses
+        .iter()
+        .find(|row| row.id == hypothesis_id)
+        .cloned()
+    else {
+        return Response::json(404, json!({ "error": "hypothesis not found" }));
+    };
+    if hypothesis.check_class != "safe" || hypothesis.check_id.is_empty() {
+        let reason = match hypothesis.check_class.as_str() {
+            "state_changing" => {
+                "this check changes state; run it manually and use the documented rollback"
+            }
+            "queued" => "this check is recorded in the knowledge pack but is not implemented yet",
+            "out_of_scope" => "this check is excluded by the knowledge pack",
+            "version" => "this is a version lead; confirm the build and patch level manually",
+            "passive" => "this check is evaluated from collected evidence, not run as a command",
+            _ => "this hypothesis has no safe, implemented check",
+        };
+        return Response::json(
+            403,
+            json!({ "error": reason, "check_class": hypothesis.check_class }),
+        );
+    }
+    let hosts = match collect_evidence(store, &engagement) {
+        Ok(hosts) => hosts,
+        Err(error) => return Response::json(500, json!({ "error": error })),
+    };
+    if !hosts
+        .iter()
+        .any(|host| host.ip == hypothesis.host && !host.excluded)
+    {
+        return Response::json(
+            400,
+            json!({ "error": "target is not an in-scope host of this engagement" }),
+        );
+    }
+
+    let started_at = now_rfc3339_nano();
+    let _ = store.set_hypothesis_check(&hypothesis.id, "running", "");
+    let action = match run_action(
+        &hypothesis.check_id,
+        &hypothesis.host,
+        hypothesis.port as i32,
+    ) {
+        Ok(result) => result,
+        Err(error) => {
+            let finished_at = now_rfc3339_nano();
+            let parsed = json!({ "error": error }).to_string();
+            let check = EngagementCheck {
+                id: new_id("chk"),
+                engagement_id: engagement_id.to_string(),
+                hypothesis_id: hypothesis.id.clone(),
+                host: hypothesis.host.clone(),
+                action: hypothesis.check_id.clone(),
+                class: "safe".to_string(),
+                status: "error".to_string(),
+                command: String::new(),
+                output: String::new(),
+                parsed,
+                error: error.clone(),
+                started_at,
+                finished_at,
+            };
+            let _ = store.add_engagement_check(&check);
+            let _ = store.set_hypothesis_check(
+                &hypothesis.id,
+                "error",
+                &json!({ "error": error }).to_string(),
+            );
+            return Response::json(502, json!({ "error": error, "check": check_view(&check) }));
+        }
+    };
+    let (command, output) = action;
+    let finished_at = now_rfc3339_nano();
+    let outcome = interpret(&hypothesis.check_id, hypothesis.port as i32, &output);
+    let result = json!({
+        "verdict": outcome.verdict,
+        "title": outcome.title,
+        "summary": outcome.summary,
+        "severity": outcome.severity,
+        "evidence": outcome.evidence,
+        "remediation": outcome.remediation,
+        "details": outcome.details,
+    });
+    let result_text = result.to_string();
+    let check = EngagementCheck {
+        id: new_id("chk"),
+        engagement_id: engagement_id.to_string(),
+        hypothesis_id: hypothesis.id.clone(),
+        host: hypothesis.host.clone(),
+        action: hypothesis.check_id.clone(),
+        class: "safe".to_string(),
+        status: "done".to_string(),
+        command,
+        output: clip(&output, 16_000),
+        parsed: result_text.clone(),
+        error: String::new(),
+        started_at,
+        finished_at,
+    };
+    let _ = store.add_engagement_check(&check);
+    let _ = store.set_hypothesis_check(&hypothesis.id, "done", &result_text);
+
+    let mut finding: Option<EngagementFinding> = None;
+    match outcome.verdict.as_str() {
+        "confirmed" => {
+            let _ = store.set_hypothesis_status(&hypothesis.id, "confirmed");
+            let stamp = now_rfc3339_nano();
+            let row = EngagementFinding {
+                id: new_id("find"),
+                engagement_id: engagement_id.to_string(),
+                hypothesis_id: hypothesis.id.clone(),
+                host: hypothesis.host.clone(),
+                title: outcome.title.clone(),
+                severity: outcome.severity.clone(),
+                status: "open".to_string(),
+                evidence: outcome.evidence.clone(),
+                remediation: outcome.remediation.clone(),
+                created_at: stamp.clone(),
+                updated_at: stamp,
+            };
+            let _ = store.upsert_finding(&row);
+            finding = Some(row);
+        }
+        "negative" => {
+            let _ = store.set_hypothesis_status(&hypothesis.id, "dismissed");
+            // A retest that no longer reproduces closes the finding.
+            let _ =
+                store.resolve_findings_for_hypothesis(engagement_id, &hypothesis.id, "resolved");
+        }
+        _ => {
+            let _ = store.set_hypothesis_status(&hypothesis.id, "proposed");
+        }
+    }
+
+    let refreshed = store
+        .hypotheses(engagement_id)
+        .ok()
+        .and_then(|rows| rows.into_iter().find(|row| row.id == hypothesis.id));
+    Response::json(
+        200,
+        json!({
+            "check": check_view(&check),
+            "finding": finding.as_ref().map(finding_view),
+            "hypothesis": refreshed.as_ref().map(hypothesis_view),
+        }),
+    )
+}
+
+/// `POST /api/m/netvapt/engagements/{id}/findings/{finding}/retest` - rerun the
+/// hypothesis behind a finding. A negative result resolves the finding.
+pub fn retest_finding(store: Option<&Store>, engagement_id: &str, finding_id: &str) -> Response {
+    let Some(store) = store else {
+        return Response::json(500, json!({ "error": "no store configured" }));
+    };
+    let findings = match store.findings(engagement_id) {
+        Ok(findings) => findings,
+        Err(error) => return Response::json(500, json!({ "error": error.to_string() })),
+    };
+    let Some(finding) = findings.iter().find(|row| row.id == finding_id) else {
+        return Response::json(404, json!({ "error": "finding not found" }));
+    };
+    run_check(Some(store), engagement_id, &finding.hypothesis_id)
+}
+
+/// `POST /api/m/netvapt/engagements/{id}/findings/{finding}/status` - manual
+/// open/resolved transition (the retest path does this automatically).
+pub fn set_finding_status(
+    store: Option<&Store>,
+    engagement_id: &str,
+    finding_id: &str,
+    request: &Request,
+) -> Response {
+    let Some(store) = store else {
+        return Response::json(500, json!({ "error": "no store configured" }));
+    };
+    let body: Value = match serde_json::from_slice(&request.body) {
+        Ok(body) => body,
+        Err(_) => return Response::json(400, json!({ "error": "invalid JSON body" })),
+    };
+    let status = body["status"].as_str().unwrap_or("").trim();
+    if !matches!(status, "open" | "resolved") {
+        return Response::json(400, json!({ "error": "status must be open or resolved" }));
+    }
+    match store.set_finding_status(engagement_id, finding_id, status) {
+        Ok(true) => Response::json(200, json!({ "updated": true, "status": status })),
+        Ok(false) => Response::json(404, json!({ "error": "finding not found" })),
+        Err(error) => Response::json(500, json!({ "error": error.to_string() })),
+    }
+}
+
+fn csv_cell(value: &str) -> String {
+    let value = value.replace(['\r', '\n'], " ");
+    let guarded = if value.starts_with(['=', '+', '-', '@']) {
+        format!("'{value}")
+    } else {
+        value
+    };
+    format!("\"{}\"", guarded.replace('"', "\"\""))
+}
+
+/// `GET /api/m/netvapt/engagements/{id}/summary.csv` - spreadsheet-ready service rows.
+pub fn summary_csv(store: Option<&Store>, id: &str) -> Response {
+    let Some(store) = store else {
+        return Response::json(500, json!({ "error": "no store configured" }));
+    };
+    let engagement = match store.get_engagement(id) {
+        Ok(Some(engagement)) => engagement,
+        Ok(None) => return Response::json(404, json!({ "error": "engagement not found" })),
+        Err(error) => return Response::json(500, json!({ "error": error.to_string() })),
+    };
+    let hosts = collect_evidence(store, &engagement).unwrap_or_default();
+    let all_hypotheses = store.hypotheses(id).unwrap_or_default();
+    let hypotheses = visible_hypotheses(&all_hypotheses, &hosts);
+    let findings = store.findings(id).unwrap_or_default();
+    let mut csv = String::from(
+        "ip,device_type,firewall,filtered_ports,names,vendor,os,port,service,product,version,cpe,tunnel,method,hypotheses,high,medium,low,findings\n",
+    );
+    for host in &hosts {
+        let (firewall, filtered) = firewall_state(host);
+        for service in open_services(host) {
+            let matching: Vec<&Hypothesis> = hypotheses
+                .iter()
+                .filter(|hypothesis| {
+                    hypothesis.host == host.ip && hypothesis.port == service.port as i64
+                })
+                .collect();
+            let high = matching
+                .iter()
+                .filter(|hypothesis| {
+                    hypothesis.severity == "critical" || hypothesis.severity == "high"
+                })
+                .count();
+            let medium = matching
+                .iter()
+                .filter(|hypothesis| hypothesis.severity == "medium")
+                .count();
+            let low = matching.len() - high - medium;
+            let finding_count = matching
+                .iter()
+                .filter(|hypothesis| {
+                    findings
+                        .iter()
+                        .any(|finding| finding.hypothesis_id == hypothesis.id)
+                })
+                .count();
+            csv.push_str(&format!(
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                csv_cell(&host.ip),
+                csv_cell(device_type(host)),
+                csv_cell(firewall),
+                filtered,
+                csv_cell(&host.names.join("; ")),
+                csv_cell(&host.vendor),
+                csv_cell(&host.os),
+                service.port,
+                csv_cell(&service.service),
+                csv_cell(&service.product),
+                csv_cell(&service.version),
+                csv_cell(&service.cpe.join(", ")),
+                csv_cell(&service.tunnel),
+                csv_cell(&service.method),
+                matching.len(),
+                high,
+                medium,
+                low,
+                finding_count
+            ));
+        }
+    }
+    Response {
+        status: 200,
+        content_type: "text/csv; charset=utf-8",
+        headers: vec![(
+            "Content-Disposition",
+            "attachment; filename=\"vapt-summary.csv\"".to_string(),
+        )],
+        body: csv.into_bytes(),
+    }
+}
+
+/// `GET /api/m/netvapt/engagements/{id}/summary` - compact machine-readable assessment.
+pub fn summary(store: Option<&Store>, id: &str) -> Response {
+    let Some(store) = store else {
+        return Response::json(500, json!({ "error": "no store configured" }));
+    };
+    let engagement = match store.get_engagement(id) {
+        Ok(Some(engagement)) => engagement,
+        Ok(None) => return Response::json(404, json!({ "error": "engagement not found" })),
+        Err(error) => return Response::json(500, json!({ "error": error.to_string() })),
+    };
+    let hosts = collect_evidence(store, &engagement).unwrap_or_default();
+    let all_hypotheses = store.hypotheses(id).unwrap_or_default();
+    let hypotheses = visible_hypotheses(&all_hypotheses, &hosts);
+    let findings = store.findings(id).unwrap_or_default();
+    let checks = store.engagement_checks(id, 200).unwrap_or_default();
+    let mut covered: std::collections::HashSet<(String, i32)> = std::collections::HashSet::new();
+    for hypothesis in &hypotheses {
+        if hypothesis.port > 0 {
+            covered.insert((hypothesis.host.clone(), hypothesis.port as i32));
+        }
+    }
+    let mut open_total = 0usize;
+    let mut covered_services = 0usize;
+    let devices: Vec<Value> = hosts
+        .iter()
+        .map(|host| {
+            let services: Vec<&ServiceEvidence> = open_services(host).collect();
+            open_total += services.len();
+            covered_services += services
+                .iter()
+                .filter(|service| covered.contains(&(host.ip.clone(), service.port)))
+                .count();
+            let host_hypotheses: Vec<&Hypothesis> = hypotheses
+                .iter()
+                .filter(|hypothesis| hypothesis.host == host.ip)
+                .collect();
+            let high = host_hypotheses
+                .iter()
+                .filter(|hypothesis| {
+                    hypothesis.severity == "critical" || hypothesis.severity == "high"
+                })
+                .count();
+            let medium = host_hypotheses
+                .iter()
+                .filter(|hypothesis| hypothesis.severity == "medium")
+                .count();
+            let (firewall, filtered_ports) = firewall_state(host);
+            json!({
+                "ip": host.ip,
+                "names": host.names,
+                "vendor": host.vendor,
+                "os": host.os,
+                "device_type": device_type(host),
+                "firewall": firewall,
+                "filtered_ports": filtered_ports,
+                "open_services": services.len(),
+                "hypotheses": host_hypotheses.len(),
+                "high": high,
+                "medium": medium,
+                "low": host_hypotheses.len() - high - medium,
+                "findings": findings.iter().filter(|finding| finding.host == host.ip).count(),
+                "risks": risks(host),
+            })
+        })
+        .collect();
+    Response::json(
+        200,
+        json!({
+            "engagement": {
+                "id": engagement.id,
+                "name": engagement.name,
+                "cidr": engagement.cidr,
+                "status": engagement.status,
+                "authorization": engagement.authorization,
+            },
+            "totals": {
+                "devices": hosts.len(),
+                "open_services": open_total,
+                "covered_services": covered_services,
+                "uncovered_services": open_total.saturating_sub(covered_services),
+                "hypotheses": hypotheses.len(),
+                "findings": findings.len(),
+                "checks": checks.len(),
+            },
+            "devices": devices,
+        }),
+    )
+}
+
+/// `GET /api/m/netvapt/engagements/{id}/report` - Markdown report with evidence.
+pub fn report(store: Option<&Store>, id: &str) -> Response {
+    let Some(store) = store else {
+        return Response::json(500, json!({ "error": "no store configured" }));
+    };
+    let engagement = match store.get_engagement(id) {
+        Ok(Some(engagement)) => engagement,
+        Ok(None) => return Response::json(404, json!({ "error": "engagement not found" })),
+        Err(error) => return Response::json(500, json!({ "error": error.to_string() })),
+    };
+    let hosts = collect_evidence(store, &engagement).unwrap_or_default();
+    let all_hypotheses = store.hypotheses(id).unwrap_or_default();
+    let hypotheses = visible_hypotheses(&all_hypotheses, &hosts);
+    let findings = store.findings(id).unwrap_or_default();
+    let checks = store.engagement_checks(id, 200).unwrap_or_default();
+    let confirmed = hypotheses
+        .iter()
+        .filter(|row| row.status == "confirmed")
+        .count();
+    let dismissed = hypotheses
+        .iter()
+        .filter(|row| row.status == "dismissed")
+        .count();
+
+    let mut md = String::new();
+    md.push_str(&format!("# VAPT engagement: {}\n\n", engagement.name));
+    md.push_str(&format!("- Network: `{}`\n", engagement.cidr));
+    md.push_str(&format!("- Interface: `{}`\n", engagement.iface));
+    md.push_str(&format!(
+        "- Authorization: {}\n",
+        if engagement.authorization.trim().is_empty() {
+            "**not recorded**".to_string()
+        } else {
+            engagement.authorization.clone()
+        }
+    ));
+    md.push_str(&format!("- Opened: {}\n", engagement.created_at));
+    md.push_str(&format!(
+        "- Tokens: {} / {} (input {} / output {})\n",
+        engagement.input_tokens + engagement.output_tokens,
+        engagement.token_budget,
+        engagement.input_tokens,
+        engagement.output_tokens
+    ));
+    md.push_str(&format!(
+        "- Context compiled: {} estimated tokens | {} assistant call(s) | {} cache hit(s)\n\n",
+        engagement.context_tokens, engagement.assistant_calls, engagement.cache_hits
+    ));
+    md.push_str("## Summary\n\n");
+    md.push_str(&format!(
+        "- Devices: {}\n- Hypotheses: {} ({} confirmed, {} dismissed)\n- Findings: {}\n- Checks executed: {}\n\n",
+        hosts.len(),
+        hypotheses.len(),
+        confirmed,
+        dismissed,
+        findings.len(),
+        checks.len()
+    ));
+
+    md.push_str("## Assessment\n\n");
+    let mut findings_by_host: HashMap<&str, usize> = HashMap::new();
+    for finding in &findings {
+        *findings_by_host.entry(finding.host.as_str()).or_default() += 1;
+    }
+    md.push_str(
+        "| Device | Type | Firewall | Open | High+ | Medium | Low/Info | Findings | Risks |\n",
+    );
+    md.push_str("|---|---|---|---:|---:|---:|---:|---:|---|\n");
+    for host in &hosts {
+        let open = open_services(host).count();
+        let mut high = 0usize;
+        let mut medium = 0usize;
+        let mut low = 0usize;
+        for hypothesis in hypotheses
+            .iter()
+            .filter(|hypothesis| hypothesis.host == host.ip)
+        {
+            match hypothesis.severity.as_str() {
+                "critical" | "high" => high += 1,
+                "medium" => medium += 1,
+                _ => low += 1,
+            }
+        }
+        let (firewall, filtered) = firewall_state(host);
+        md.push_str(&format!(
+            "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            host.ip,
+            device_type(host),
+            if firewall.is_empty() {
+                "none".to_string()
+            } else {
+                format!("{firewall} ({filtered})")
+            },
+            open,
+            high,
+            medium,
+            low,
+            findings_by_host.get(host.ip.as_str()).copied().unwrap_or(0),
+            if risks(host).is_empty() {
+                "-".to_string()
+            } else {
+                risks(host).join(", ")
+            }
+        ));
+    }
+    md.push_str("\n## Findings\n\n");
+    if findings.is_empty() {
+        md.push_str("No confirmed findings yet.\n\n");
+    } else {
+        for finding in &findings {
+            md.push_str(&format!(
+                "### [{}] {} - `{}` ({})\n\n",
+                finding.severity, finding.title, finding.host, finding.status
+            ));
+            md.push_str(&format!("{}\n\n", finding.evidence));
+            if !finding.remediation.is_empty() {
+                md.push_str(&format!("- Remediation: {}\n\n", finding.remediation));
+            }
+        }
+    }
+
+    let cell = |value: &str| value.replace('|', "\\|").replace('\n', " ");
+    let mut hypothesis_counts: std::collections::HashMap<(String, i32), usize> =
+        std::collections::HashMap::new();
+    for hypothesis in &hypotheses {
+        if hypothesis.port > 0 {
+            *hypothesis_counts
+                .entry((hypothesis.host.clone(), hypothesis.port as i32))
+                .or_default() += 1;
+        }
+    }
+    md.push_str("## Devices\n\n");
+    for host in &hosts {
+        let (firewall, filtered) = firewall_state(host);
+        md.push_str(&format!(
+            "### `{}` - {}{}\n\n",
+            host.ip,
+            if host.names.is_empty() {
+                "no name".to_string()
+            } else {
+                host.names.join(", ")
+            },
+            if host.excluded { " (excluded)" } else { "" }
+        ));
+        let host_hypotheses = hypotheses
+            .iter()
+            .filter(|hypothesis| hypothesis.host == host.ip)
+            .count();
+        md.push_str(&format!(
+            "- Type: {} | OS: {} | Vendor: {} | Firewall: {} | Hypotheses: {}\n\n",
+            device_type(host),
+            if host.os.is_empty() {
+                "no OS hint".to_string()
+            } else {
+                host.os.clone()
+            },
+            if host.vendor.is_empty() {
+                "no vendor".to_string()
+            } else {
+                host.vendor.clone()
+            },
+            if firewall.is_empty() {
+                "none observed".to_string()
+            } else {
+                format!("{firewall} ({filtered} filtered)")
+            },
+            host_hypotheses
+        ));
+        let services: Vec<&ServiceEvidence> = open_services(host).collect();
+        if services.is_empty() {
+            md.push_str("No open services.\n\n");
+            continue;
+        }
+        md.push_str("| Port | Service | Product | Version | CPE | Hypotheses | Method |\n");
+        md.push_str("|---:|---|---|---|---|---:|---|\n");
+        for service in services {
+            let count = hypothesis_counts
+                .get(&(host.ip.clone(), service.port))
+                .copied()
+                .unwrap_or(0);
+            md.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} | {} |\n",
+                service.port,
+                cell(&service.service),
+                cell(&service.product),
+                cell(&service.version),
+                cell(&service.cpe.join(", ")),
+                count,
+                if service.method.is_empty() {
+                    "catalog".to_string()
+                } else {
+                    cell(&service.method)
+                }
+            ));
+        }
+        md.push('\n');
+    }
+    md.push_str("\n## Hypotheses\n\n");
+    for row in &hypotheses {
+        md.push_str(&format!(
+            "- [{} / {}] {} (`{}`) - {}\n",
+            row.severity, row.status, row.claim, row.host, row.check_action
+        ));
+        if !row.check_result.is_empty() {
+            md.push_str(&format!(
+                "  - Last check: {}\n",
+                clip(&row.check_result, 300)
+            ));
+        }
+    }
+    md.push_str("\n## Check audit\n\n");
+    if checks.is_empty() {
+        md.push_str("No checks executed.\n");
+    } else {
+        for check in &checks {
+            md.push_str(&format!(
+                "- {} | `{}` | {} | {} | {}\n",
+                check.started_at, check.action, check.status, check.host, check.command
+            ));
+        }
+    }
+
+    Response {
+        status: 200,
+        content_type: "text/markdown; charset=utf-8",
+        headers: vec![(
+            "Content-Disposition",
+            format!("attachment; filename=\"vapt-{}.md\"", engagement.id),
+        )],
+        body: md.into_bytes(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mobile_fingerprint_uses_names_and_lockdownd() {
+        let named = HostEvidence {
+            names: vec!["iPhone-de-Neeraj".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(device_type(&named), "mobile");
+
+        let mut locked = HostEvidence::default();
+        locked.services.insert(
+            62078,
+            ServiceEvidence {
+                port: 62078,
+                state: "open".to_string(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(device_type(&locked), "mobile");
+
+        let laptop = HostEvidence {
+            names: vec!["macbook-pro".to_string()],
+            vendor: "Apple, Inc.".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(device_type(&laptop), "workstation");
+    }
+
+    fn host_with_ports(ports: &[(i32, &str)]) -> HostEvidence {
+        let mut host = HostEvidence::default();
+        for (port, service) in ports {
+            host.services.insert(
+                *port,
+                ServiceEvidence {
+                    port: *port,
+                    state: "open".to_string(),
+                    service: service.to_string(),
+                    ..Default::default()
+                },
+            );
+        }
+        host
+    }
+
+    #[test]
+    fn published_identity_can_classify_without_a_name() {
+        let camera = HostEvidence {
+            identity: vec!["mdns:model=IP Camera".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(device_type(&camera), "camera");
+
+        let printer = HostEvidence {
+            identity: vec!["mdns:model=Laser Printer 9000".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(device_type(&printer), "printer");
+    }
+
+    #[test]
+    fn a_vendor_alone_is_a_network_device_not_a_router() {
+        let tp_link = HostEvidence {
+            vendor: "TP-Link Systems Inc.".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(device_type(&tp_link), "network device");
+        assert_eq!(device_confidence(&tp_link), "low");
+
+        let named = HostEvidence {
+            names: vec!["fritz.box".to_string()],
+            vendor: "TP-Link Systems Inc.".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(device_type(&named), "router");
+        assert_eq!(device_confidence(&named), "high");
+    }
+
+    #[test]
+    fn honeypot_signals_flag_contradictions_without_claiming_proof() {
+        let mut suspect = host_with_ports(&[
+            (22, "ssh"),
+            (80, "http"),
+            (443, "https"),
+            (445, "microsoft-ds"),
+            (3389, "ms-wbt-server"),
+        ]);
+        suspect.mac = "00:0c:29:aa:bb:cc".to_string();
+        let signals = device_signals(&suspect);
+        assert!(signals
+            .iter()
+            .any(|signal| signal.contains("all probed ports open")));
+        assert!(signals.iter().any(|signal| signal.contains("virtual MAC")));
+        assert!(possible_honeypot(&signals), "two signals raise the warning");
+    }
+
+    #[test]
+    fn a_shared_odd_service_fingerprint_is_a_cluster_signal() {
+        let hosts: Vec<HostEvidence> = (0..3)
+            .map(|index| {
+                let mut host = host_with_ports(&[(1234, "custom-a"), (5555, "custom-b")]);
+                host.ip = format!("192.168.1.{}", 10 + index);
+                host
+            })
+            .collect();
+        let clusters = cluster_signals(&hosts);
+        assert!(clusters
+            .values()
+            .flatten()
+            .any(|signal| signal.contains("service fingerprint shared by 3 hosts")));
+    }
+
+    #[test]
+    fn a_shared_common_fingerprint_is_a_fleet_not_a_honeypot() {
+        // Four TP-Link mesh nodes exposing the same web management ports are a
+        // normal fleet; flagging them would train the operator to ignore alerts.
+        let hosts: Vec<HostEvidence> = (0..4)
+            .map(|index| {
+                let mut host = host_with_ports(&[(80, "http"), (443, "https")]);
+                host.ip = format!("192.168.1.{}", 2 + index);
+                host.vendor = "TP-Link Systems Inc.".to_string();
+                host.os = "Linux/Unix".to_string();
+                host
+            })
+            .collect();
+        assert!(cluster_signals(&hosts).is_empty());
+        for host in &hosts {
+            assert_eq!(device_type(host), "network device");
+            assert_eq!(device_confidence(host), "medium");
+            assert!(!possible_honeypot(&device_signals(host)));
+        }
+    }
+
+    #[test]
+    fn the_version_label_uses_product_and_version_not_the_service_name() {
+        let openssh = ServiceEvidence {
+            port: 22,
+            service: "ssh".to_string(),
+            product: "OpenSSH".to_string(),
+            version: "8.9p1".to_string(),
+            extrainfo: "Ubuntu 3ubuntu0.1".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(version_label(&openssh), "OpenSSH 8.9p1 Ubuntu 3ubuntu0.1");
+        assert!(
+            crate::knowledge::match_lead(&version_label(&openssh)).is_some(),
+            "a lead must fire from product/version, not from the bare service name"
+        );
+
+        let bare = ServiceEvidence {
+            port: 21,
+            service: "vsftpd".to_string(),
+            version: "2.3.4".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(version_label(&bare), "vsftpd 2.3.4");
+    }
+
+    #[test]
+    fn device_class_uses_services_names_and_vendor() {
+        let printer = host_with_ports(&[(9100, "jetdirect")]);
+        assert_eq!(device_type(&printer), "printer");
+
+        let camera = host_with_ports(&[(554, "rtsp")]);
+        assert_eq!(device_type(&camera), "camera");
+
+        let nas = HostEvidence {
+            names: vec!["diskstation".to_string()],
+            ..host_with_ports(&[(445, "microsoft-ds")])
+        };
+        assert_eq!(device_type(&nas), "nas");
+
+        let router = HostEvidence {
+            names: vec!["fritz.box".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(device_type(&router), "router");
+
+        let windows = host_with_ports(&[(445, "microsoft-ds"), (3389, "ms-wbt-server")]);
+        assert_eq!(device_type(&windows), "windows");
+
+        let server = host_with_ports(&[(80, "http"), (443, "https"), (22, "ssh")]);
+        assert_eq!(device_type(&server), "server");
+    }
+
+    #[test]
+    fn firewall_state_distinguishes_filtered_from_mixed() {
+        let mut mixed = HostEvidence::default();
+        mixed.services.insert(
+            80,
+            ServiceEvidence {
+                port: 80,
+                state: "open".to_string(),
+                ..Default::default()
+            },
+        );
+        mixed.services.insert(
+            443,
+            ServiceEvidence {
+                port: 443,
+                state: "filtered".to_string(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(firewall_state(&mixed), ("partially-filtered", 1));
+
+        let mut blind = HostEvidence::default();
+        blind.services.insert(
+            445,
+            ServiceEvidence {
+                port: 445,
+                state: "filtered".to_string(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(firewall_state(&blind), ("filtered", 1));
+        assert_eq!(firewall_state(&HostEvidence::default()), ("", 0));
+    }
+
+    #[test]
+    fn signing_not_required_confirms_the_finding() {
+        let outcome = interpret(
+            "smb-signing",
+            445,
+            "| smb2-security-mode:\n|   3.1.1:\n|_    Message signing enabled but not required",
+        );
+        assert_eq!(outcome.verdict, "confirmed");
+        assert_eq!(outcome.severity, "high");
+        assert!(!outcome.remediation.is_empty());
+    }
+
+    #[test]
+    fn signing_required_dismisses_the_hypothesis() {
+        let outcome = interpret(
+            "smb-signing",
+            445,
+            "|   3.1.1:\n|_    Message signing enabled and required",
+        );
+        assert_eq!(outcome.verdict, "negative");
+    }
+
+    #[test]
+    fn redis_pong_confirms_the_finding() {
+        let outcome = interpret("redis-open", 6379, "+PONG\r\nredis_version:7.2.4\r\n");
+        assert_eq!(outcome.verdict, "confirmed");
+        assert_eq!(outcome.severity, "critical");
+    }
+
+    #[test]
+    fn smbv1_dialects_without_v1_are_negative() {
+        let outcome = interpret(
+            "smbv1",
+            445,
+            "| smb-protocols:\n|   dialects:\n|     2.0.2\n|     3.1.1",
+        );
+        assert_eq!(outcome.verdict, "negative");
+    }
+
+    #[test]
+    fn tls_details_read_subject_issuer_and_expiry() {
+        let details = tls_details(
+            "| Subject: commonName=app.example.com\n| Issuer: commonName=Example CA\n| Not valid after: 2026-12-01T00:00:00",
+        );
+        assert_eq!(details["subject"], "commonName=app.example.com");
+        assert_eq!(details["issuer"], "commonName=Example CA");
+        assert_eq!(details["not_after"], "2026-12-01T00:00:00");
+    }
+
+    #[test]
+    fn http_details_read_server_and_title() {
+        let details =
+            http_details("HTTP/1.1 200 OK\nServer: nginx/1.24.0\n|_http-title: Admin portal");
+        assert_eq!(details["server"], "nginx/1.24.0");
+        assert_eq!(details["title"], "Admin portal");
+    }
+}

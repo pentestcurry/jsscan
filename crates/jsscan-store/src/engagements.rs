@@ -1,0 +1,865 @@
+//! VAPT engagements, hypotheses and the assistant's budget/cache ledger.
+//!
+//! An engagement is the long-lived object the assistant reasons over: it links the
+//! discovery and deep-scan runs, owns the operator's scope decision, and records the
+//! token budget. Hypotheses are per host and carry a fingerprint; the fingerprint is
+//! also the key into `hypothesis_cache`, so the same service on ten hosts costs one
+//! reasoning pass and nine cache hits.
+
+use anyhow::Result;
+use jsscan_core::timeutil::now_rfc3339_nano;
+use rusqlite::OptionalExtension;
+
+use crate::store::Store;
+use crate::text::read_text;
+
+/// One assessment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Engagement {
+    pub id: String,
+    pub name: String,
+    pub cidr: String,
+    pub iface: String,
+    pub authorization: String,
+    pub token_budget: i64,
+    pub tokens_used: i64,
+    pub cache_hits: i64,
+    pub status: String,
+    pub created_at: String,
+    /// The compiled knowledge pack this engagement is pinned to; empty for legacy rows.
+    pub knowledge_version: String,
+    /// Filled by the read methods; not a stored column.
+    pub hypothesis_count: i64,
+    /// Confirmed findings, filled by the read methods.
+    pub finding_count: i64,
+    /// Assistant ledger totals, filled by the read methods.
+    pub assistant_calls: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub context_tokens: i64,
+}
+
+/// One assistant hypothesis, attached to a host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hypothesis {
+    pub id: String,
+    pub engagement_id: String,
+    pub host: String,
+    pub claim: String,
+    pub rationale: String,
+    pub confidence: String,
+    pub severity: String,
+    pub status: String,
+    pub fingerprint: String,
+    pub check_action: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub port: i64,
+    pub service: String,
+    pub check_id: String,
+    pub check_class: String,
+    pub check_status: String,
+    pub check_result: String,
+}
+
+/// One executed safe check, kept as the audit record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngagementCheck {
+    pub id: String,
+    pub engagement_id: String,
+    pub hypothesis_id: String,
+    pub host: String,
+    pub action: String,
+    pub class: String,
+    pub status: String,
+    pub command: String,
+    pub output: String,
+    pub parsed: String,
+    pub error: String,
+    pub started_at: String,
+    pub finished_at: String,
+}
+
+/// One confirmed finding, derived from a check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngagementFinding {
+    pub id: String,
+    pub engagement_id: String,
+    pub hypothesis_id: String,
+    pub host: String,
+    pub title: String,
+    pub severity: String,
+    pub status: String,
+    pub evidence: String,
+    pub remediation: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// One assistant invocation. The rules engine records `model = "rules"` with zero
+/// tokens; an LLM run records its real usage. The budget meter reads this ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssistantRun {
+    pub id: String,
+    pub engagement_id: String,
+    pub model: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_hits: i64,
+    pub escalations: i64,
+    pub note: String,
+    pub purpose: String,
+    pub context_tokens: i64,
+    pub created_at: String,
+}
+
+/// A reusable hypothesis template keyed by a service/rule fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedHypothesis {
+    pub fingerprint: String,
+    pub claim: String,
+    pub rationale: String,
+    pub confidence: String,
+    pub severity: String,
+    pub check_action: String,
+    pub check_id: String,
+    pub check_class: String,
+    pub hits: i64,
+    pub created_at: String,
+}
+
+fn row_to_engagement(row: &rusqlite::Row<'_>) -> rusqlite::Result<Engagement> {
+    Ok(Engagement {
+        id: read_text(row, 0)?,
+        name: read_text(row, 1)?,
+        cidr: read_text(row, 2)?,
+        iface: read_text(row, 3)?,
+        authorization: read_text(row, 4)?,
+        token_budget: row.get(5)?,
+        tokens_used: row.get(6)?,
+        cache_hits: row.get(7)?,
+        status: read_text(row, 8)?,
+        created_at: read_text(row, 9)?,
+        knowledge_version: read_text(row, 16)?,
+        hypothesis_count: row.get(10)?,
+        finding_count: row.get(11)?,
+        assistant_calls: row.get(12)?,
+        input_tokens: row.get(13)?,
+        output_tokens: row.get(14)?,
+        context_tokens: row.get(15)?,
+    })
+}
+
+impl Store {
+    /// Insert a new engagement. The id is owned by the caller.
+    pub fn create_engagement(&self, engagement: &Engagement) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO engagements
+               (id, name, cidr, iface, authorization, token_budget, tokens_used,
+                cache_hits, status, created_at, knowledge_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            rusqlite::params![
+                engagement.id,
+                engagement.name,
+                engagement.cidr,
+                engagement.iface,
+                engagement.authorization,
+                engagement.token_budget,
+                engagement.tokens_used,
+                engagement.cache_hits,
+                engagement.status,
+                engagement.created_at,
+                engagement.knowledge_version,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// One engagement, or `None`.
+    pub fn get_engagement(&self, id: &str) -> Result<Option<Engagement>> {
+        let conn = self.read_db();
+        let row = conn
+            .query_row(
+                "SELECT e.id, e.name, e.cidr, e.iface, e.authorization, e.token_budget,
+                        e.tokens_used, e.cache_hits, e.status, e.created_at,
+                        (SELECT COUNT(*) FROM engagement_hypotheses h
+                          WHERE h.engagement_id=e.id
+                            AND (h.check_id = ''
+                                 OR h.check_id NOT IN ('service-exposed','service-connect')
+                                 OR NOT EXISTS (
+                                   SELECT 1 FROM engagement_hypotheses s
+                                   WHERE s.engagement_id=h.engagement_id
+                                     AND s.host=h.host AND s.port=h.port
+                                     AND s.check_id != ''
+                                     AND s.check_id NOT IN ('service-exposed','service-connect')
+                                 ))),
+                        (SELECT COUNT(*) FROM engagement_findings f
+                          WHERE f.engagement_id=e.id),
+                        (SELECT COUNT(*) FROM engagement_assistant_runs ar
+                          WHERE ar.engagement_id=e.id),
+                        (SELECT COALESCE(SUM(ar.input_tokens),0)
+                          FROM engagement_assistant_runs ar WHERE ar.engagement_id=e.id),
+                        (SELECT COALESCE(SUM(ar.output_tokens),0)
+                          FROM engagement_assistant_runs ar WHERE ar.engagement_id=e.id),
+                        (SELECT COALESCE(SUM(ar.context_tokens),0)
+                           FROM engagement_assistant_runs ar WHERE ar.engagement_id=e.id),
+                        e.knowledge_version
+                 FROM engagements e WHERE e.id=?1",
+                [id],
+                row_to_engagement,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Engagements, newest first.
+    pub fn list_engagements(&self, limit: usize) -> Result<Vec<Engagement>> {
+        let limit = if limit == 0 || limit > 200 { 50 } else { limit };
+        let conn = self.read_db();
+        let mut stmt = conn.prepare(
+            "SELECT e.id, e.name, e.cidr, e.iface, e.authorization, e.token_budget,
+                    e.tokens_used, e.cache_hits, e.status, e.created_at,
+                    (SELECT COUNT(*) FROM engagement_hypotheses h
+                      WHERE h.engagement_id=e.id
+                        AND (h.check_id = ''
+                             OR h.check_id NOT IN ('service-exposed','service-connect')
+                             OR NOT EXISTS (
+                               SELECT 1 FROM engagement_hypotheses s
+                               WHERE s.engagement_id=h.engagement_id
+                                 AND s.host=h.host AND s.port=h.port
+                                 AND s.check_id != ''
+                                 AND s.check_id NOT IN ('service-exposed','service-connect')
+                             ))),
+                    (SELECT COUNT(*) FROM engagement_findings f
+                      WHERE f.engagement_id=e.id),
+                    (SELECT COUNT(*) FROM engagement_assistant_runs ar
+                      WHERE ar.engagement_id=e.id),
+                    (SELECT COALESCE(SUM(ar.input_tokens),0)
+                      FROM engagement_assistant_runs ar WHERE ar.engagement_id=e.id),
+                    (SELECT COALESCE(SUM(ar.output_tokens),0)
+                      FROM engagement_assistant_runs ar WHERE ar.engagement_id=e.id),
+                    (SELECT COALESCE(SUM(ar.context_tokens),0)
+                      FROM engagement_assistant_runs ar WHERE ar.engagement_id=e.id),
+                    e.knowledge_version
+             FROM engagements e ORDER BY e.created_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit as i64], row_to_engagement)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Insert a hypothesis, ignoring a duplicate `(engagement, host, fingerprint)`.
+    /// Returns true when a row was written.
+    pub fn add_hypothesis(&self, hypothesis: &Hypothesis) -> Result<bool> {
+        let changed = self.db().execute(
+            "INSERT OR IGNORE INTO engagement_hypotheses
+               (id, engagement_id, host, claim, rationale, confidence, severity,
+                status, fingerprint, check_action, port, service, check_id,
+                check_class, check_status, check_result, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                     ?14, ?15, ?16, ?17, ?18)",
+            rusqlite::params![
+                hypothesis.id,
+                hypothesis.engagement_id,
+                hypothesis.host,
+                hypothesis.claim,
+                hypothesis.rationale,
+                hypothesis.confidence,
+                hypothesis.severity,
+                hypothesis.status,
+                hypothesis.fingerprint,
+                hypothesis.check_action,
+                hypothesis.port,
+                hypothesis.service,
+                hypothesis.check_id,
+                hypothesis.check_class,
+                hypothesis.check_status,
+                hypothesis.check_result,
+                hypothesis.created_at,
+                hypothesis.updated_at,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Remove a generic service hypothesis only when it has not been acted on.
+    /// This is the cleanup path for a catalog-only name superseded by a newer
+    /// probe or a specific approach on the same host:port.
+    pub fn delete_unused_generic_hypothesis(
+        &self,
+        engagement_id: &str,
+        hypothesis_id: &str,
+    ) -> Result<bool> {
+        let changed = self.db().execute(
+            "DELETE FROM engagement_hypotheses
+             WHERE id=?1 AND engagement_id=?2
+               AND status='proposed' AND check_status='none'
+               AND check_id IN ('service-exposed','service-connect')
+               AND NOT EXISTS (
+                 SELECT 1 FROM engagement_checks c WHERE c.hypothesis_id=?1
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM engagement_findings f WHERE f.hypothesis_id=?1
+               )",
+            rusqlite::params![hypothesis_id, engagement_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Every hypothesis of an engagement, stable order for the UI.
+    pub fn hypotheses(&self, engagement_id: &str) -> Result<Vec<Hypothesis>> {
+        let conn = self.read_db();
+        let mut stmt = conn.prepare(
+            "SELECT id, engagement_id, host, claim, rationale, confidence, severity,
+                    status, fingerprint, check_action, created_at, updated_at,
+                    port, service, check_id, check_class, check_status, check_result
+             FROM engagement_hypotheses WHERE engagement_id=?1
+             ORDER BY host, created_at",
+        )?;
+        let rows = stmt.query_map([engagement_id], |row| {
+            Ok(Hypothesis {
+                id: read_text(row, 0)?,
+                engagement_id: read_text(row, 1)?,
+                host: read_text(row, 2)?,
+                claim: read_text(row, 3)?,
+                rationale: read_text(row, 4)?,
+                confidence: read_text(row, 5)?,
+                severity: read_text(row, 6)?,
+                status: read_text(row, 7)?,
+                fingerprint: read_text(row, 8)?,
+                check_action: read_text(row, 9)?,
+                created_at: read_text(row, 10)?,
+                updated_at: read_text(row, 11)?,
+                port: row.get(12)?,
+                service: read_text(row, 13)?,
+                check_id: read_text(row, 14)?,
+                check_class: read_text(row, 15)?,
+                check_status: read_text(row, 16)?,
+                check_result: read_text(row, 17)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Move one hypothesis between `proposed`, `confirmed` and `dismissed`.
+    pub fn set_hypothesis_status(&self, id: &str, status: &str) -> Result<bool> {
+        let changed = self.db().execute(
+            "UPDATE engagement_hypotheses SET status=?1, updated_at=?2 WHERE id=?3",
+            rusqlite::params![status, now_rfc3339_nano(), id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Record one assistant invocation.
+    pub fn add_assistant_run(&self, run: &AssistantRun) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO engagement_assistant_runs
+               (id, engagement_id, model, input_tokens, output_tokens, cache_hits,
+                escalations, note, purpose, context_tokens, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            rusqlite::params![
+                run.id,
+                run.engagement_id,
+                run.model,
+                run.input_tokens,
+                run.output_tokens,
+                run.cache_hits,
+                run.escalations,
+                run.note,
+                run.purpose,
+                run.context_tokens,
+                run.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The most recent assistant invocations of an engagement.
+    pub fn assistant_runs(&self, engagement_id: &str, limit: usize) -> Result<Vec<AssistantRun>> {
+        let limit = if limit == 0 || limit > 50 { 10 } else { limit };
+        let conn = self.read_db();
+        let mut stmt = conn.prepare(
+            "SELECT id, engagement_id, model, input_tokens, output_tokens, cache_hits,
+                    escalations, note, purpose, context_tokens, created_at
+             FROM engagement_assistant_runs WHERE engagement_id=?1
+             ORDER BY created_at DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![engagement_id, limit as i64], |row| {
+            Ok(AssistantRun {
+                id: read_text(row, 0)?,
+                engagement_id: read_text(row, 1)?,
+                model: read_text(row, 2)?,
+                input_tokens: row.get(3)?,
+                output_tokens: row.get(4)?,
+                cache_hits: row.get(5)?,
+                escalations: row.get(6)?,
+                note: read_text(row, 7)?,
+                purpose: read_text(row, 8)?,
+                context_tokens: row.get(9)?,
+                created_at: read_text(row, 10)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// A cached hypothesis template, or `None`.
+    pub fn cached_hypothesis(&self, fingerprint: &str) -> Result<Option<CachedHypothesis>> {
+        let conn = self.read_db();
+        let row = conn
+            .query_row(
+                "SELECT fingerprint, claim, rationale, confidence, severity, check_action,
+                        hits, created_at, check_id, check_class
+                 FROM hypothesis_cache WHERE fingerprint=?1",
+                [fingerprint],
+                |row| {
+                    Ok(CachedHypothesis {
+                        fingerprint: read_text(row, 0)?,
+                        claim: read_text(row, 1)?,
+                        rationale: read_text(row, 2)?,
+                        confidence: read_text(row, 3)?,
+                        severity: read_text(row, 4)?,
+                        check_action: read_text(row, 5)?,
+                        hits: row.get(6)?,
+                        created_at: read_text(row, 7)?,
+                        check_id: read_text(row, 8)?,
+                        check_class: read_text(row, 9)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Store a new template. A concurrent writer may have inserted it already;
+    /// that is a no-op, not an error.
+    pub fn add_cached_hypothesis(&self, cached: &CachedHypothesis) -> Result<()> {
+        self.db().execute(
+            "INSERT OR IGNORE INTO hypothesis_cache
+               (fingerprint, claim, rationale, confidence, severity, check_action,
+                hits, created_at, check_id, check_class)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            rusqlite::params![
+                cached.fingerprint,
+                cached.claim,
+                cached.rationale,
+                cached.confidence,
+                cached.severity,
+                cached.check_action,
+                cached.hits,
+                cached.created_at,
+                cached.check_id,
+                cached.check_class,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Count one cache hit.
+    pub fn bump_cached_hypothesis(&self, fingerprint: &str) -> Result<()> {
+        self.db().execute(
+            "UPDATE hypothesis_cache SET hits=hits+1 WHERE fingerprint=?1",
+            [fingerprint],
+        )?;
+        Ok(())
+    }
+
+    /// Record or replace the authorisation text for an engagement.
+    pub fn set_engagement_authorization(&self, id: &str, authorization: &str) -> Result<()> {
+        self.db().execute(
+            "UPDATE engagements SET authorization=?1 WHERE id=?2",
+            rusqlite::params![authorization, id],
+        )?;
+        Ok(())
+    }
+
+    /// Backfill the target/action metadata on a hypothesis that pre-dates P1.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh_hypothesis_meta(
+        &self,
+        engagement_id: &str,
+        host: &str,
+        fingerprint: &str,
+        port: i64,
+        service: &str,
+        check_id: &str,
+        check_class: &str,
+        check_action: &str,
+    ) -> Result<()> {
+        self.db().execute(
+            "UPDATE engagement_hypotheses
+             SET port=?1, service=?2, check_id=?3, check_class=?4, check_action=?5,
+                 updated_at=?6
+             WHERE engagement_id=?7 AND host=?8 AND fingerprint=?9",
+            rusqlite::params![
+                port,
+                service,
+                check_id,
+                check_class,
+                check_action,
+                now_rfc3339_nano(),
+                engagement_id,
+                host,
+                fingerprint,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Record the latest check status and verdict for a hypothesis.
+    pub fn set_hypothesis_check(&self, id: &str, status: &str, result: &str) -> Result<()> {
+        self.db().execute(
+            "UPDATE engagement_hypotheses SET check_status=?1, check_result=?2, updated_at=?3
+             WHERE id=?4",
+            rusqlite::params![status, result, now_rfc3339_nano(), id],
+        )?;
+        Ok(())
+    }
+
+    /// Clear checks left `running` by a process that died mid-queue. The queue
+    /// itself is in memory, so no worker exists after a restart; marking them
+    /// `error` makes them visible to Retry failed instead of stuck forever.
+    pub fn recover_interrupted_checks(&self) -> Result<usize> {
+        let changed = self.db().execute(
+            "UPDATE engagement_hypotheses
+             SET check_status='error',
+                 check_result='{\"error\":\"interrupted by server restart\"}',
+                 updated_at=?1
+             WHERE check_status='running'",
+            rusqlite::params![now_rfc3339_nano()],
+        )?;
+        Ok(changed)
+    }
+
+    /// Append one executed check to the audit history.
+    pub fn add_engagement_check(&self, check: &EngagementCheck) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO engagement_checks
+               (id, engagement_id, hypothesis_id, host, action, class, status, command,
+                output, parsed, error, started_at, finished_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            rusqlite::params![
+                check.id,
+                check.engagement_id,
+                check.hypothesis_id,
+                check.host,
+                check.action,
+                check.class,
+                check.status,
+                check.command,
+                check.output,
+                check.parsed,
+                check.error,
+                check.started_at,
+                check.finished_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The most recent checks of an engagement (newest first).
+    pub fn engagement_checks(
+        &self,
+        engagement_id: &str,
+        limit: usize,
+    ) -> Result<Vec<EngagementCheck>> {
+        let limit = if limit == 0 || limit > 200 { 50 } else { limit };
+        let conn = self.read_db();
+        let mut stmt = conn.prepare(
+            "SELECT id, engagement_id, hypothesis_id, host, action, class, status,
+                    command, output, parsed, error, started_at, finished_at
+             FROM engagement_checks WHERE engagement_id=?1
+             ORDER BY started_at DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![engagement_id, limit as i64], |row| {
+            Ok(EngagementCheck {
+                id: read_text(row, 0)?,
+                engagement_id: read_text(row, 1)?,
+                hypothesis_id: read_text(row, 2)?,
+                host: read_text(row, 3)?,
+                action: read_text(row, 4)?,
+                class: read_text(row, 5)?,
+                status: read_text(row, 6)?,
+                command: read_text(row, 7)?,
+                output: read_text(row, 8)?,
+                parsed: read_text(row, 9)?,
+                error: read_text(row, 10)?,
+                started_at: read_text(row, 11)?,
+                finished_at: read_text(row, 12)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Insert or refresh the finding that belongs to a hypothesis.
+    pub fn upsert_finding(&self, finding: &EngagementFinding) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO engagement_findings
+               (id, engagement_id, hypothesis_id, host, title, severity, status,
+                evidence, remediation, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(engagement_id, hypothesis_id) DO UPDATE SET
+               title=excluded.title, severity=excluded.severity, status=excluded.status,
+               evidence=excluded.evidence, remediation=excluded.remediation,
+               updated_at=excluded.updated_at",
+            rusqlite::params![
+                finding.id,
+                finding.engagement_id,
+                finding.hypothesis_id,
+                finding.host,
+                finding.title,
+                finding.severity,
+                finding.status,
+                finding.evidence,
+                finding.remediation,
+                finding.created_at,
+                finding.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Change one finding's status (`open`/`resolved`).
+    pub fn set_finding_status(
+        &self,
+        engagement_id: &str,
+        finding_id: &str,
+        status: &str,
+    ) -> Result<bool> {
+        let changed = self.db().execute(
+            "UPDATE engagement_findings SET status=?1, updated_at=?2
+             WHERE engagement_id=?3 AND id=?4",
+            rusqlite::params![status, now_rfc3339_nano(), engagement_id, finding_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Resolve every finding attached to a hypothesis (used when a retest is negative).
+    pub fn resolve_findings_for_hypothesis(
+        &self,
+        engagement_id: &str,
+        hypothesis_id: &str,
+        status: &str,
+    ) -> Result<usize> {
+        let changed = self.db().execute(
+            "UPDATE engagement_findings SET status=?1, updated_at=?2
+             WHERE engagement_id=?3 AND hypothesis_id=?4",
+            rusqlite::params![status, now_rfc3339_nano(), engagement_id, hypothesis_id],
+        )?;
+        Ok(changed)
+    }
+
+    /// Findings of an engagement.
+    pub fn findings(&self, engagement_id: &str) -> Result<Vec<EngagementFinding>> {
+        let conn = self.read_db();
+        let mut stmt = conn.prepare(
+            "SELECT id, engagement_id, hypothesis_id, host, title, severity, status,
+                    evidence, remediation, created_at, updated_at
+             FROM engagement_findings WHERE engagement_id=?1
+             ORDER BY host, created_at",
+        )?;
+        let rows = stmt.query_map([engagement_id], |row| {
+            Ok(EngagementFinding {
+                id: read_text(row, 0)?,
+                engagement_id: read_text(row, 1)?,
+                hypothesis_id: read_text(row, 2)?,
+                host: read_text(row, 3)?,
+                title: read_text(row, 4)?,
+                severity: read_text(row, 5)?,
+                status: read_text(row, 6)?,
+                evidence: read_text(row, 7)?,
+                remediation: read_text(row, 8)?,
+                created_at: read_text(row, 9)?,
+                updated_at: read_text(row, 10)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Add to the engagement's assistant ledger. The budget itself is enforced by
+    /// the caller; this records what was spent.
+    pub fn add_engagement_usage(
+        &self,
+        engagement_id: &str,
+        tokens: i64,
+        cache_hits: i64,
+    ) -> Result<()> {
+        self.db().execute(
+            "UPDATE engagements
+             SET tokens_used=tokens_used+?1, cache_hits=cache_hits+?2
+             WHERE id=?3",
+            rusqlite::params![tokens, cache_hits, engagement_id],
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jsscan_core::testtemp::TestDir;
+
+    #[test]
+    fn engagement_hypothesis_cache_and_usage_round_trip() {
+        let dir = TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let stamp = now_rfc3339_nano();
+        let engagement = Engagement {
+            id: "e1".into(),
+            name: "lab".into(),
+            cidr: "192.168.1.0/24".into(),
+            iface: "eth0".into(),
+            authorization: "signed".into(),
+            token_budget: 20_000,
+            tokens_used: 0,
+            cache_hits: 0,
+            status: "open".into(),
+            created_at: stamp.clone(),
+            knowledge_version: "test".into(),
+            hypothesis_count: 0,
+            finding_count: 0,
+            assistant_calls: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            context_tokens: 0,
+        };
+        store.create_engagement(&engagement).expect("create");
+
+        let cached = CachedHypothesis {
+            fingerprint: "fp1".into(),
+            claim: "SMB signing may not be required on {ip}".into(),
+            rationale: "SMB is reachable.".into(),
+            confidence: "medium".into(),
+            severity: "high".into(),
+            check_action: "nmap --script smb2-security-mode {ip}".into(),
+            check_id: "smb2-security-mode".into(),
+            check_class: "safe".into(),
+            hits: 0,
+            created_at: stamp.clone(),
+        };
+        store.add_cached_hypothesis(&cached).expect("cache");
+        assert!(store.cached_hypothesis("fp1").expect("read").is_some());
+        store.bump_cached_hypothesis("fp1").expect("hit");
+
+        let hypothesis = Hypothesis {
+            id: "h1".into(),
+            engagement_id: "e1".into(),
+            host: "192.168.1.10".into(),
+            claim: "SMB signing may not be required on 192.168.1.10".into(),
+            rationale: "SMB is reachable.".into(),
+            confidence: "medium".into(),
+            severity: "high".into(),
+            status: "proposed".into(),
+            fingerprint: "fp1".into(),
+            check_action: "nmap --script smb2-security-mode 192.168.1.10".into(),
+            created_at: stamp.clone(),
+            updated_at: stamp.clone(),
+            port: 445,
+            service: "microsoft-ds".into(),
+            check_id: "smb2-security-mode".into(),
+            check_class: "safe".into(),
+            check_status: "none".into(),
+            check_result: String::new(),
+        };
+        assert!(store.add_hypothesis(&hypothesis).expect("hypothesis"));
+        assert!(
+            !store.add_hypothesis(&hypothesis).expect("duplicate"),
+            "the host+fingerprint pair is unique"
+        );
+        assert_eq!(store.hypotheses("e1").expect("hypotheses").len(), 1);
+        assert!(store
+            .set_hypothesis_status("h1", "confirmed")
+            .expect("status"));
+
+        store
+            .add_assistant_run(&AssistantRun {
+                id: "a1".into(),
+                engagement_id: "e1".into(),
+                model: "rules".into(),
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_hits: 1,
+                escalations: 0,
+                note: "deterministic".into(),
+                purpose: "analyze".into(),
+                context_tokens: 100,
+                created_at: stamp.clone(),
+            })
+            .expect("assistant run");
+        assert_eq!(store.assistant_runs("e1", 10).expect("runs").len(), 1);
+        let metered = store.get_engagement("e1").expect("get").expect("found");
+        assert_eq!(metered.assistant_calls, 1);
+        assert_eq!(metered.input_tokens, 0);
+        assert_eq!(metered.output_tokens, 0);
+        assert_eq!(metered.context_tokens, 100);
+
+        store.add_engagement_usage("e1", 0, 1).expect("usage");
+        let loaded = store.get_engagement("e1").expect("get").expect("found");
+        assert_eq!(loaded.cache_hits, 1);
+        assert_eq!(loaded.hypothesis_count, 1);
+        assert_eq!(loaded.token_budget, 20_000);
+        assert_eq!(store.list_engagements(10).expect("list").len(), 1);
+
+        store
+            .add_engagement_check(&EngagementCheck {
+                id: "c1".into(),
+                engagement_id: "e1".into(),
+                hypothesis_id: "h1".into(),
+                host: "192.168.1.10".into(),
+                action: "smb-signing".into(),
+                class: "safe".into(),
+                status: "done".into(),
+                command: "nmap --script smb2-security-mode".into(),
+                output: "signing required".into(),
+                parsed: "{}".into(),
+                error: String::new(),
+                started_at: stamp.clone(),
+                finished_at: stamp.clone(),
+            })
+            .expect("check");
+        assert_eq!(store.engagement_checks("e1", 10).expect("checks").len(), 1);
+
+        let finding = EngagementFinding {
+            id: "f1".into(),
+            engagement_id: "e1".into(),
+            hypothesis_id: "h1".into(),
+            host: "192.168.1.10".into(),
+            title: "SMB signing is not required".into(),
+            severity: "high".into(),
+            status: "open".into(),
+            evidence: "signing: disabled".into(),
+            remediation: "Require signing.".into(),
+            created_at: stamp.clone(),
+            updated_at: stamp.clone(),
+        };
+        store.upsert_finding(&finding).expect("finding");
+        store.upsert_finding(&finding).expect("finding upsert");
+        assert_eq!(store.findings("e1").expect("findings").len(), 1);
+        assert_eq!(
+            store
+                .get_engagement("e1")
+                .expect("get")
+                .expect("found")
+                .finding_count,
+            1
+        );
+    }
+}

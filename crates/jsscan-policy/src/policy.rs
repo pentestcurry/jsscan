@@ -77,6 +77,7 @@ impl Result {
     }
 }
 
+#[allow(clippy::expect_used)]
 fn re(pattern: &str) -> Regex {
     Regex::new(pattern).expect("policy regex")
 }

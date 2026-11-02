@@ -12,6 +12,7 @@ use jsscan_module::{Descriptor, Registry};
 pub const DEFAULT_BRAND: &str = "Attack Surface Platform";
 
 /// The tool list, in registration order.
+#[allow(clippy::expect_used)]
 pub fn registry() -> Registry {
     let mut registry = Registry::new();
 
@@ -27,12 +28,12 @@ pub fn registry() -> Registry {
         .with_home("#/scan"),
         Descriptor::new(
             "netvapt",
-            "Network Recon",
-            "Passive-first discovery and fingerprinting of devices on a private segment: \
-             ARP observation, paced SYN probes, TTL and vendor hints.",
+            "VAPT Assistant",
+            "Engagement-first network VAPT: discover devices, set scope, run advanced \
+             recon, and reason over the evidence with hypotheses and a token budget.",
             "Network VAPT",
         )
-        .with_home("#/m/netvapt"),
+        .with_home("#/m/netvapt/engagements"),
     ] {
         registry
             .add(descriptor)

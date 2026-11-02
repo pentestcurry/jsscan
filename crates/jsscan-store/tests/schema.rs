@@ -4,6 +4,7 @@
 //! behaviour (idempotent, and rebuilding legacy tables without losing rows).
 //! The final proof is external and lives in `docs/RUST_PORT.md`: `sqlite3
 //! .schema` of a Go-created store diffed against a Rust-migrated copy.
+#![allow(clippy::expect_used)]
 
 use jsscan_core::testtemp::TestDir;
 use jsscan_store::Store;
@@ -91,6 +92,12 @@ fn creates_every_table() {
     let tables = names(&store, "table");
     let expected = [
         "agent_events",
+        "engagement_assistant_runs",
+        "engagement_checks",
+        "engagement_findings",
+        "engagement_hypotheses",
+        "engagements",
+        "hypothesis_cache",
         "net_hosts",
         "net_ports",
         "net_runs",

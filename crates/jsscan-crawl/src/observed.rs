@@ -28,6 +28,7 @@ pub const KIND_DATE: &str = "date";
 /// How many exemplars a kind keeps. Ample for hydration and nothing else.
 const MAX_EXEMPLARS: usize = 32;
 
+#[allow(clippy::expect_used)]
 fn re(pattern: &str) -> Regex {
     Regex::new(pattern).expect("observed regex")
 }

@@ -24,6 +24,8 @@ jsscan-runner = { path = "../jsscan-runner" }
 jsscan-net = { path = "../jsscan-net" }
 jsscan-render = { path = "../jsscan-render" }
 jsscan-crawl = { path = "../jsscan-crawl" }
+jsscan-auth = { path = "../jsscan-auth" }
+url = "2"
 jsscan-enum = { path = "../jsscan-enum" }
 jsscan-evidence = { path = "../jsscan-evidence" }
 jsscan-netvapt = { path = "../jsscan-netvapt" }

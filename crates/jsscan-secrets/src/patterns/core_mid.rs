@@ -25,6 +25,7 @@ use crate::patterns::core_tail::has_pem_body;
 
 static PATTERNS: OnceLock<Vec<Pattern>> = OnceLock::new();
 
+#[allow(clippy::expect_used)]
 pub fn core_mid_patterns() -> &'static [Pattern] {
     PATTERNS.get_or_init(|| {
         vec![
@@ -161,6 +162,7 @@ pub fn core_mid_patterns() -> &'static [Pattern] {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn with_validator(
     regex: &str,
     type_name: &'static str,
@@ -180,6 +182,7 @@ fn with_validator(
     }
 }
 
+#[allow(clippy::expect_used)]
 fn plain(
     regex: &str,
     type_name: &'static str,

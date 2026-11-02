@@ -40,6 +40,7 @@ pub struct ModuleBinding {
 
 const MAX_MODULE_SYMBOLS: usize = 500;
 
+#[allow(clippy::expect_used)]
 fn re(pattern: &str) -> regex::Regex {
     regex::Regex::new(pattern).expect("module binding pattern")
 }

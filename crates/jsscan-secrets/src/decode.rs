@@ -32,6 +32,7 @@ pub struct DecodedBlob {
     pub line: usize,
 }
 
+#[allow(clippy::expect_used)]
 fn fold_chain_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     // `"a" + "b" + "c"` — a key split across literals so no pattern sees it whole.
@@ -43,6 +44,7 @@ fn fold_chain_re() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn string_lit_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -50,6 +52,7 @@ fn string_lit_re() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn char_code_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -60,6 +63,7 @@ fn char_code_re() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn escape_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -70,6 +74,7 @@ fn escape_re() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn percent_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {

@@ -258,6 +258,14 @@ impl<'a> Publisher<'a> {
         }
     }
 
+    /// A stream frame with no progress semantics: the durable half is the table the
+    /// row belongs to, so nothing extra is written to the scan row.
+    pub fn publish_jsonl(&self, event: &StreamEvent) {
+        if let Some(hub) = self.hub {
+            hub.publish_jsonl(&self.scan_id, event);
+        }
+    }
+
     /// The terminal frame. Always persisted, so a finished scan never leaves a stale row.
     pub fn done(&self, error: &str) {
         let mut event = Event {

@@ -18,6 +18,7 @@ use base64::Engine;
 use regex::Regex;
 
 /// A candidate blob: 32+ base64 characters with optional padding.
+#[allow(clippy::expect_used)]
 pub fn base64_blob_pattern() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"[A-Za-z0-9+/]{32,}={0,2}").expect("base64 blob regex"))

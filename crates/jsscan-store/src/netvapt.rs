@@ -18,6 +18,12 @@ pub struct NetRun {
     pub id: String,
     pub cidr: String,
     pub iface: String,
+    /// Which scanner produced the run: `netprobe` (built-in), `nmap` or `rustscan`.
+    pub engine: String,
+    /// `probe` (the default service-port set) or `full` (all 65535 TCP ports).
+    pub profile: String,
+    /// The VAPT engagement this run belongs to; empty for an ad-hoc run.
+    pub engagement_id: String,
     /// The targets sat behind the gateway rather than on the interface's segment:
     /// discovered by SYN, with no MAC available.
     pub routed: bool,
@@ -33,11 +39,21 @@ pub struct NetRun {
 
 impl NetRun {
     /// A queued run for `cidr` on `iface`.
-    pub fn queued(id: &str, cidr: &str, iface: &str, routed: bool) -> Self {
+    pub fn queued(
+        id: &str,
+        cidr: &str,
+        iface: &str,
+        routed: bool,
+        engine: &str,
+        profile: &str,
+    ) -> Self {
         Self {
             id: id.to_string(),
             cidr: cidr.to_string(),
             iface: iface.to_string(),
+            engine: engine.to_string(),
+            profile: profile.to_string(),
+            engagement_id: String::new(),
             routed,
             status: "queued".to_string(),
             error: String::new(),
@@ -61,6 +77,12 @@ pub struct NetHost {
     pub os_hint: String,
     pub ttl: i64,
     pub sources: String,
+    /// Self-description facts (`source:key=value`, comma-separated) from DHCP,
+    /// mDNS and SSDP. Facts the device published, never our inference.
+    pub identity: String,
+    /// The operator marked this device out of scope. It stays in the table as
+    /// evidence, but "scan in-scope" and "select all" skip it.
+    pub excluded: bool,
 }
 
 /// One TCP answer for a device.
@@ -70,6 +92,15 @@ pub struct NetPort {
     pub ip: String,
     pub port: i64,
     pub state: String,
+    /// Canonical service name from the version pass (`nginx`, `microsoft-ds`).
+    pub service: String,
+    pub product: String,
+    pub version: String,
+    pub extrainfo: String,
+    /// CPE identifiers joined with commas, as nmap reports them.
+    pub cpe: String,
+    pub tunnel: String,
+    pub method: String,
     pub tls_subject: String,
     pub tls_issuer: String,
     pub tls_not_after: String,
@@ -87,18 +118,21 @@ impl Store {
         let conn = self.db();
         conn.execute(
             "INSERT INTO net_runs
-               (id, cidr, iface, routed, status, error, host_count, packets_sent,
-                created_at, finished_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, ?8, '')",
+               (id, cidr, iface, engine, profile, routed, status, error, host_count,
+                packets_sent, created_at, finished_at, engagement_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', ?8, ?9, ?10, '', ?11)",
             rusqlite::params![
                 run.id,
                 run.cidr,
                 run.iface,
+                run.engine,
+                run.profile,
                 if run.routed { 1 } else { 0 },
                 run.status,
                 run.host_count,
                 run.packets_sent,
                 run.created_at,
+                run.engagement_id,
             ],
         )?;
         Ok(())
@@ -140,8 +174,8 @@ impl Store {
         let conn = self.read_db();
         let row = conn
             .query_row(
-                "SELECT id, cidr, iface, routed, status, error, host_count, packets_sent,
-                        duration_ms, created_at, finished_at
+                "SELECT id, cidr, iface, engine, profile, routed, status, error, host_count,
+                        packets_sent, duration_ms, created_at, finished_at, engagement_id
                  FROM net_runs WHERE id=?1",
                 [id],
                 |row| {
@@ -149,14 +183,17 @@ impl Store {
                         id: read_text(row, 0)?,
                         cidr: read_text(row, 1)?,
                         iface: read_text(row, 2)?,
-                        routed: row.get::<_, i64>(3)? != 0,
-                        status: read_text(row, 4)?,
-                        error: read_text(row, 5)?,
-                        host_count: row.get(6)?,
-                        packets_sent: row.get(7)?,
-                        duration_ms: row.get(8)?,
-                        created_at: read_text(row, 9)?,
-                        finished_at: read_text(row, 10)?,
+                        engine: read_text(row, 3)?,
+                        profile: read_text(row, 4)?,
+                        routed: row.get::<_, i64>(5)? != 0,
+                        status: read_text(row, 6)?,
+                        error: read_text(row, 7)?,
+                        host_count: row.get(8)?,
+                        packets_sent: row.get(9)?,
+                        duration_ms: row.get(10)?,
+                        created_at: read_text(row, 11)?,
+                        finished_at: read_text(row, 12)?,
+                        engagement_id: read_text(row, 13)?,
                     })
                 },
             )
@@ -169,8 +206,8 @@ impl Store {
         let limit = if limit == 0 || limit > 200 { 50 } else { limit };
         let conn = self.read_db();
         let mut stmt = conn.prepare(
-            "SELECT id, cidr, iface, routed, status, error, host_count, packets_sent,
-                    duration_ms, created_at, finished_at
+            "SELECT id, cidr, iface, engine, profile, routed, status, error, host_count,
+                    packets_sent, duration_ms, created_at, finished_at, engagement_id
              FROM net_runs ORDER BY created_at DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map([limit as i64], |row| {
@@ -178,14 +215,17 @@ impl Store {
                 id: read_text(row, 0)?,
                 cidr: read_text(row, 1)?,
                 iface: read_text(row, 2)?,
-                routed: row.get::<_, i64>(3)? != 0,
-                status: read_text(row, 4)?,
-                error: read_text(row, 5)?,
-                host_count: row.get(6)?,
-                packets_sent: row.get(7)?,
-                duration_ms: row.get(8)?,
-                created_at: read_text(row, 9)?,
-                finished_at: read_text(row, 10)?,
+                engine: read_text(row, 3)?,
+                profile: read_text(row, 4)?,
+                routed: row.get::<_, i64>(5)? != 0,
+                status: read_text(row, 6)?,
+                error: read_text(row, 7)?,
+                host_count: row.get(8)?,
+                packets_sent: row.get(9)?,
+                duration_ms: row.get(10)?,
+                created_at: read_text(row, 11)?,
+                finished_at: read_text(row, 12)?,
+                engagement_id: read_text(row, 13)?,
             })
         })?;
 
@@ -196,15 +236,60 @@ impl Store {
         Ok(out)
     }
 
+    /// The runs that belong to one engagement, newest first.
+    pub fn net_runs_for_engagement(&self, engagement_id: &str) -> Result<Vec<NetRun>> {
+        let conn = self.read_db();
+        let mut stmt = conn.prepare(
+            "SELECT id, cidr, iface, engine, profile, routed, status, error, host_count,
+                    packets_sent, duration_ms, created_at, finished_at, engagement_id
+             FROM net_runs WHERE engagement_id=?1 ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([engagement_id], |row| {
+            Ok(NetRun {
+                id: read_text(row, 0)?,
+                cidr: read_text(row, 1)?,
+                iface: read_text(row, 2)?,
+                engine: read_text(row, 3)?,
+                profile: read_text(row, 4)?,
+                routed: row.get::<_, i64>(5)? != 0,
+                status: read_text(row, 6)?,
+                error: read_text(row, 7)?,
+                host_count: row.get(8)?,
+                packets_sent: row.get(9)?,
+                duration_ms: row.get(10)?,
+                created_at: read_text(row, 11)?,
+                finished_at: read_text(row, 12)?,
+                engagement_id: read_text(row, 13)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Attach a run to an engagement (or detach it with an empty id).
+    pub fn set_net_run_engagement(&self, run_id: &str, engagement_id: &str) -> Result<()> {
+        self.db().execute(
+            "UPDATE net_runs SET engagement_id=?1 WHERE id=?2",
+            rusqlite::params![engagement_id, run_id],
+        )?;
+        Ok(())
+    }
+
     /// Upsert one device row.
     pub fn add_net_host(&self, host: &NetHost) -> Result<()> {
         let conn = self.db();
         conn.execute(
-            "INSERT INTO net_hosts (run_id, ip, mac, vendor, hostnames, os_hint, ttl, sources)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO net_hosts
+               (run_id, ip, mac, vendor, hostnames, os_hint, ttl, sources, identity, excluded)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(run_id, ip) DO UPDATE SET
                mac=excluded.mac, vendor=excluded.vendor, hostnames=excluded.hostnames,
-               os_hint=excluded.os_hint, ttl=excluded.ttl, sources=excluded.sources",
+               os_hint=excluded.os_hint, ttl=excluded.ttl, sources=excluded.sources,
+               identity=excluded.identity,
+               excluded=(net_hosts.excluded OR excluded.excluded)",
             rusqlite::params![
                 host.run_id,
                 host.ip,
@@ -214,6 +299,8 @@ impl Store {
                 host.os_hint,
                 host.ttl,
                 host.sources,
+                host.identity,
+                if host.excluded { 1 } else { 0 },
             ],
         )?;
         Ok(())
@@ -224,16 +311,28 @@ impl Store {
         let conn = self.db();
         conn.execute(
             "INSERT INTO net_ports
-               (run_id, ip, port, state, tls_subject, tls_issuer, tls_not_after)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+               (run_id, ip, port, state, service, product, version, extrainfo, cpe,
+                tunnel, method, tls_subject, tls_issuer, tls_not_after)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(run_id, ip, port) DO UPDATE SET
-               state=excluded.state, tls_subject=excluded.tls_subject,
+               state=excluded.state, service=excluded.service,
+               product=excluded.product, version=excluded.version,
+               extrainfo=excluded.extrainfo, cpe=excluded.cpe,
+               tunnel=excluded.tunnel, method=excluded.method,
+               tls_subject=excluded.tls_subject,
                tls_issuer=excluded.tls_issuer, tls_not_after=excluded.tls_not_after",
             rusqlite::params![
                 port.run_id,
                 port.ip,
                 port.port,
                 port.state,
+                port.service,
+                port.product,
+                port.version,
+                port.extrainfo,
+                port.cpe,
+                port.tunnel,
+                port.method,
                 port.tls_subject,
                 port.tls_issuer,
                 port.tls_not_after,
@@ -246,7 +345,7 @@ impl Store {
     pub fn net_hosts(&self, run_id: &str) -> Result<Vec<NetHost>> {
         let conn = self.read_db();
         let mut stmt = conn.prepare(
-            "SELECT run_id, ip, mac, vendor, hostnames, os_hint, ttl, sources
+            "SELECT run_id, ip, mac, vendor, hostnames, os_hint, ttl, sources, identity, excluded
              FROM net_hosts WHERE run_id=?1 ORDER BY ip",
         )?;
         let rows = stmt.query_map([run_id], |row| {
@@ -259,6 +358,8 @@ impl Store {
                 os_hint: read_text(row, 5)?,
                 ttl: row.get(6)?,
                 sources: read_text(row, 7)?,
+                identity: read_text(row, 8)?,
+                excluded: row.get::<_, i64>(9)? != 0,
             })
         })?;
 
@@ -273,7 +374,8 @@ impl Store {
     pub fn net_ports(&self, run_id: &str) -> Result<Vec<NetPort>> {
         let conn = self.read_db();
         let mut stmt = conn.prepare(
-            "SELECT run_id, ip, port, state, tls_subject, tls_issuer, tls_not_after
+            "SELECT run_id, ip, port, state, service, product, version, extrainfo, cpe,
+                    tunnel, method, tls_subject, tls_issuer, tls_not_after
              FROM net_ports WHERE run_id=?1 ORDER BY ip, port",
         )?;
         let rows = stmt.query_map([run_id], |row| {
@@ -282,9 +384,16 @@ impl Store {
                 ip: read_text(row, 1)?,
                 port: row.get(2)?,
                 state: read_text(row, 3)?,
-                tls_subject: read_text(row, 4)?,
-                tls_issuer: read_text(row, 5)?,
-                tls_not_after: read_text(row, 6)?,
+                service: read_text(row, 4)?,
+                product: read_text(row, 5)?,
+                version: read_text(row, 6)?,
+                extrainfo: read_text(row, 7)?,
+                cpe: read_text(row, 8)?,
+                tunnel: read_text(row, 9)?,
+                method: read_text(row, 10)?,
+                tls_subject: read_text(row, 11)?,
+                tls_issuer: read_text(row, 12)?,
+                tls_not_after: read_text(row, 13)?,
             })
         })?;
 
@@ -293,6 +402,27 @@ impl Store {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    /// Mark devices in scope or out of scope. Returns how many rows changed.
+    /// Excluding a host is not a delete: the row stays as evidence.
+    pub fn set_net_hosts_excluded(
+        &self,
+        run_id: &str,
+        ips: &[String],
+        excluded: bool,
+    ) -> Result<usize> {
+        let mut conn = self.db();
+        let tx = conn.transaction()?;
+        let mut changed = 0;
+        for ip in ips {
+            changed += tx.execute(
+                "UPDATE net_hosts SET excluded=?1 WHERE run_id=?2 AND ip=?3",
+                rusqlite::params![if excluded { 1 } else { 0 }, run_id, ip],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
     }
 
     /// Remove a run and its devices in one transaction.
@@ -329,7 +459,7 @@ mod tests {
         let dir = TestDir::new();
         let store = open(&dir);
 
-        let run = NetRun::queued("r1", "192.168.1.0/24", "eth0", false);
+        let run = NetRun::queued("r1", "192.168.1.0/24", "eth0", false, "netprobe", "probe");
         store.create_net_run(&run).expect("create");
         store.set_net_run_status("r1", "done", "").expect("status");
         store
@@ -346,6 +476,8 @@ mod tests {
                 os_hint: "Linux".into(),
                 ttl: 64,
                 sources: "passive-arp,mdns".into(),
+                identity: "dhcp vendor_class=MSFT 5.0,dhcp client_id=01aabb".into(),
+                excluded: true,
             })
             .expect("host");
         // A second event for the same address must update the row, not add one.
@@ -354,6 +486,7 @@ mod tests {
                 run_id: "r1".into(),
                 ip: "192.168.1.7".into(),
                 hostnames: "nas.local,nas".into(),
+                identity: "dhcp vendor_class=MSFT 5.0,dhcp client_id=01aabb".into(),
                 ..NetHost::default()
             })
             .expect("host upsert");
@@ -363,6 +496,7 @@ mod tests {
                 ip: "192.168.1.7".into(),
                 port: 443,
                 state: "open".into(),
+                service: "nginx 1.24".into(),
                 ..NetPort::default()
             })
             .expect("port");
@@ -379,10 +513,26 @@ mod tests {
         let hosts = store.net_hosts("r1").expect("hosts");
         assert_eq!(hosts.len(), 1);
         assert_eq!(hosts[0].hostnames, "nas.local,nas");
+        assert_eq!(
+            hosts[0].identity, "dhcp vendor_class=MSFT 5.0,dhcp client_id=01aabb",
+            "self-description facts survive the upsert"
+        );
+        assert!(
+            hosts[0].excluded,
+            "scope survives the upsert from a later event"
+        );
+        assert_eq!(
+            store
+                .set_net_hosts_excluded("r1", &["192.168.1.7".to_string()], false)
+                .expect("scope"),
+            1
+        );
+        assert!(!store.net_hosts("r1").expect("hosts")[0].excluded);
 
         let ports = store.net_ports("r1").expect("ports");
         assert_eq!(ports.len(), 1);
         assert_eq!(ports[0].port, 443);
+        assert_eq!(ports[0].service, "nginx 1.24");
     }
 
     #[test]
@@ -390,7 +540,14 @@ mod tests {
         let dir = TestDir::new();
         let store = open(&dir);
         store
-            .create_net_run(&NetRun::queued("r1", "10.0.0.0/30", "eth0", true))
+            .create_net_run(&NetRun::queued(
+                "r1",
+                "10.0.0.0/30",
+                "eth0",
+                true,
+                "netprobe",
+                "probe",
+            ))
             .expect("create");
         store
             .set_net_run_status("r1", "error", "boom")
@@ -409,7 +566,14 @@ mod tests {
         let store = open(&dir);
         for id in ["r1", "r2"] {
             store
-                .create_net_run(&NetRun::queued(id, "10.0.0.0/30", "eth0", false))
+                .create_net_run(&NetRun::queued(
+                    id,
+                    "10.0.0.0/30",
+                    "eth0",
+                    false,
+                    "netprobe",
+                    "probe",
+                ))
                 .expect("create");
             store
                 .add_net_host(&NetHost {

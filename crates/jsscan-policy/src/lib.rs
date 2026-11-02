@@ -5,6 +5,8 @@
 //! output is metadata that backfills `scan_secrets.token_meta_json` next to the
 //! policy verdict.
 
+#[cfg(test)]
+mod go_suite;
 pub mod introspect;
 pub mod policy;
 

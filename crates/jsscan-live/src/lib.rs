@@ -1,24 +1,24 @@
 //! Liveness classification: what a probe result is called, and what a dangling
 //! CNAME means.
 //!
-//! Ported from `internal/live`, transport-free half. A liveness row is a classification,
-//! not a request log: `alive`, `alive_restricted`, `wildcard_clone`, `dangling`,
-//! `dns_only`, `dead`, `no_http` or `not_checked`, and the difference between them is a
-//! decision this module owns.
-//!
-//! **Port scope.** This is the decision layer: the host and result shapes, host
-//! normalisation, the wildcard-clone rules, failure classification, and the takeover
-//! fingerprint set with its reload. The probe itself — DNS, TLS, HTTP with a pinned
-//! address, the port sweep — needs a client whose caps the runner owns; it lands with the
-//! runner, as does the wildcard profile probe that builds a `WildcardMatcher`.
+//! Ported from `internal/live`. The decision layer lives here in `lib.rs`: the host
+//! and result shapes, host normalisation, the wildcard-clone rules, failure
+//! classification, and the takeover fingerprint set with its reload. The probe
+//! pipeline lives in [`check`]: the same orchestration Go's `Check` runs, over
+//! injected transports, with the runner supplying the production implementations.
 
+pub mod check;
 mod defaults;
+pub mod tech_hints;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+pub use check::{check, NameResolver, Options, ProbeHit, Probes};
+pub use tech_hints::extract_tech_hints;
 
 pub const STATUS_ALIVE: &str = "alive";
 pub const STATUS_ALIVE_RESTRICTED: &str = "alive_restricted";
@@ -53,8 +53,8 @@ pub struct Host {
     pub tls_info: Option<Value>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cname: String,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub dns_records: HashMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dns_records: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tech_hints: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -87,8 +87,9 @@ pub struct Counts {
     pub not_checked: i64,
 }
 
-/// One liveness run's outcome. Findings travel with the run, not with a host row.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// One liveness run's outcome. Findings travel with the run, not with a host row:
+/// the store persists hosts, and findings have their own table.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct ScanResult {
     pub domain: String,
     pub hosts: Vec<Host>,
@@ -96,7 +97,7 @@ pub struct ScanResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub findings: Vec<Value>,
+    pub findings: Vec<jsscan_signals::Finding>,
 }
 
 fn is_zero_i64(value: &i64) -> bool {

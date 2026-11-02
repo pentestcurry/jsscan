@@ -125,6 +125,7 @@ pub fn collapse_findings(rows: &[FindingRow]) -> Vec<FindingRow> {
 ///
 /// Delta rows are the change feed, not an estate pattern, so they are skipped even when
 /// the same value recurs.
+#[allow(clippy::expect_used)]
 pub fn rollup_findings(rows: &[FindingRow]) -> Vec<FindingRollup> {
     struct Agg {
         kind: String,

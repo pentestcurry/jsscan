@@ -34,7 +34,7 @@
     // §3.66: the scan payload is a shell — the two big row tables travel
     // through /secrets and /params when their tab opens, then live here keyed
     // by scan id, so tab chips and repaints never re-read the payload.
-    rowsCache: { id: null, params: null, secrets: null, paramsLoading: false, secretsLoading: false, badges: null, badgesLoading: false },
+    rowsCache: { id: null, params: null, secrets: null, paramsLoading: false, secretsLoading: false, sourcenames: null, moduleexports: null, sourcenamesLoading: false, moduleexportsLoading: false, hosts: null, hostsLoading: false, paramsShowAll: false, secretsShowAll: false, hostsShowAll: false, badges: null, badgesLoading: false },
     currentScan: null,
     es: null,
     nucleiSeverity: "all",
@@ -42,6 +42,8 @@
     paramTypeFilter: "all",
     paramGroup: "type",
     paramVerifiedMethods: false,
+    paramBound: "all",
+    paramKind: "all",
     secretSeverity: "all",
     secretGroup: "value",
     agentModel: null,
@@ -67,7 +69,20 @@
     // survive polling repaints; the log itself is refetched each tick.
     agentPaused: false,
     agentKind: "all",
+    // Platform shell: the tool list and the platform name from /api/modules.
+    // Cached so the header switcher and the picker never refetch per repaint.
+    modules: null,
+    profiles: null,
+    allSources: null,
+    allTools: null,
+    brand: "",
   };
+
+  const LAB_AUTHORIZATION = "Lab mode — authorized test network";
+  let engagementQueueTimer = null;
+  // Which section of an engagement is open. Keyed by engagement id so a
+  // re-render after a check keeps the operator where they were.
+  const engagementTabs = new Map();
 
   // Initialize theme from localStorage or default to dark
   function initTheme() {
@@ -165,7 +180,7 @@
         toggleTheme();
         break;
       case "n":
-        if (location.hash === "" || location.hash === "#/") {
+        if (location.hash === "#/scan") {
           e.preventDefault();
           const input = document.querySelector("input[name=domain]");
           if (input) input.focus();
@@ -217,6 +232,18 @@
       showToast("Copied cURL", "ok");
     } catch {
       showToast("Clipboard unavailable — copy the skeleton instead", "error");
+    }
+  });
+
+  document.addEventListener("click", (e) => {
+    // "Show all" on a capped tab table (§3.106): the rows are already in
+    // memory, so this is a pure re-render — the flag lives on rowsCache and
+    // resets with the scan visit.
+    const expander = e.target.closest("button[data-expand-rows]");
+    if (expander) {
+      const key = expander.getAttribute("data-expand-rows");
+      if (state.rowsCache) state.rowsCache[key + "ShowAll"] = true;
+      if (state.currentScan) paintScan(state.currentScan);
     }
   });
 
@@ -388,13 +415,24 @@
     const qIndex = hash.indexOf("?");
     const query = new URLSearchParams(qIndex >= 0 ? hash.slice(qIndex + 1) : "");
     const parts = (qIndex >= 0 ? hash.slice(0, qIndex) : hash).split("/").filter(Boolean);
-    document.title = parts[0] === "history" ? "Run History · JS Scanner"
+    document.title = parts.length === 0 ? `Tools · ${state.brand || "Attack Surface Platform"}`
+      : parts[0] === "history" ? "Run History · JS Scanner"
       : parts[0] === "agent" ? "Agent activity · JS Scanner"
       : parts[0] === "scan" ? "Scan · JS Scanner"
+      : parts[0] === "m" ? `VAPT Assistant · ${state.brand || "Attack Surface Platform"}`
       : "JS Scanner";
     updateChrome(parts);
+    if (parts.length === 0) return renderToolPicker();
     if (parts[0] === "history") return renderHistory();
     if (parts[0] === "agent") return renderAgent();
+    if (parts[0] === "m" && parts[1] === "netvapt" && parts[2] === "engagements" && parts[3]) {
+      return renderEngagement(parts[3]);
+    }
+    if (parts[0] === "m" && parts[1] === "netvapt" && parts[2] === "engagements") {
+      return renderEngagements();
+    }
+    if (parts[0] === "m" && parts[1] === "netvapt" && parts[2]) return renderNetRun(parts[2]);
+    if (parts[0] === "m" && parts[1] === "netvapt") return renderNetRecon();
     if (parts[0] === "scan" && parts[1] && parts[2] === "urls") return renderURIs(parts[1]);
     if (parts[0] === "scan" && parts[1] && parts[2] === "tls") return renderTLS(parts[1]);
     if (parts[0] === "scan" && parts[1] && parts[2] === "nuclei") return renderNuclei(parts[1]);
@@ -402,7 +440,1809 @@
     if (parts[0] === "scan" && parts[1] && parts[2] === "signals") return renderSignals(parts[1]);
     if (parts[0] === "scan" && parts[1] && parts[2] === "diff") return renderDiff(parts[1], query.get("other") || "");
     if (parts[0] === "scan" && parts[1]) return renderScan(parts[1]);
-    return renderHome();
+    if (parts[0] === "scan") return renderHome();
+    return renderToolPicker();
+  }
+
+  // ── platform shell: tools ────────────────────────────────────────────────
+  // The server owns the tool list (/api/modules); the shell only renders it.
+  // One fetch fills the header switcher and the picker, so a tool shows up on
+  // the site as soon as it is registered — no markup edit, no new route.
+
+  let modulesPromise = null;
+
+  function loadModules() {
+    if (state.modules) return Promise.resolve(state.modules);
+    if (!modulesPromise) modulesPromise = fetchModules();
+    return modulesPromise;
+  }
+
+  async function fetchModules() {
+    try {
+      const res = await api("/api/modules");
+      state.modules = arr(res?.modules);
+      if (res?.brand) state.brand = String(res.brand);
+    } catch (_) {
+      // The dashboard is up but the registry is not: an empty list is honest,
+      // and the scanner's own routes still work when opened directly.
+      state.modules = [];
+    }
+    paintToolSwitcher();
+    return state.modules;
+  }
+
+  // The netvapt scan-profile catalog. The server owns it; the dashboard renders
+  // whatever it returns so a new profile needs no UI edit.
+  let profilesPromise = null;
+  async function ensureProfiles() {
+    if (state.profiles?.length) return state.profiles;
+    if (!profilesPromise) {
+      profilesPromise = api("/api/m/netvapt/profiles")
+        .then((res) => {
+          state.profiles = arr(res?.profiles);
+          return state.profiles;
+        })
+        .catch(() => {
+          state.profiles = state.profiles || [];
+          return state.profiles;
+        });
+    }
+    return profilesPromise;
+  }
+
+  function profileOptions(profiles, selected) {
+    const list = profiles?.length
+      ? profiles
+      : [{ id: "probe", name: "Probe · service ports", description: "" }];
+    return list
+      .map((profile) => `<option value="${esc(profile.id)}" title="${esc(profile.description || "")}"${profile.id === selected ? " selected" : ""}>${esc(profile.name)}</option>`)
+      .join("");
+  }
+
+  // The tool whose page is open, by module id: netvapt routes name netvapt,
+  // scanner routes name jsscan, the Tools landing names none (keep the default).
+  function currentModuleId() {
+    const parts = (location.hash.replace(/^#/, "") || "/").split("?")[0].split("/").filter(Boolean);
+    if (parts[0] === "m") return "netvapt";
+    if (parts[0] === "scan" || parts[0] === "history" || parts[0] === "agent") return "jsscan";
+    return "";
+  }
+
+  function syncToolSwitcher() {
+    const sel = document.getElementById("tool-switcher");
+    // The smoke's minimal DOM stands in for the select without an options list;
+    // a switcher with nothing to pick has nothing to sync.
+    if (!sel || !sel.options) return;
+    const current = currentModuleId();
+    // Indexed iteration, not a spread: the smoke's minimal DOM stands in for the
+    // select with an array-like whose options are not iterable.
+    let optionExists = false;
+    for (let i = 0; i < sel.options.length; i++) {
+      if (sel.options[i].value === current) {
+        optionExists = true;
+        break;
+      }
+    }
+    if (current && optionExists) {
+      sel.value = current;
+    }
+    // On the Tools landing the tool cards are the navigation: a header link to
+    // the same place is a duplicate, so it hides there and returns on pages
+    // inside a module (where it is the way back).
+    document.querySelectorAll("#module-nav [data-module-link]").forEach((a) => {
+      a.hidden = current === "";
+      if (a.dataset.moduleLink === current) a.setAttribute("aria-current", "page");
+      else a.removeAttribute("aria-current");
+    });
+  }
+
+  function paintToolSwitcher() {
+    const mods = state.modules || [];
+    const sel = document.getElementById("tool-switcher");
+    if (sel) {
+      // Group by category so a Network VAPT tool and a web tool are not a flat
+      // list of equals. First-seen order keeps the server's ordering.
+      const groups = [];
+      const byCat = new Map();
+      mods.forEach((m) => {
+        const cat = m.category || "Other";
+        if (!byCat.has(cat)) { byCat.set(cat, []); groups.push(cat); }
+        byCat.get(cat).push(m);
+      });
+      sel.innerHTML = groups.map((cat) => `<optgroup label="${esc(cat)}">${byCat.get(cat)
+        .map((m) => `<option value="${esc(m.id)}"${m.default ? " selected" : ""}>${esc(m.name || m.id)}</option>`)
+        .join("")}</optgroup>`).join("");
+      // One tool is not a choice; the switcher appears with the second one.
+      sel.hidden = mods.length < 2;
+      // First boot onto a module page: route() ran before these options existed,
+      // so the route-sync is applied here again, now that they are real.
+      syncToolSwitcher();
+    }
+    if (state.brand) {
+      document.querySelectorAll("[data-brand]").forEach((el) => { el.textContent = state.brand; });
+      if (!hashParts().length) document.title = `Tools · ${state.brand}`;
+    }
+  }
+
+  function renderToolPicker() {
+    app.innerHTML = `
+      <section class="tool-picker" id="tool-picker">
+        <header class="tool-picker-head">
+          <h1>Tools</h1>
+          <p>One local site for every scanner in this build. Each tool runs on loopback against the same data directory.</p>
+        </header>
+        <div class="tool-catalog" id="tool-grid"><p class="muted">Loading…</p></div>
+      </section>`;
+    loadModules().then(() => {
+      const grid = document.getElementById("tool-grid");
+      if (!grid) return; // the view was left while the fetch was in flight
+      const mods = state.modules || [];
+      const card = (m) => {
+        const name = esc(m.name || m.id);
+        const summary = esc(m.summary || "");
+        const badge = m.default ? `<span class="badge">default</span>` : ``;
+        if (!m.home_href) {
+          return `<div class="tool-card is-api" data-tool-id="${esc(m.id)}">
+            <span class="tool-card-top"><span class="tool-card-name">${name}</span><span class="badge">API only</span></span>
+            <span class="tool-card-summary">${summary}</span>
+            <span class="tool-card-go muted">No dashboard view</span>
+          </div>`;
+        }
+        return `<a class="tool-card" href="${esc(m.home_href)}" data-tool-id="${esc(m.id)}">
+            <span class="tool-card-top"><span class="tool-card-name">${name}</span>${badge}</span>
+            <span class="tool-card-summary">${summary}</span>
+            <span class="tool-card-go">Open →</span>
+          </a>`;
+      };
+      const groups = [];
+      const byCat = new Map();
+      mods.forEach((m) => {
+        const cat = m.category || "Other";
+        if (!byCat.has(cat)) { byCat.set(cat, []); groups.push(cat); }
+        byCat.get(cat).push(m);
+      });
+      const empty = mods.length
+        ? ""
+        : `<p class="muted" style="margin:0 0 18px">No tools are registered on this build. Compose one below.</p>`;
+      grid.innerHTML = `${empty}${groups.map((cat) => `
+        <section class="tool-group" data-category="${esc(cat)}">
+          <h2 class="tool-group-title">${esc(cat)}</h2>
+          <div class="tool-grid">${byCat.get(cat).map(card).join("")}</div>
+        </section>`).join("")}
+        <section class="tool-group tool-add-group">
+          <h2 class="tool-group-title">Extend</h2>
+          <button type="button" class="tool-card add-tool" id="tool-add">
+            <span class="add-tool-mark" aria-hidden="true">+</span>
+            <span class="add-tool-copy">
+              <span class="tool-card-name">Add a tool</span>
+              <span class="tool-card-summary">Compose a module descriptor, copy the registration contract, and plug a new scanner into this dashboard.</span>
+            </span>
+            <span class="tool-card-go">Blueprint →</span>
+          </button>
+        </section>`;
+      document.getElementById("tool-add")?.addEventListener("click", openToolBlueprint);
+    });
+  }
+
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch (_) {
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      try { document.execCommand("copy"); } catch (_) {}
+      area.remove();
+    }
+    showToast("Copied");
+  }
+
+  // A blueprint, not a fake installer: the registry is code, so this composes the
+  // descriptor an operator hands to the registration point and shows the contract
+  // a new tool has to honour. No table, route or module is created here.
+  function openToolBlueprint() {
+    const wrap = document.createElement("div");
+    wrap.className = "modal-backdrop";
+    wrap.innerHTML = `
+      <div class="modal tool-blueprint" role="dialog" aria-modal="true" aria-label="Add a tool">
+        <header class="blueprint-head">
+          <span class="blueprint-mark" aria-hidden="true">+</span>
+          <div>
+            <h3>Add a tool</h3>
+            <p>Each tool is a module: its own id, its own <code>/api/m/&lt;id&gt;</code> routes and tables. Draft the descriptor, then register it in code — the dashboard reads the registry from <code>/api/modules</code>.</p>
+          </div>
+        </header>
+        <div class="blueprint-fields">
+          <label>Tool id <input type="text" id="bp-id" value="my-scanner" spellcheck="false" autocomplete="off" /></label>
+          <label>Name <input type="text" id="bp-name" value="My Scanner" /></label>
+          <label>Category <input type="text" id="bp-cat" value="Custom" /></label>
+          <label>Summary <input type="text" id="bp-summary" value="A new scanner registered beside JS Scanner and the VAPT Assistant." /></label>
+        </div>
+        <div class="blueprint-contract">
+          <span class="blueprint-k">Registration contract</span>
+          <ul>
+            <li>Mount under <code>/api/m/&lt;id&gt;</code>; the root <code>/api/...</code> namespace belongs to the scanner.</li>
+            <li>Own your tables; never add columns to <code>scans</code>.</li>
+            <li>Register in <code>crates/jsscan-server/src/modules.rs</code> (Rust) or <code>cmd/serve/modules.go</code> (Go), then rebuild.</li>
+          </ul>
+        </div>
+        <pre class="blueprint-json" id="bp-json"></pre>
+        <div class="actions">
+          <button type="button" class="btn ghost" data-act="close">Close</button>
+          <button type="button" class="btn secondary" id="bp-copy-code">Copy registration</button>
+          <button type="button" class="btn primary" id="bp-copy-json">Copy descriptor</button>
+        </div>
+      </div>`;
+    document.body.appendChild(wrap);
+    const close = () => { wrap.remove(); document.removeEventListener("keydown", onKey, true); };
+    const onKey = (event) => {
+      if (event.key === "Escape") { event.stopPropagation(); close(); }
+    };
+    document.addEventListener("keydown", onKey, true);
+    wrap.addEventListener("click", (event) => { if (event.target === wrap) close(); });
+    wrap.querySelector('[data-act="close"]').addEventListener("click", close);
+
+    const fields = () => {
+      const id = (document.getElementById("bp-id").value || "")
+        .trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "my-scanner";
+      return {
+        id,
+        name: document.getElementById("bp-name").value.trim() || "My Scanner",
+        category: document.getElementById("bp-cat").value.trim() || "Custom",
+        summary: document.getElementById("bp-summary").value.trim(),
+      };
+    };
+    const update = () => {
+      const d = fields();
+      document.getElementById("bp-json").textContent = JSON.stringify({
+        id: d.id,
+        name: d.name,
+        category: d.category,
+        summary: d.summary,
+        home_href: `#/m/${d.id}`,
+        default: false,
+      }, null, 2);
+    };
+    ["bp-id", "bp-name", "bp-cat", "bp-summary"].forEach((id) => {
+      document.getElementById(id)?.addEventListener("input", update);
+    });
+    update();
+
+    document.getElementById("bp-copy-json").addEventListener("click", () => {
+      copyText(document.getElementById("bp-json").textContent);
+    });
+    document.getElementById("bp-copy-code").addEventListener("click", () => {
+      const d = fields();
+      const quoted = (value) => String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      copyText(`Descriptor::new(
+    "${quoted(d.id)}",
+    "${quoted(d.name)}",
+    "${quoted(d.summary)}",
+    "${quoted(d.category)}",
+)
+.with_home("#/m/${d.id}")`);
+    });
+    document.getElementById("bp-id")?.focus();
+  }
+
+  // ── Network VAPT: device discovery ───────────────────────────────────────
+  // The view starts runs, polls their status and renders what the server
+  // stored. It never sends a packet itself — the Rust helper owns the wire, and
+  // the server owns the scope check.
+
+  function netDuration(ms) {
+    if (!Number.isFinite(ms) || ms < 0) return "—";
+    if (ms < 1000) return `${Math.round(ms)} ms`;
+    const s = ms / 1000;
+    if (s < 60) return `${s.toFixed(1)} s`;
+    const m = Math.floor(s / 60);
+    return `${m}m ${Math.round(s - m * 60)}s`;
+  }
+
+  // netRunTook prefers the helper's own runtime; a queued or running run has no
+  // duration yet, so it shows how long it has been going instead.
+  function netRunTook(run) {
+    if (run.duration_ms > 0) return netDuration(run.duration_ms);
+    if (run.created_at && (run.status === "queued" || run.status === "running")) {
+      const started = Date.parse(run.created_at);
+      if (!Number.isNaN(started)) return `${netDuration(Math.max(0, Date.now() - started))}…`;
+    }
+    return "—";
+  }
+
+  // A multi-target run is one row, not a wall of comma-separated /32s. Keep the
+  // full list in `title` (and in the run-page disclosure), and show a short label.
+  function netTargets(cidr) {
+    const items = String(cidr || "").split(",").map((item) => item.trim()).filter(Boolean);
+    return {
+      items,
+      count: items.length,
+      label: items.length > 2 ? `${items[0]} +${items.length - 1}` : items.join(", "),
+    };
+  }
+
+  // nmap/RustScan/Naabu do not expose the helper's packet counter; a literal 0
+  // would read as "sent no packets", which is wrong.
+  function netPackets(run) {
+    return run.engine && run.engine !== "netprobe" ? "—" : (run.packets_sent || 0);
+  }
+
+  function netStatusBadge(status) {
+    const cls = status === "done" ? "ok"
+      : status === "error" ? "bad"
+      : status === "cancelled" ? "warn"
+      : "live";
+    return `<span class="badge ${cls}">${esc(status || "unknown")}</span>`;
+  }
+
+  // What a recon-first VAPT flags before any exploit work: services that should not
+  // be reachable from the assessed segment. Labels are deliberately plain.
+  function netRisks(host) {
+    const open = new Set(
+      arr(host.ports).filter((port) => port.state === "open").map((port) => Number(port.port)),
+    );
+    const risks = [];
+    const add = (label, level, ports) => {
+      if (ports.some((port) => open.has(port))) risks.push([label, level]);
+    };
+    add("SMB", "bad", [445]);
+    add("RDP", "bad", [3389]);
+    add("WinRM", "bad", [5985, 5986]);
+    add("Telnet", "bad", [23]);
+    add("FTP", "warn", [21]);
+    add("Database", "warn", [1433, 1521, 3306, 5432, 6379, 9200, 11211, 27017]);
+    add("Printer", "warn", [631, 9100]);
+    add("Admin UI", "warn", [8080, 8443, 9000, 9090, 10000]);
+    add("NFS", "warn", [2049]);
+    add("VNC", "warn", [5900, 5901]);
+    return risks;
+  }
+
+  async function renderNetRecon() {
+    app.innerHTML = `
+      <section class="netvapt" id="netvapt-view">
+        <p><a class="btn secondary" href="#/m/netvapt/engagements">← VAPT Assistant</a></p>
+        <header class="netvapt-head">
+          <h1>Network discovery</h1>
+          <p>Step 1 — identify the devices on the segment. Passive-first: ARP, mDNS, SSDP, NBNS and DHCP traffic already reveal most devices for zero packets, and TCP is probed only on hosts that answered ARP. Then create an engagement and set scope.</p>
+        </header>
+        <form class="netvapt-form" id="netvapt-form">
+          <label class="field">Interface
+            <select id="netvapt-iface" required><option value="">Loading…</option></select>
+          </label>
+          <label class="field" title="Built-in uses the raw-socket helper (passive names, MACs, OS hints). nmap, RustScan and Naabu are external scanners; they report ports only, then the server adds MAC/vendor/names.">Engine
+            <select id="netvapt-engine">
+              <option value="netprobe" selected>Built-in (netprobe)</option>
+              <option value="nmap">nmap</option>
+              <option value="rustscan">RustScan</option>
+              <option value="naabu">Naabu</option>
+            </select>
+          </label>
+          <label class="field" title="Profiles choose the port strategy. The catalog comes from the server; wide profiles need nmap or RustScan.">Profile
+            <select id="netvapt-profile"><option value="probe">Probe · service ports</option></select>
+          </label>
+          <label class="field">Network(s)
+            <input id="netvapt-cidr" list="netvapt-cidrs" placeholder="192.168.29.0/24 or 192.168.29.5,192.168.29.9" required autocomplete="off" spellcheck="false" />
+            <datalist id="netvapt-cidrs"></datalist>
+          </label>
+          <label class="field">Listen first
+            <select id="netvapt-passive">
+              <option value="15000">15 s</option>
+              <option value="30000" selected>30 s</option>
+              <option value="60000">60 s</option>
+            </select>
+          </label>
+          <label class="netvapt-check" title="Use when the target network is behind the default gateway rather than on the interface's own segment. ARP cannot cross a router, so discovery switches to TCP.">
+            <input type="checkbox" id="netvapt-routed" />
+            <span>Route through the gateway</span>
+          </label>
+          <label class="netvapt-check" title="After the port scan, run nmap -sV over the open ports to label services and versions. Silently skipped when nmap is not installed.">
+            <input type="checkbox" id="netvapt-services" checked />
+            <span>Service detection</span>
+          </label>
+          <button class="btn primary" type="submit" id="netvapt-start">Start discovery</button>
+        </form>
+        <p class="netvapt-error" id="netvapt-error" hidden></p>
+        <h2 class="netvapt-sub">Runs</h2>
+        <div id="netvapt-runs"><p class="muted">Loading…</p></div>
+        <h2 class="netvapt-sub">VAPT engagements</h2>
+        <div id="netvapt-engagements"><p class="muted">Loading…</p></div>
+      </section>`;
+
+    const errEl = document.getElementById("netvapt-error");
+    const showErr = (msg) => { if (errEl) { errEl.hidden = false; errEl.textContent = msg; } };
+
+    try {
+      const [res, profiles] = await Promise.all([
+        api("/api/m/netvapt/interfaces"),
+        ensureProfiles(),
+      ]);
+      const ifaces = arr(res?.interfaces);
+      const profileSel = document.getElementById("netvapt-profile");
+      if (profileSel) profileSel.innerHTML = profileOptions(profiles, "probe");
+      const ifaceSel = document.getElementById("netvapt-iface");
+      const cidrSel = document.getElementById("netvapt-cidr");
+      const fillCidrs = (name) => {
+        const entry = ifaces.find((i) => i.name === name);
+        const cidrs = arr(entry?.cidrs);
+        const list = document.getElementById("netvapt-cidrs");
+        if (list) list.innerHTML = cidrs.map((c) => `<option value="${esc(c)}"></option>`).join("");
+        // Suggestions, not a whitelist: the field is editable so an operator can
+        // type a narrower prefix (down to a single /32) on this interface.
+        if (cidrSel) cidrSel.value = cidrs[0] || "";
+      };
+      if (ifaceSel) {
+        ifaceSel.innerHTML = ifaces.length
+          ? ifaces.map((i) => `<option value="${esc(i.name)}">${esc(i.name)}${i.address ? ` — ${esc(i.address)}` : ""}</option>`).join("")
+          : `<option value="">No usable interface</option>`;
+        ifaceSel.onchange = () => fillCidrs(ifaceSel.value);
+        if (ifaces.length) fillCidrs(ifaces[0].name);
+      }
+    } catch (err) {
+      showErr(err.message);
+    }
+
+    document.getElementById("netvapt-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const iface = document.getElementById("netvapt-iface")?.value || "";
+      const cidr = document.getElementById("netvapt-cidr")?.value || "";
+      const passive = Number(document.getElementById("netvapt-passive")?.value || 30000);
+      const routed = !!document.getElementById("netvapt-routed")?.checked;
+      const services = !!document.getElementById("netvapt-services")?.checked;
+      let engine = document.getElementById("netvapt-engine")?.value || "netprobe";
+      const profile = document.getElementById("netvapt-profile")?.value || "probe";
+      const targets = cidr.split(/[\s,]+/).filter(Boolean);
+      if (!targets.length) {
+        showErr("Enter at least one network or IP address.");
+        return;
+      }
+      if (targets.length > 1 && engine === "netprobe") {
+        showErr("Multiple targets need nmap, RustScan or Naabu — switch the engine.");
+        return;
+      }
+      const profileMeta = (state.profiles || []).find((entry) => entry.id === profile);
+      const externalOnly = profileMeta
+        ? !!profileMeta.external_only
+        : profile === "full" || profile === "top1000";
+      if (externalOnly && engine === "netprobe") {
+        engine = "nmap";
+        const engineSel = document.getElementById("netvapt-engine");
+        if (engineSel) engineSel.value = "nmap";
+      }
+      const btn = document.getElementById("netvapt-start");
+      if (errEl) errEl.hidden = true;
+      if (btn) btn.disabled = true;
+      try {
+        const res = await api("/api/m/netvapt/runs", {
+          method: "POST",
+          body: JSON.stringify({
+            cidr,
+            iface,
+            routed,
+            passive_ms: passive,
+            engine,
+            profile,
+            service_detection: services,
+          }),
+        });
+        location.hash = `#/m/netvapt/${res.id}`;
+      } catch (err) {
+        showErr(err.message);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+
+    renderNetRuns();
+    renderNetEngagements();
+  }
+
+  async function renderNetEngagements() {
+    const box = document.getElementById("netvapt-engagements");
+    if (!box) return;
+    try {
+      const res = await api("/api/m/netvapt/engagements");
+      const list = arr(res?.engagements);
+      if (!list.length) {
+        box.innerHTML = `<p class="muted">No engagements yet — open a discovery run and press Create VAPT engagement.</p>`;
+        return;
+      }
+      box.innerHTML = `<table class="table netvapt-table engagements-table">
+        <thead><tr><th>Name</th><th>Network</th><th>Status</th><th>Hypotheses</th><th>Findings</th><th>Budget</th><th>Started</th></tr></thead>
+        <tbody>${list.map((eng) => `<tr>
+          <td><a href="#/m/netvapt/engagements/${esc(eng.id)}">${esc(eng.name)}</a></td>
+          <td class="mono netvapt-cidr" title="${esc(eng.cidr || "")}">${esc(eng.cidr || "—")}</td>
+          <td>${netStatusBadge(eng.status)}</td>
+          <td>${eng.hypothesis_count || 0}</td>
+          <td>${eng.finding_count || 0}</td>
+          <td class="muted netvapt-budget"><span>${eng.tokens_used || 0}/${eng.token_budget || 0}</span><span class="netvapt-budget-detail">in ${eng.input_tokens || 0} · out ${eng.output_tokens || 0} · ${eng.context_tokens || 0} ctx · ${eng.assistant_calls || 0} calls</span></td>
+          <td class="muted netvapt-when">${esc(fmtTime(eng.created_at))}</td>
+        </tr>`).join("")}</tbody></table>`;
+    } catch (err) {
+      box.innerHTML = `<p class="empty">${esc(err.message)}</p>`;
+    }
+  }
+
+  let netRunsLimit = 10;
+  let netRunsPage = 0;
+
+  async function renderNetRuns() {
+    const box = document.getElementById("netvapt-runs");
+    if (!box) return;
+    try {
+      const res = await api("/api/m/netvapt/runs?limit=200");
+      const all = arr(res?.runs);
+      const pageSize = Math.max(1, netRunsLimit);
+      const pageCount = Math.max(1, Math.ceil(all.length / pageSize));
+      netRunsPage = Math.min(netRunsPage, pageCount - 1);
+      const pageStart = netRunsPage * pageSize;
+      const runs = all.slice(pageStart, pageStart + pageSize);
+      if (!runs.length) {
+        box.innerHTML = `<p class="muted">No runs yet. Start one above.</p>`;
+        return;
+      }
+      box.innerHTML = `
+        <div class="actions" id="netvapt-batch" style="margin:0 0 0.6rem;align-items:center">
+          <button type="button" class="btn secondary small" id="netvapt-select-all">Select page</button>
+          <button type="button" class="btn danger small" id="netvapt-delete-selected" disabled>Delete selected</button>
+          <span class="muted" id="netvapt-selected-count"></span>
+          <button type="button" class="btn secondary small" id="netvapt-prev"${netRunsPage === 0 ? " disabled" : ""}>← Prev</button>
+          <span class="muted">Page ${netRunsPage + 1} / ${pageCount}</span>
+          <button type="button" class="btn secondary small" id="netvapt-next"${netRunsPage >= pageCount - 1 ? " disabled" : ""}>Next →</button>
+          <label class="muted" style="margin-left:auto">Show
+            <select id="netvapt-run-limit">${[5, 10, 25, 50].map((n) => `<option value="${n}"${n === netRunsLimit ? " selected" : ""}>${n}</option>`).join("")}</select>
+            · ${all.length} run(s)
+          </label>
+        </div>
+        <table class="table netvapt-table">
+        <thead><tr><th></th><th>Network</th><th>Interface</th><th>Status</th><th>Devices</th><th>Packets</th><th>Took</th><th>Started</th><th></th></tr></thead>
+        <tbody>${runs.map((r) => {
+          const target = netTargets(r.cidr);
+          return `<tr>
+          <td><input type="checkbox" class="net-run-check" data-run="${esc(r.id)}" data-status="${esc(r.status)}" aria-label="Select run ${esc(r.id)}" /></td>
+          <td><a href="#/m/netvapt/${esc(r.id)}" title="${esc(target.items.join(", "))}">${esc(target.label)}</a>${target.count > 1 ? ` <span class="badge count" title="${esc(target.items.join(", "))}">${target.count} targets</span>` : ``}</td>
+          <td class="mono">${esc(r.iface)}</td>
+          <td>${netStatusBadge(r.status)}${r.engine && r.engine !== "netprobe" ? ` <span class="badge">${esc(r.engine)}</span>` : ``}${r.profile && r.profile !== "probe" ? ` <span class="badge">${esc(r.profile)}</span>` : ``}${r.routed ? ` <span class="badge">routed</span>` : ``}</td>
+          <td title="${target.count > 1 ? `${r.host_count || 0} recorded of ${target.count} explicit targets` : ""}">${r.host_count || 0}${target.count > 1 ? ` / ${target.count}` : ""}${r.status === "done" && (r.host_count || 0) === 0 && r.engine && r.engine !== "netprobe" ? ` <span class="badge warn" title="The engine exited cleanly with zero hosts; check that the target network is current and reachable.">no hosts</span>` : ``}</td>
+          <td title="${r.engine && r.engine !== "netprobe" ? "External engines do not report packet counts" : ""}">${netPackets(r)}</td>
+          <td class="mono">${esc(netRunTook(r))}</td>
+          <td class="muted"><time datetime="${esc(r.created_at)}" title="${esc(r.created_at)}">${esc(fmtTime(r.created_at))}</time></td>
+          <td>${r.status === "queued" || r.status === "running" ? `<button class="btn ghost small" data-stop="${esc(r.id)}">Stop</button> ` : ``}<button class="btn ghost small" data-del="${esc(r.id)}">Delete</button></td>
+        </tr>`;
+        }).join("")}</tbody>
+      </table>`;
+
+      const countSelected = () => {
+        const picked = [...box.querySelectorAll(".net-run-check:checked")];
+        const counter = document.getElementById("netvapt-selected-count");
+        if (counter) counter.textContent = picked.length ? `${picked.length} selected` : "";
+        const batchBtn = document.getElementById("netvapt-delete-selected");
+        if (batchBtn) batchBtn.disabled = picked.length === 0;
+      };
+      box.querySelectorAll(".net-run-check").forEach((check) => {
+        check.addEventListener("change", countSelected);
+      });
+      document.getElementById("netvapt-select-all")?.addEventListener("click", () => {
+        const checks = [...box.querySelectorAll(".net-run-check")];
+        const target = !checks.every((check) => check.checked);
+        checks.forEach((check) => { check.checked = target; });
+        countSelected();
+      });
+      document.getElementById("netvapt-run-limit")?.addEventListener("change", (event) => {
+        netRunsLimit = Number(event.target.value) || 10;
+        netRunsPage = 0;
+        renderNetRuns();
+      });
+      document.getElementById("netvapt-prev")?.addEventListener("click", () => {
+        netRunsPage = Math.max(0, netRunsPage - 1);
+        renderNetRuns();
+      });
+      document.getElementById("netvapt-next")?.addEventListener("click", () => {
+        netRunsPage = Math.min(pageCount - 1, netRunsPage + 1);
+        renderNetRuns();
+      });
+
+      const deleteRuns = async (ids) => {
+        // Sequential, not parallel: a running run's delete kills the probe first,
+        // and hammering the same module with parallel kills serves nobody.
+        const failures = [];
+        for (const id of ids) {
+          try {
+            await api(`/api/m/netvapt/runs/${encodeURIComponent(id)}`, { method: "DELETE" });
+          } catch (err) {
+            failures.push(`${id.slice(0, 8)}: ${err.message}`);
+          }
+        }
+        if (failures.length) showToast(`Some runs could not be deleted — ${failures.join("; ")}`, "error");
+        renderNetRuns();
+      };
+
+      box.querySelectorAll("button[data-stop]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          try {
+            await api(`/api/m/netvapt/runs/${encodeURIComponent(btn.dataset.stop)}/stop`, { method: "POST" });
+            renderNetRuns();
+          } catch (err) {
+            btn.disabled = false;
+            showToast(err.message || String(err), "error");
+          }
+        });
+      });
+
+      box.querySelectorAll("button[data-del]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const ok = await uiConfirm("Delete this run?", "Removes the run and every device it recorded. A run still probing is stopped first.");
+          if (!ok) return;
+          await deleteRuns([btn.dataset.del]);
+        });
+      });
+
+      document.getElementById("netvapt-delete-selected")?.addEventListener("click", async () => {
+        const ids = [...box.querySelectorAll(".net-run-check:checked")].map((check) => check.dataset.run);
+        if (!ids.length) return;
+        const ok = await uiConfirm(`Delete ${ids.length} run(s)?`, "Removes each run and every device it recorded. Runs still probing are stopped first.");
+        if (!ok) return;
+        await deleteRuns(ids);
+      });
+    } catch (err) {
+      box.innerHTML = `<p class="empty">${esc(err.message)}</p>`;
+    }
+  }
+
+  async function renderEngagements() {
+    app.innerHTML = `<section class="netvapt"><p class="muted">Loading VAPT engagements…</p></section>`;
+    let engagements = [];
+    let runs = [];
+    try {
+      const [engRes, runRes] = await Promise.all([
+        api("/api/m/netvapt/engagements"),
+        api("/api/m/netvapt/runs?limit=200"),
+      ]);
+      engagements = arr(engRes?.engagements);
+      runs = arr(runRes?.runs);
+    } catch (err) {
+      app.innerHTML = `<section class="netvapt">
+        <p class="empty">${esc(err.message)}</p>
+        <a class="btn ghost" href="#/m/netvapt">Discovery runs</a></section>`;
+      return;
+    }
+
+    const active = engagements.filter((eng) => eng.status === "open").length;
+    const hypotheses = engagements.reduce((sum, eng) => sum + (eng.hypothesis_count || 0), 0);
+    const confirmed = engagements.reduce((sum, eng) => sum + (eng.finding_count || 0), 0);
+    const tokens = engagements.reduce((sum, eng) => sum + (eng.tokens_used || 0), 0);
+    const inputTokens = engagements.reduce((sum, eng) => sum + (eng.input_tokens || 0), 0);
+    const outputTokens = engagements.reduce((sum, eng) => sum + (eng.output_tokens || 0), 0);
+    const contextTokens = engagements.reduce((sum, eng) => sum + (eng.context_tokens || 0), 0);
+    const calls = engagements.reduce((sum, eng) => sum + (eng.assistant_calls || 0), 0);
+    const cacheHits = engagements.reduce((sum, eng) => sum + (eng.cache_hits || 0), 0);
+    const candidates = runs
+      .filter((run) => !run.engagement_id && run.status === "done" &&
+        (run.host_count || 0) > 0 && (run.profile || "probe") === "probe")
+      .slice(0, 8);
+
+    const engagementRows = engagements.map((eng) => `<tr>
+      <td><a href="#/m/netvapt/engagements/${esc(eng.id)}">${esc(eng.name)}</a></td>
+      <td class="mono netvapt-cidr" title="${esc(eng.cidr || "")}">${esc(eng.cidr || "—")}</td>
+      <td>${netStatusBadge(eng.status)}</td>
+      <td>${eng.hypothesis_count || 0}</td>
+      <td>${eng.finding_count || 0}</td>
+      <td class="muted netvapt-budget"><span>${eng.tokens_used || 0}/${eng.token_budget || 0}</span><span class="netvapt-budget-detail">in ${eng.input_tokens || 0} · out ${eng.output_tokens || 0} · ${eng.context_tokens || 0} ctx · ${eng.assistant_calls || 0} calls</span></td>
+      <td class="muted netvapt-when">${esc(fmtTime(eng.created_at))}</td>
+    </tr>`).join("");
+
+    const candidateRows = candidates.map((run) => `<tr>
+      <td class="mono">${esc(run.cidr)}</td>
+      <td>${esc(run.profile || "probe")} <span class="badge count">${esc(run.engine || "netprobe")}</span></td>
+      <td>${run.host_count || 0}</td>
+      <td class="muted">${esc(fmtTime(run.created_at))}</td>
+      <td><button type="button" class="btn small" data-create="${esc(run.id)}" data-cidr="${esc(run.cidr)}">Create engagement</button></td>
+    </tr>`).join("");
+
+    app.innerHTML = `
+      <section class="netvapt" id="vapt-home">
+        <header class="netvapt-head">
+          <div class="netvapt-title">
+            <h1>VAPT Assistant</h1>
+            <span class="badge">Network VAPT</span>
+          </div>
+          <p>Discovery → scope → advanced recon → hypotheses. Evidence is compiled locally; tokens are spent only when a model is enabled.</p>
+        </header>
+
+        <div class="stats">
+          <div class="stat-card"><div class="stat-num">${engagements.length}</div><div class="stat-label">engagements</div></div>
+          <div class="stat-card"><div class="stat-num${active ? " run" : ""}">${active}</div><div class="stat-label">active</div></div>
+          <div class="stat-card"><div class="stat-num">${hypotheses}</div><div class="stat-label">hypotheses</div></div>
+          <div class="stat-card"><div class="stat-num">${confirmed}</div><div class="stat-label">confirmed findings</div></div>
+        </div>
+        <p class="muted" style="margin:-6px 0 18px">${tokens} tokens used (in ${inputTokens} / out ${outputTokens}) · ${contextTokens} context compiled · ${calls} assistant call(s) · ${cacheHits} cache hit(s) across ${engagements.length} engagement(s). Rules mode spends 0 tokens.</p>
+
+        <ol class="vapt-steps">
+          <li><strong>1</strong> Discover devices</li>
+          <li><strong>2</strong> Set scope</li>
+          <li><strong>3</strong> Advanced recon</li>
+          <li><strong>4</strong> Review hypotheses</li>
+        </ol>
+
+        <div class="actions">
+          <a class="btn primary" href="#/m/netvapt">Start a discovery scan</a>
+          <span class="muted">Or create an engagement from a finished run below.</span>
+        </div>
+
+        <h2 class="netvapt-sub">Start from a discovery run</h2>
+        ${candidates.length ? `<table class="table netvapt-table">
+          <thead><tr><th>Network</th><th>Profile / engine</th><th>Devices</th><th>Finished</th><th></th></tr></thead>
+          <tbody>${candidateRows}</tbody></table>` : `<p class="muted">No unlinked completed runs with devices. <a href="#/m/netvapt">Run a discovery scan</a> first.</p>`}
+
+        <h2 class="netvapt-sub">Engagements (${engagements.length})</h2>
+        ${engagements.length ? `<table class="table netvapt-table engagements-table">
+          <thead><tr><th>Name</th><th>Network</th><th>Status</th><th>Hypotheses</th><th>Findings</th><th>Budget</th><th>Started</th></tr></thead>
+          <tbody>${engagementRows}</tbody></table>` : `<p class="muted">No engagements yet.</p>`}
+      </section>`;
+
+    document.querySelectorAll("[data-create]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        btn.textContent = "Creating…";
+        try {
+          const res = await api("/api/m/netvapt/engagements", {
+            method: "POST",
+            body: JSON.stringify({
+              run_id: btn.dataset.create,
+              name: btn.dataset.cidr,
+              authorization: LAB_AUTHORIZATION,
+            }),
+          });
+          location.hash = `#/m/netvapt/engagements/${res.id}`;
+        } catch (err) {
+          btn.disabled = false;
+          btn.textContent = "Create engagement";
+          showToast(err.message || String(err), "error");
+        }
+      });
+    });
+  }
+
+  async function renderEngagement(id, options = {}) {
+    if (engagementQueueTimer) {
+      clearTimeout(engagementQueueTimer);
+      engagementQueueTimer = null;
+    }
+    const { preserveScroll = false, focusHypothesis = "" } = options;
+    if (!preserveScroll) {
+      app.innerHTML = `<section class="netvapt"><p class="muted">Loading engagement…</p></section>`;
+    }
+    let data;
+    try {
+      data = await api(`/api/m/netvapt/engagements/${encodeURIComponent(id)}`);
+    } catch (err) {
+      app.innerHTML = `<section class="netvapt">
+        <p class="empty">${esc(err.message)}</p>
+        <a class="btn ghost" href="#/m/netvapt">All runs</a></section>`;
+      return;
+    }
+    const eng = data.engagement || {};
+    const hosts = arr(data.hosts);
+    const hypotheses = arr(data.hypotheses);
+    const runs = arr(data.runs);
+    const ledger = arr(data.assistant_runs);
+    const findings = arr(data.findings);
+    const checks = arr(data.checks);
+    const diff = data.diff || {};
+    const budget = data.budget || {};
+    const total = Number(budget.token_budget) || 20000;
+    const used = Number(budget.tokens_used) || 0;
+    const inputTokens = Number(budget.input_tokens) || 0;
+    const outputTokens = Number(budget.output_tokens) || 0;
+    const contextTokens = Number(budget.context_tokens) || 0;
+    const contextTotal = Number(budget.context_total) || 0;
+    const calls = Number(budget.calls) || 0;
+    const remaining = Number.isFinite(Number(budget.remaining)) ? Number(budget.remaining) : Math.max(0, total - used);
+    const cacheHits = Number(budget.cache_hits) || 0;
+    const pct = Math.min(100, Math.round((used / Math.max(1, total)) * 100));
+    const sevRank = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
+    const sevClass = { critical: "bad", high: "bad", medium: "warn", low: "ok", info: "count" };
+    const sorted = [...hypotheses].sort(
+      (a, b) => (sevRank[a.severity] ?? 9) - (sevRank[b.severity] ?? 9) ||
+        String(a.host).localeCompare(String(b.host)),
+    );
+    const sortedFindings = [...findings].sort(
+      (a, b) => (sevRank[a.severity] ?? 9) - (sevRank[b.severity] ?? 9),
+    );
+    const findingByHyp = new Map(findings.map((finding) => [finding.hypothesis_id, finding]));
+    const assessmentRows = hosts.map((host) => {
+      const hostHypotheses = hypotheses.filter((hypothesis) => hypothesis.host === host.ip);
+      const high = hostHypotheses.filter((hypothesis) => hypothesis.severity === "critical" || hypothesis.severity === "high").length;
+      const medium = hostHypotheses.filter((hypothesis) => hypothesis.severity === "medium").length;
+      const low = hostHypotheses.length - high - medium;
+      const hostFindings = findings.filter((finding) => finding.host === host.ip).length;
+      return `<tr>
+        <td><input type="checkbox" class="assess-host" value="${esc(host.ip)}" aria-label="Run checks for ${esc(host.ip)}" /></td>
+        <td class="mono">${esc(host.ip)} <span class="badge" data-assess-status="${esc(host.ip)}" hidden></span></td>
+        <td>${esc(host.device_type || "unknown")} <span class="badge count" title="Evidence strength for the device role">${esc(host.device_confidence || "low")}</span>${host.possible_honeypot ? ` <span class="badge bad" title="${esc(arr(host.signals).join(" · "))}">⚠</span>` : ""}</td>
+        <td>${host.firewall ? `<span class="badge warn">${esc(host.firewall)} (${host.filtered_ports || 0})</span>` : `<span class="muted">none</span>`}</td>
+        <td>${arr(host.services).length}</td>
+        <td>${high}</td>
+        <td>${medium}</td>
+        <td>${low}</td>
+        <td>${hostFindings}</td>
+        <td>${arr(host.risks).map((risk) => `<span class="badge warn">${esc(risk)}</span>`).join(" ") || "—"}</td>
+      </tr>`;
+    }).join("");
+    const auth = String(eng.authorization || "").trim();
+    // Lab mode: the operator runs this only on the test network, so the form no
+    // longer asks for a second authorization. The server guard remains, and this
+    // stamps a default on engagements created before the change.
+    const checksEnabled = true;
+
+    const identityBadge = (host) => {
+      const signals = arr(host.signals);
+      const identity = arr(host.identity);
+      const warning = host.possible_honeypot
+        ? ` <span class="badge bad" title="${esc(signals.join(" · ") || "contradictory evidence")}">⚠ possible honeypot</span>`
+        : "";
+      const facts = [...identity, ...signals];
+      const signalLine = facts.length
+        ? `<div class="muted netvapt-signals">${facts.map(esc).join(" · ")}</div>`
+        : "";
+      return `<div class="netvapt-identity"><span class="badge count" title="Role from names, vendor OUI, OS hint and services">${esc(host.device_type || "unknown")} · ${esc(host.device_confidence || "low")}</span>${warning}${signalLine}</div>`;
+    };
+    const hostRows = hosts.map((h) => `<tr class="${h.excluded ? "excluded" : ""}">
+      <td class="mono">${esc(h.ip)}${identityBadge(h)}</td>
+      <td>${esc(arr(h.names).join(", ") || "—")}${h.device_type === "mobile" ? ` <span class="badge warn">mobile</span>` : ""}</td>
+      <td>${esc(h.os || "—")}</td>
+      <td title="${esc(arr(h.services).map((s) => [s.port, s.service, s.product, s.version, s.extrainfo, arr(s.cpe).join(", "), s.tunnel, s.method].filter(Boolean).join(" ")).join("\n"))}">${arr(h.services).map((s) => `${s.port}${s.service ? `/${esc(s.service)}` : ""}${s.product ? ` · ${esc(s.product)}` : ""}${s.version ? ` ${esc(s.version)}` : ""}`).join(", ") || "—"}${arr(h.services).filter((s) => s.method !== "probed").length ? ` <span class="badge count" title="Service names from nmap's port table or an older run, not a probe">catalog ${arr(h.services).filter((s) => s.method !== "probed").length}</span>` : ""}</td>
+      <td>${h.firewall ? `<span class="badge warn" title="${h.filtered_ports} filtered port(s)">${esc(h.firewall)}</span> ` : ""}${arr(h.risks).map((r) => `<span class="badge warn">${esc(r)}</span>`).join(" ")}</td>
+      <td>${h.excluded ? `<span class="badge count">excluded</span>` : `<span class="badge ok">in scope</span>`}</td>
+      <td>${h.hypothesis_count || 0}</td>
+    </tr>`).join("");
+
+    const cardFor = (h) => {
+      const status = h.status || "proposed";
+      const finding = findingByHyp.get(h.id);
+      const findingBadge = finding
+        ? `<span class="badge bad">finding · ${esc(finding.severity)}</span>`
+        : "";
+      let parsed = {};
+      try { parsed = JSON.parse(h.check_result || "{}") || {}; } catch { parsed = {}; }
+      const checkStatus = h.check_status || "none";
+      const versionLead = h.check_class === "version";
+      const runnable = Boolean(h.check_id) && h.check_class === "safe";
+      const canRun = runnable && checksEnabled && checkStatus !== "running";
+      const runLabel = checkStatus === "running"
+        ? "Running…"
+        : checkStatus === "done" ? "Re-run safe check" : "Run safe check";
+      const runButton = runnable
+        ? `<button type="button" class="btn small" data-run="${esc(h.id)}"${canRun ? "" : " disabled"} title="${checksEnabled ? "Run the read-only check" : "Record authorization before running checks"}">${runLabel}</button>`
+        : "";
+      const verdict = parsed.verdict || "";
+      const detailBits = parsed.details && typeof parsed.details === "object"
+        ? Object.entries(parsed.details)
+          .filter(([, value]) => String(value || "").trim())
+          .map(([key, value]) => `<span class="badge count">${esc(key.replace(/_/g, " "))}: ${esc(value)}</span>`)
+          .join(" ")
+        : "";
+      const resultHtml = checkStatus === "done" && verdict
+        ? `<div class="vapt-check-result">
+            <span class="badge ${verdict === "confirmed" ? "bad" : verdict === "negative" ? "ok" : "count"}">${esc(verdict)}</span>
+            ${esc(parsed.summary || "")}
+            ${detailBits ? `<div class="vapt-check-details">${detailBits}</div>` : ""}
+            ${parsed.evidence ? `<details><summary>Evidence</summary><pre>${esc(parsed.evidence)}</pre></details>` : ""}
+          </div>`
+        : checkStatus === "error"
+          ? `<div class="vapt-check-result"><span class="badge bad">error</span> ${esc(parsed.error || "the check failed")}</div>`
+          : "";
+      const actions = status === "proposed"
+        ? `<button type="button" class="btn small" data-hyp="${esc(h.id)}" data-status="confirmed">Confirm</button>
+           <button type="button" class="btn secondary small" data-hyp="${esc(h.id)}" data-status="dismissed">Dismiss</button>`
+        : `<span class="badge ${status === "confirmed" ? "ok" : "count"}">${esc(status)}</span>
+           <button type="button" class="btn ghost small" data-hyp="${esc(h.id)}" data-status="proposed">Reopen</button>`;
+      return `<article class="vapt-hypothesis" data-status="${esc(status)}" data-hyp-card="${esc(h.id)}">
+        <header>
+          <span class="badge ${sevClass[h.severity] || "count"}">${esc(h.severity || "info")}</span>
+          <strong>${esc(h.claim)}</strong>
+          <span class="badge count">${esc(h.confidence || "medium")}</span>
+          ${runnable ? `<span class="badge count">safe</span>` : ""}
+          ${versionLead ? `<span class="badge warn">version lead</span>` : ""}
+          ${findingBadge}
+        </header>
+        <p class="muted">${esc(h.rationale)}</p>
+        <code>${esc(h.check_action)}</code>
+        ${resultHtml}
+        <div class="actions"><span class="badge count">${esc(h.host)}</span>${runButton}${actions}</div>
+      </article>`;
+    };
+
+    const hostByIp = new Map(hosts.map((host) => [host.ip, host]));
+    const hostGroups = new Map();
+    for (const hypothesis of sorted) {
+      const host = hypothesis.host || "unknown";
+      if (!hostGroups.has(host)) {
+        hostGroups.set(host, { host, items: [], ports: new Map() });
+      }
+      const hostGroup = hostGroups.get(host);
+      hostGroup.items.push(hypothesis);
+      const port = Number(hypothesis.port) || 0;
+      if (!hostGroup.ports.has(port)) {
+        hostGroup.ports.set(port, { port, items: [], services: new Set() });
+      }
+      const portGroup = hostGroup.ports.get(port);
+      portGroup.items.push(hypothesis);
+      if (hypothesis.service) portGroup.services.add(hypothesis.service);
+    }
+    const ipOrder = (ip) => String(ip).split(".").map((part) => Number(part) || 0);
+    const compareIp = (left, right) => {
+      const a = ipOrder(left);
+      const b = ipOrder(right);
+      for (let i = 0; i < 4; i += 1) {
+        if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) - (b[i] || 0);
+      }
+      return String(left).localeCompare(String(right));
+    };
+    const priorHosts = new Set([...app.querySelectorAll(".vapt-host-group")].map((el) => el.dataset.host));
+    const priorOpenHosts = new Set([...app.querySelectorAll(".vapt-host-group[open]")].map((el) => el.dataset.host));
+    const priorPorts = new Set([...app.querySelectorAll(".vapt-port-group")].map((el) => `${el.dataset.host}|${el.dataset.port}`));
+    const priorOpenPorts = new Set([...app.querySelectorAll(".vapt-port-group[open]")].map((el) => `${el.dataset.host}|${el.dataset.port}`));
+    const soleHost = hostGroups.size === 1;
+    const groupedCards = [...hostGroups.values()]
+      .sort((left, right) => compareIp(left.host, right.host))
+      .map((hostGroup) => {
+        const meta = hostByIp.get(hostGroup.host);
+        const checked = hostGroup.items.filter((h) => h.check_status === "done").length;
+        const names = arr(meta?.names).join(", ");
+        const focusHost = Boolean(focusHypothesis) && hostGroup.items.some((h) => h.id === focusHypothesis);
+        const hostOpen = focusHost || (priorHosts.has(hostGroup.host)
+          ? priorOpenHosts.has(hostGroup.host)
+          : soleHost);
+        const portCards = [...hostGroup.ports.values()]
+          .sort((left, right) => left.port - right.port)
+          .map((portGroup) => {
+            const key = `${hostGroup.host}|${portGroup.port}`;
+            const portChecked = portGroup.items.filter((h) => h.check_status === "done").length;
+            const services = [...portGroup.services].join(", ");
+            const focusPort = Boolean(focusHypothesis) && portGroup.items.some((h) => h.id === focusHypothesis);
+            const portOpen = focusPort || (priorPorts.has(key) ? priorOpenPorts.has(key) : true);
+            return `<details class="vapt-port-group" data-host="${esc(hostGroup.host)}" data-port="${esc(portGroup.port)}"${portOpen ? " open" : ""}>
+              <summary>
+                <strong>${portGroup.port ? `Port ${esc(portGroup.port)}` : "Host-level"}</strong>
+                ${services ? `<span class="badge count">${esc(services)}</span>` : ""}
+                <span class="muted">${portGroup.items.length} hypothesis${portGroup.items.length === 1 ? "" : "es"} · ${portChecked}/${portGroup.items.length} checked</span>
+              </summary>
+              ${portGroup.items.map(cardFor).join("")}
+            </details>`;
+          })
+          .join("");
+        return `<details class="vapt-host-group" data-host="${esc(hostGroup.host)}"${hostOpen ? " open" : ""}>
+          <summary>
+            <strong>${esc(hostGroup.host)}</strong>
+            ${names ? `<span class="badge count">${esc(names)}</span>` : ""}
+            ${meta?.device_type ? `<span class="badge">${esc(meta.device_type)}</span>` : ""}
+            <span class="muted">${hostGroup.items.length} hypothesis${hostGroup.items.length === 1 ? "" : "es"} · ${hostGroup.ports.size} port${hostGroup.ports.size === 1 ? "" : "s"} · ${checked}/${hostGroup.items.length} checked</span>
+          </summary>
+          ${portCards}
+        </details>`;
+      })
+      .join("");
+
+    const runLinks = runs.map((r) => `<a class="btn ghost small" href="#/m/netvapt/${esc(r.id)}">${esc(r.profile)} · ${esc(r.engine)} · ${esc(r.status)}</a>`).join(" ");
+    const ledgerRows = ledger.map((row) => `<tr>
+      <td>${esc(row.purpose || "analyze")}</td>
+      <td>${esc(row.model)}</td>
+      <td>${row.input_tokens || 0}</td>
+      <td>${row.output_tokens || 0}</td>
+      <td>${row.context_tokens || 0}</td>
+      <td>${row.cache_hits || 0}</td>
+      <td>${esc(row.note)}</td>
+      <td class="muted">${esc(fmtTime(row.created_at))}</td>
+    </tr>`).join("");
+    const findingCards = sortedFindings.map((finding) => {
+      const status = finding.status || "open";
+      return `<article class="vapt-finding" data-status="${esc(status)}">
+        <header>
+          <span class="badge ${sevClass[finding.severity] || "count"}">${esc(finding.severity)}</span>
+          <strong>${esc(finding.title)}</strong>
+          <span class="badge count">${esc(finding.host)}</span>
+          <span class="badge ${status === "resolved" ? "ok" : "bad"}">${esc(status)}</span>
+        </header>
+        <pre>${esc(finding.evidence)}</pre>
+        ${finding.remediation ? `<p class="muted">${esc(finding.remediation)}</p>` : ""}
+        <div class="actions">
+          <button type="button" class="btn small" data-retest="${esc(finding.id)}">Retest</button>
+          ${status === "open"
+            ? `<button type="button" class="btn secondary small" data-finding-status="${esc(finding.id)}" data-status="resolved">Resolve</button>`
+            : `<button type="button" class="btn ghost small" data-finding-status="${esc(finding.id)}" data-status="open">Reopen</button>`}
+        </div>
+      </article>`;
+    }).join("");
+    const checkRows = checks.map((check) => `<tr>
+      <td class="muted">${esc(fmtTime(check.started_at))}</td>
+      <td><code>${esc(check.action)}</code></td>
+      <td>${esc(check.status)}</td>
+      <td class="mono">${esc(check.host)}</td>
+      <td class="muted">${esc(check.command || check.error)}</td>
+    </tr>`).join("");
+    const diffChip = (text) => `<span class="tag">${esc(text)}</span>`;
+    const diffHtml = diff.available
+      ? `<p class="muted">Comparing <strong>${esc(diff.head.profile)}</strong> (${esc(fmtTime(diff.head.created_at))}) with <strong>${esc(diff.base.profile)}</strong> (${esc(fmtTime(diff.base.created_at))}).</p>
+        <div class="vapt-diff">
+          <div><strong>Hosts added (${arr(diff.hosts_added).length})</strong><div>${arr(diff.hosts_added).map(diffChip).join(" ") || "—"}</div></div>
+          <div><strong>Hosts removed (${arr(diff.hosts_removed).length})</strong><div>${arr(diff.hosts_removed).map(diffChip).join(" ") || "—"}</div></div>
+          <div><strong>Ports added (${arr(diff.ports_added).length})</strong><div>${arr(diff.ports_added).map((p) => diffChip(`${p.host}:${p.port}${p.service ? ` ${p.service}` : ""}`)).join(" ") || "—"}</div></div>
+          <div><strong>Ports removed (${arr(diff.ports_removed).length})</strong><div>${arr(diff.ports_removed).map((p) => diffChip(`${p.host}:${p.port}${p.service ? ` ${p.service}` : ""}`)).join(" ") || "—"}</div></div>
+        </div>`
+      : `<p class="muted">${esc(diff.note || "No comparison available yet.")}</p>`;
+
+    const previousScroll = window.scrollY;
+    const anchorCard = focusHypothesis
+      ? [...document.querySelectorAll("[data-hyp-card]")].find((el) => el.dataset.hypCard === focusHypothesis)
+      : null;
+    const anchorTop = anchorCard ? anchorCard.getBoundingClientRect().top : null;
+
+    const tabs = [
+      ["overview", "Overview", hosts.length],
+      ["findings", "Findings", findings.length],
+      ["assessment", "Assessment", hosts.length],
+      ["hypotheses", "Hypotheses", hypotheses.length],
+      ["activity", "Activity", checks.length + ledger.length],
+    ];
+    // A run that just finished names the card it touched; open that section so
+    // the scroll restore has something visible to land on.
+    const activeTab = focusHypothesis ? "hypotheses" : (engagementTabs.get(id) || "overview");
+    engagementTabs.set(id, activeTab);
+    const tabButtons = tabs
+      .map(([key, label, count]) => `<button type="button" class="vapt-tab${activeTab === key ? " active" : ""}" data-vapt-tab="${key}" role="tab" aria-selected="${activeTab === key}" aria-controls="vapt-panel-${key}">${label}<span class="badge count">${count}</span></button>`)
+      .join("");
+    const panelHidden = (key) => (activeTab === key ? "" : " hidden");
+
+    app.innerHTML = `
+      <section class="netvapt" id="vapt-engagement">
+        <p><a class="btn secondary" href="#/m/netvapt/engagements">← VAPT Assistant</a></p>
+        <header class="netvapt-head">
+          <div class="netvapt-title">
+            <h1>${esc(eng.name || id)}</h1>
+            <span class="badge">VAPT engagement</span>
+            ${netStatusBadge(eng.status)}
+          </div>
+          <p class="muted">${esc(eng.cidr || "")} · ${esc(eng.iface || "")} · ${runs.length} linked run(s) · authorization: ${esc(eng.authorization || "not recorded")} · opened ${esc(fmtTime(eng.created_at))}</p>
+        </header>
+
+        <div class="vapt-budget">
+          <div class="vapt-budget-top">
+            <span class="vapt-budget-amount"><strong>${fmtNum(used)}</strong> <span class="muted">of ${fmtNum(total)} tokens</span></span>
+            <span class="badge ${pct >= 90 ? "bad" : pct > 0 ? "count" : "ok"}">${pct}% used</span>
+            <span class="badge count">${esc(budget.mode || "rules")} mode</span>
+            <span class="muted">${fmtNum(remaining)} remaining</span>
+          </div>
+          ${used > 0 ? `<div class="progress vapt-budget-bar" role="progressbar" aria-label="Token budget used" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${used}"><i style="width:${pct}%"></i></div>` : ""}
+          <dl class="vapt-budget-stats">
+            <div><dt>Input</dt><dd>${fmtNum(inputTokens)}</dd></div>
+            <div><dt>Output</dt><dd>${fmtNum(outputTokens)}</dd></div>
+            <div><dt>Analyze runs</dt><dd title="Ledger entries for analyze passes; rules runs make no model call.">${fmtNum(calls)}</dd></div>
+            <div><dt>Template cache hits</dt><dd title="Reused local hypothesis templates, not model prompt-cache hits.">${fmtNum(cacheHits)}</dd></div>
+            <div><dt>Context compiled</dt><dd title="Freshly compiled now; sum across recorded analyze runs: ${fmtNum(contextTotal)}">${fmtNum(contextTokens)} est.</dd></div>
+          </dl>
+          ${used === 0 ? `<p class="vapt-budget-note">Rules mode compiles the evidence locally and makes no model calls, so the budget stays at 0. Enable a model to spend tokens.</p>` : ""}
+        </div>
+
+        <div class="actions">
+          <button type="button" class="btn" id="eng-refresh" title="Recompile hypotheses from the linked runs. This does not scan the network or execute checks.">Recompile hypotheses</button>
+          <span class="muted" id="eng-queue-status">Preparing safe checks…</span>
+          <button type="button" class="btn ghost small" id="eng-queue-stop" hidden>Stop after current</button>
+          <a class="btn secondary" href="/api/m/netvapt/engagements/${encodeURIComponent(id)}/report">Export report</a>
+          <a class="btn ghost small" href="/api/m/netvapt/engagements/${encodeURIComponent(id)}/summary">Export JSON summary</a>
+          <a class="btn ghost small" href="/api/m/netvapt/engagements/${encodeURIComponent(id)}/summary.csv">Export CSV</a>
+          ${runLinks}
+          <a class="btn ghost small" href="#/m/netvapt">Discovery runs</a>
+        </div>
+
+        <nav class="vapt-tabs" role="tablist" aria-label="Engagement sections">${tabButtons}</nav>
+
+        <div class="vapt-panel" id="vapt-panel-overview" data-vapt-panel="overview" role="tabpanel"${panelHidden("overview")}>
+          <h2 class="netvapt-sub">Devices (${hosts.length})</h2>
+          <p class="muted">Role comes from names, vendor OUI, OS hint and services. The confidence badge says how strong that evidence is; a ⚠ lists contradictions worth manual verification (possible honeypot or emulator).</p>
+          ${hosts.length ? `<table class="table netvapt-table">
+            <thead><tr><th>Address</th><th>Names</th><th>OS</th><th>Open services</th><th>Risks</th><th>Scope</th><th>Hypotheses</th></tr></thead>
+            <tbody>${hostRows}</tbody></table>` : `<p class="muted">No evidence linked yet. Open the discovery run and start an advanced recon into this engagement.</p>`}
+
+          <h2 class="netvapt-sub">Changes since previous run</h2>
+          ${diffHtml}
+        </div>
+
+        <div class="vapt-panel" id="vapt-panel-findings" data-vapt-panel="findings" role="tabpanel"${panelHidden("findings")}>
+          <h2 class="netvapt-sub">Findings (${findings.length})</h2>
+          ${findingCards || `<p class="muted">No confirmed findings yet. Run a safe check on a hypothesis.</p>`}
+        </div>
+
+        <div class="vapt-panel" id="vapt-panel-assessment" data-vapt-panel="assessment" role="tabpanel"${panelHidden("assessment")}>
+          <h2 class="netvapt-sub">Assessment <button type="button" class="btn ghost small" id="eng-select-hosts">Select all</button> <button type="button" class="btn ghost small" id="eng-retry-failed" disabled>Retry failed</button> <span class="muted" id="eng-selection-count">0 of ${hosts.length} selected</span></h2>
+          <p class="muted">Tick devices to run their unchecked safe checks automatically.</p>
+          <table class="table netvapt-table">
+            <thead><tr><th>Run</th><th>Device</th><th>Type</th><th>Firewall</th><th>Open</th><th>High+</th><th>Medium</th><th>Low/Info</th><th>Findings</th><th>Risks</th></tr></thead>
+            <tbody>${assessmentRows || `<tr><td colspan="10" class="muted">No devices yet.</td></tr>`}</tbody>
+          </table>
+        </div>
+
+        <div class="vapt-panel" id="vapt-panel-hypotheses" data-vapt-panel="hypotheses" role="tabpanel"${panelHidden("hypotheses")}>
+          <h2 class="netvapt-sub">Hypotheses (${hypotheses.length})</h2>
+          <p class="muted">Grouped by device; expand a device to see the hypotheses for each open port. “Recompile hypotheses” rebuilds these from linked run evidence; it does not rescan or run checks.</p>
+          ${groupedCards || `<p class="muted">No hypotheses yet. Recompile once the linked run has hosts.</p>`}
+        </div>
+
+        <div class="vapt-panel" id="vapt-panel-activity" data-vapt-panel="activity" role="tabpanel"${panelHidden("activity")}>
+          <details class="collapsible">
+            <summary>Check audit (${checks.length})</summary>
+            ${checkRows ? `<table class="table netvapt-table"><thead><tr><th>When</th><th>Action</th><th>Status</th><th>Host</th><th>Command / error</th></tr></thead><tbody>${checkRows}</tbody></table>` : `<p class="muted">No checks executed.</p>`}
+          </details>
+
+          <details class="collapsible">
+            <summary>Assistant context (${budget.context_tokens || 0} tokens compiled, no model call)</summary>
+            <pre class="vapt-context">${esc(JSON.stringify(data.digest || {}, null, 2))}</pre>
+          </details>
+
+          <h2 class="netvapt-sub">Assistant ledger</h2>
+          ${ledgerRows ? `<table class="table netvapt-table"><thead><tr><th>Purpose</th><th>Model</th><th>Input</th><th>Output</th><th>Context est.</th><th>Cache</th><th>Note</th><th>When</th></tr></thead><tbody>${ledgerRows}</tbody></table>` : `<p class="muted">No assistant runs yet.</p>`}
+        </div>
+      </section>`;
+
+    document.querySelectorAll("[data-vapt-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.dataset.vaptTab;
+        engagementTabs.set(id, key);
+        document.querySelectorAll("[data-vapt-tab]").forEach((other) => {
+          const on = other.dataset.vaptTab === key;
+          other.classList.toggle("active", on);
+          other.setAttribute("aria-selected", String(on));
+        });
+        document.querySelectorAll("[data-vapt-panel]").forEach((panel) => {
+          panel.hidden = panel.dataset.vaptPanel !== key;
+        });
+      });
+    });
+
+    if (preserveScroll) {
+      const restore = () => {
+        const card = focusHypothesis
+          ? [...app.querySelectorAll("[data-hyp-card]")].find((el) => el.dataset.hypCard === focusHypothesis)
+          : null;
+        if (card) {
+          for (let node = card.parentElement; node && node !== app; node = node.parentElement) {
+            if (node.tagName === "DETAILS") node.open = true;
+          }
+          if (anchorTop !== null) {
+            window.scrollBy({ top: card.getBoundingClientRect().top - anchorTop, behavior: "instant" });
+          } else {
+            card.scrollIntoView({ block: "center", behavior: "instant" });
+          }
+          card.querySelector("[data-run]")?.focus({ preventScroll: true });
+        } else {
+          window.scrollTo({ top: previousScroll, behavior: "instant" });
+        }
+      };
+      restore();
+      requestAnimationFrame(restore);
+    }
+
+    document.getElementById("eng-refresh")?.addEventListener("click", async (event) => {
+      const btn = event.currentTarget;
+      btn.disabled = true;
+      btn.textContent = "Analyzing…";
+      try {
+        const selected = [...document.querySelectorAll(".assess-host:checked")].map((box) => box.value);
+        await api(`/api/m/netvapt/engagements/${encodeURIComponent(id)}/analyze`, {
+          method: "POST",
+          body: JSON.stringify({ hosts: selected }),
+        });
+        renderEngagement(id, { preserveScroll: true });
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = "Recompiling…";
+        showToast(err.message || String(err), "error");
+      }
+    });
+
+    if (!auth) {
+      try {
+        await api(`/api/m/netvapt/engagements/${encodeURIComponent(id)}/authorization`, {
+          method: "POST",
+          body: JSON.stringify({ authorization: LAB_AUTHORIZATION }),
+        });
+      } catch {}
+    }
+
+    // The server owns the check queue. The page starts it for pending checks and
+    // only polls progress; individual run buttons remain for a deliberate retry.
+    const queueStatusEl = document.getElementById("eng-queue-status");
+    const queueStopBtn = document.getElementById("eng-queue-stop");
+    let selectedHosts = new Set();
+    let selectionTimer = null;
+    let queueWasRunning = false;
+    let queueRefreshed = false;
+    const pendingForSelected = () => hypotheses.filter(
+      (h) => h.check_class === "safe"
+        && h.check_id
+        && h.check_status === "none"
+        && selectedHosts.has(h.host),
+    );
+    const selectionCountEl = document.getElementById("eng-selection-count");
+    const retryFailedBtn = document.getElementById("eng-retry-failed");
+    function updateRetryButton() {
+      if (!retryFailedBtn) return;
+      const hasFailed = hypotheses.some(
+        (h) => h.check_status === "error" && selectedHosts.has(h.host),
+      );
+      retryFailedBtn.disabled = queueWasRunning || !selectedHosts.size || !hasFailed;
+    }
+    const refreshSelection = () => {
+      selectedHosts = new Set(
+        [...document.querySelectorAll(".assess-host:checked")].map((box) => box.value),
+      );
+      if (selectionCountEl) {
+        selectionCountEl.textContent = `${selectedHosts.size} of ${hosts.length} selected`;
+      }
+      const selectAllBtn = document.getElementById("eng-select-hosts");
+      if (selectAllBtn) {
+        const boxes = [...document.querySelectorAll(".assess-host")];
+        selectAllBtn.textContent = boxes.length > 0 && boxes.every((box) => box.checked)
+          ? "Clear selection"
+          : "Select all";
+      }
+      updateRetryButton();
+      if (queueWasRunning) return;
+      if (selectionTimer) clearTimeout(selectionTimer);
+      if (!selectedHosts.size) {
+        if (queueStatusEl) queueStatusEl.textContent = "Tick at least one device to run checks.";
+        return;
+      }
+      selectionTimer = setTimeout(pollQueue, 700);
+    };
+    document.querySelectorAll(".assess-host").forEach((box) => {
+      box.addEventListener("change", refreshSelection);
+    });
+    document.getElementById("eng-select-hosts")?.addEventListener("click", () => {
+      const boxes = [...document.querySelectorAll(".assess-host")];
+      const allChecked = boxes.length > 0 && boxes.every((box) => box.checked);
+      boxes.forEach((box) => { box.checked = !allChecked; });
+      refreshSelection();
+    });
+    retryFailedBtn?.addEventListener("click", async () => {
+      const selected = [...document.querySelectorAll(".assess-host:checked")].map((box) => box.value);
+      if (!selected.length) return;
+      retryFailedBtn.disabled = true;
+      if (queueStatusEl) queueStatusEl.textContent = `Retrying failed checks for ${selected.length} device(s)…`;
+      try {
+        await api(`/api/m/netvapt/engagements/${encodeURIComponent(id)}/checks/queue`, {
+          method: "POST",
+          body: JSON.stringify({ hosts: selected, retry_failed: true }),
+        });
+        queueWasRunning = true;
+        engagementQueueTimer = setTimeout(pollQueue, 600);
+      } catch (err) {
+        if (queueStatusEl) queueStatusEl.textContent = `Retry failed: ${err.message || String(err)}`;
+        updateRetryButton();
+      }
+    });
+
+    queueStopBtn?.addEventListener("click", async () => {
+      queueStopBtn.disabled = true;
+      try {
+        await api(`/api/m/netvapt/engagements/${encodeURIComponent(id)}/checks/queue/stop`, {
+          method: "POST",
+          body: "{}",
+        });
+        if (queueStatusEl) queueStatusEl.textContent = "Stopping after the current check…";
+      } catch (err) {
+        showToast(err.message || String(err), "error");
+      } finally {
+        queueStopBtn.disabled = false;
+      }
+    });
+
+    const pollQueue = async () => {
+      if (!document.getElementById("eng-queue-status")) return;
+      let status;
+      try {
+        status = await api(`/api/m/netvapt/engagements/${encodeURIComponent(id)}/checks/queue`);
+      } catch {
+        if (queueStatusEl) queueStatusEl.textContent = "Check queue unavailable; retrying…";
+        engagementQueueTimer = setTimeout(pollQueue, 3000);
+        return;
+      }
+      const total = Number(status.total) || 0;
+      const done = Number(status.done) || 0;
+      const failed = Number(status.failed) || 0;
+      const finished = done + failed;
+      if (queueStopBtn) queueStopBtn.hidden = !status.running;
+      const deviceStates = new Map((status.devices || []).map((device) => [device.host, device]));
+      document.querySelectorAll("[data-assess-status]").forEach((badge) => {
+        const device = deviceStates.get(badge.dataset.assessStatus);
+        if (!device) {
+          badge.hidden = true;
+          return;
+        }
+        badge.hidden = false;
+        badge.textContent = `${device.state} ${device.done + device.failed}/${device.total}`;
+        badge.className = `badge ${device.state === "failed" || device.state === "stopped" ? "bad" : device.state === "done" ? "ok" : device.state === "checking" ? "live" : "count"}`;
+      });
+      document.querySelectorAll(".assess-host").forEach((box) => {
+        box.disabled = status.running;
+      });
+      const refreshBtn = document.getElementById("eng-refresh");
+      const selectAllBtn = document.getElementById("eng-select-hosts");
+      if (refreshBtn) refreshBtn.disabled = status.running;
+      if (selectAllBtn) selectAllBtn.disabled = status.running;
+      if (retryFailedBtn) retryFailedBtn.disabled = status.running || queueWasRunning;
+      if (!status.running && !queueWasRunning) updateRetryButton();
+      document.querySelectorAll("[data-run]").forEach((button) => {
+        button.disabled = status.running;
+      });
+      if (status.running) {
+        queueWasRunning = true;
+        if (queueStatusEl) {
+          queueStatusEl.textContent = `Safe checks ${finished}/${total}${status.current ? ` · ${status.current}` : ""}${status.stop_requested ? " · stopping" : ""}`;
+        }
+        engagementQueueTimer = setTimeout(pollQueue, 2000);
+        return;
+      }
+      if (queueWasRunning && !queueRefreshed) {
+        queueRefreshed = true;
+        if (queueStatusEl) {
+          queueStatusEl.textContent = `Safe checks complete: ${done} done${failed ? `, ${failed} failed` : ""}.`;
+        }
+        renderEngagement(id, { preserveScroll: true });
+        return;
+      }
+      if (!selectedHosts.size) {
+        if (queueStatusEl) queueStatusEl.textContent = "Tick at least one device to run checks.";
+        return;
+      }
+      const pending = pendingForSelected();
+      const canStart = pending.length > 0
+        && !status.stop_requested
+        && (total === 0 || finished >= total);
+      if (canStart) {
+        if (queueStatusEl) queueStatusEl.textContent = `Starting ${pending.length} safe check${pending.length === 1 ? "" : "s"} for ${selectedHosts.size} device(s)…`;
+        try {
+          await api(`/api/m/netvapt/engagements/${encodeURIComponent(id)}/checks/queue`, {
+            method: "POST",
+            body: JSON.stringify({ hosts: [...selectedHosts] }),
+          });
+          queueWasRunning = true;
+        } catch (err) {
+          if (queueStatusEl) queueStatusEl.textContent = `Check queue: ${err.message || String(err)}`;
+          return;
+        }
+        engagementQueueTimer = setTimeout(pollQueue, 1000);
+        return;
+      }
+      if (queueStatusEl) {
+        queueStatusEl.textContent = pending.length === 0
+          ? "Selected devices have no unchecked safe checks."
+          : `Safe checks: ${done} done${failed ? `, ${failed} failed` : ""}${status.stop_requested ? " · stopped" : ""}.`;
+      }
+    };
+    pollQueue();
+
+    document.querySelectorAll("[data-run]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        btn.textContent = "Running…";
+        try {
+          await api(`/api/m/netvapt/engagements/${encodeURIComponent(id)}/hypotheses/${encodeURIComponent(btn.dataset.run)}/run`, {
+            method: "POST",
+            body: "{}",
+          });
+          renderEngagement(id, { preserveScroll: true, focusHypothesis: btn.dataset.run });
+        } catch (err) {
+          btn.disabled = false;
+          btn.textContent = "Run safe check";
+          showToast(err.message || String(err), "error");
+        }
+      });
+    });
+
+    document.querySelectorAll("[data-retest]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        btn.textContent = "Retesting…";
+        try {
+          await api(`/api/m/netvapt/engagements/${encodeURIComponent(id)}/findings/${encodeURIComponent(btn.dataset.retest)}/retest`, {
+            method: "POST",
+            body: "{}",
+          });
+          renderEngagement(id, { preserveScroll: true });
+        } catch (err) {
+          btn.disabled = false;
+          btn.textContent = "Retest";
+          showToast(err.message || String(err), "error");
+        }
+      });
+    });
+
+    document.querySelectorAll("[data-finding-status]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try {
+          await api(`/api/m/netvapt/engagements/${encodeURIComponent(id)}/findings/${encodeURIComponent(btn.dataset.findingStatus)}/status`, {
+            method: "POST",
+            body: JSON.stringify({ status: btn.dataset.status }),
+          });
+          renderEngagement(id, { preserveScroll: true });
+        } catch (err) {
+          btn.disabled = false;
+          showToast(err.message || String(err), "error");
+        }
+      });
+    });
+
+    document.querySelectorAll("[data-hyp]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try {
+          await api(`/api/m/netvapt/engagements/${encodeURIComponent(id)}/hypotheses/${encodeURIComponent(btn.dataset.hyp)}`, {
+            method: "POST",
+            body: JSON.stringify({ status: btn.dataset.status }),
+          });
+          renderEngagement(id, { preserveScroll: true });
+        } catch (err) {
+          btn.disabled = false;
+          showToast(err.message || String(err), "error");
+        }
+      });
+    });
+  }
+
+  async function renderNetRun(id) {
+    app.innerHTML = `<section class="netvapt" id="netvapt-run"><p class="muted">Loading run…</p></section>`;
+    const paint = async () => {
+      if (!location.hash.startsWith(`#/m/netvapt/${id}`)) return;
+      let data;
+      try {
+        data = await api(`/api/m/netvapt/runs/${encodeURIComponent(id)}`);
+      } catch (err) {
+        app.innerHTML = `<section class="netvapt">
+          <p class="empty">${esc(err.message)}</p>
+          <a class="btn ghost" href="#/m/netvapt">All runs</a></section>`;
+        return;
+      }
+      const run = data.run || {};
+      const targets = netTargets(run.cidr);
+      const hosts = arr(data.hosts);
+      const profiles = await ensureProfiles();
+      const inScope = hosts.filter((h) => !h.excluded).length;
+      const excluded = hosts.length - inScope;
+      const risky = hosts.reduce((count, h) => count + netRisks(h).length, 0);
+      const rows = hosts.map((h) => {
+        const ports = arr(h.ports)
+          .map((p) => `${p.port}/${esc(p.state)}${p.service ? ` · ${esc(p.service)}` : ""}${p.product ? ` · ${esc(p.product)}` : ""}${p.version ? ` ${esc(p.version)}` : ""}`)
+          .join(", ") || "—";
+        const portsTitle = arr(h.ports)
+          .map((p) => [p.port, p.state, p.service, p.product, p.version, p.extrainfo, arr(p.cpe).join(", "), p.tunnel, p.method].filter(Boolean).join(" "))
+          .join("\n");
+        const risks = netRisks(h);
+        const riskHtml = risks.length
+          ? `<div class="net-risks">${risks.map(([label, level]) => `<span class="badge ${level}">${esc(label)}</span>`).join("")}</div>`
+          : "";
+        return `<tr class="${h.excluded ? "excluded" : ""}">
+        <td class="net-select-col"><input type="checkbox" class="net-host-check" value="${esc(h.ip)}"${h.excluded ? " disabled" : ""} aria-label="Select ${esc(h.ip)}" /></td>
+        <td class="net-scope-col"><input type="checkbox" class="net-host-scope" data-ip="${esc(h.ip)}"${h.excluded ? "" : " checked"} aria-label="In scope: ${esc(h.ip)}" title="In scope — uncheck to exclude this device from the assessment" /></td>
+        <td class="mono">${esc(h.ip)}</td>
+        <td class="mono">${esc(h.mac || "—")}</td>
+        <td>${esc(h.vendor || "—")}</td>
+        <td>${esc(arr(h.hostnames).join(", ") || "—")}</td>
+        <td>${esc(h.os_hint || "—")}</td>
+        <td title="${esc(portsTitle)}">${ports}${riskHtml}</td>
+        <td class="muted">${esc(arr(h.sources).join(", "))}</td>
+      </tr>`;
+      }).join("");
+      const terminal = run.status !== "queued" && run.status !== "running";
+      const emptyExternal = terminal && hosts.length === 0 && run.engine && run.engine !== "netprobe";
+      const recorded = hosts.length || run.host_count || 0;
+      const deviceSummary = targets.count > 1
+        ? `${recorded} of ${targets.count} targets`
+        : `${recorded} devices`;
+      const deepProfile = (run.profile || "probe") === "probe" ? "web" : run.profile;
+      const selectionBar = hosts.length && terminal ? `<div class="net-select-bar" id="net-select-bar">
+        <span class="muted" id="net-select-count">0 selected</span>
+        <span class="muted">${inScope} in scope · ${excluded} excluded${risky ? ` · ${risky} signal(s)` : ""}</span>
+        <button type="button" class="btn secondary small" id="net-select-inscope">Select in-scope</button>
+        <button type="button" class="btn secondary small" id="net-exclude-selected" disabled>Exclude selected</button>
+        <select id="net-deep-engine" title="Engine for the deep scan of the selected hosts.">
+          <option value="netprobe"${(run.engine || "netprobe") === "netprobe" ? " selected" : ""}>Built-in</option>
+          <option value="nmap"${run.engine === "nmap" ? " selected" : ""}>nmap</option>
+          <option value="rustscan"${run.engine === "rustscan" ? " selected" : ""}>RustScan</option>
+          <option value="naabu"${run.engine === "naabu" ? " selected" : ""}>Naabu</option>
+        </select>
+        <select id="net-deep-profile" title="Port profile for the deep scan.">${profileOptions(profiles, deepProfile)}</select>
+        <button type="button" class="btn" id="net-deep-scan" disabled>Scan selected</button>
+        <button type="button" class="btn" id="net-advanced"${inScope ? "" : " disabled"} title="Advanced recon on the checked hosts, or on every in-scope host when nothing is checked: top-1000 TCP + full service/version detection. This is the information-gathering pass.">Advanced recon</button>
+      </div>` : ``;
+
+      app.innerHTML = `
+        <section class="netvapt" id="netvapt-run">
+          <p><a class="btn secondary" href="#/m/netvapt">← Discovery runs</a></p>
+          <header class="netvapt-head">
+            <div class="netvapt-title">
+              <h1 title="${esc(targets.items.join(", "))}">${esc(targets.label || id)}</h1>
+              ${targets.count > 1 ? `<span class="badge count">${targets.count} targets</span>` : ``}
+              ${netStatusBadge(run.status)}
+              ${run.engine && run.engine !== "netprobe" ? `<span class="badge">${esc(run.engine)}</span>` : ``}
+              ${run.profile && run.profile !== "probe" ? `<span class="badge">${esc(run.profile)}</span>` : ``}
+              ${run.routed ? `<span class="badge">routed</span>` : ``}
+            </div>
+            <p class="muted">${esc(run.iface || "")} · ${deviceSummary} · ${inScope} in scope${excluded ? `, ${excluded} excluded` : ""}${risky ? ` · ${risky} high-signal service(s)` : ""} · ${run.engine && run.engine !== "netprobe" ? "" : `${run.packets_sent || 0} packets · `}${esc(netRunTook(run))}${run.duration_ms > 0 ? " probe time" : ""}${run.created_at ? ` · started ${esc(fmtTime(run.created_at))}` : ""}</p>
+            ${targets.count > 2 ? `<details class="collapsible"><summary>Targets (${targets.count})</summary><p class="mono">${esc(targets.items.join(", "))}</p></details>` : ``}
+            ${run.error ? `<p class="netvapt-error">${esc(run.error)}</p>` : ``}
+            ${emptyExternal ? `<p class="vapt-warn">${esc(run.engine)} exited cleanly but found no hosts on ${esc(run.cidr)}. A reachable network with every probed port closed looks the same as an unreachable one; confirm this is the current network, then edit the target below and scan again.</p>` : ``}
+          </header>
+          ${run.routed && hosts.length && hosts.every((h) => !h.mac) ? `<p class="muted">Routed mode probes through the gateway: MAC and vendor come from the host's ARP cache, names from NBNS and the Windows resolver. Passive ARP and broadcast-only mDNS remain on-link only.</p>` : ``}
+          ${selectionBar}
+          ${hosts.length ? `<table class="table netvapt-table">
+            <thead><tr><th class="net-select-col"><input type="checkbox" id="net-select-all" aria-label="Select all in-scope hosts" /></th><th class="net-scope-col">In scope</th><th>Address</th><th>MAC</th><th>Vendor</th><th>Names</th><th>OS hint</th><th>Ports / services</th><th>Evidence</th></tr></thead>
+            <tbody>${rows}</tbody></table>`
+            : `<p class="muted">No devices recorded${run.status === "running" ? " yet — the run is still listening." : "."}</p>`}
+          <p>
+            ${run.status === "queued" || run.status === "running" ? `<button type="button" class="btn danger" id="net-stop">Stop</button> ` : ``}
+            ${run.status !== "queued" && run.status !== "running" ? `<input id="net-again-cidr" type="text" value="${esc(run.cidr)}" aria-label="Network(s) for the re-run" title="Network(s) for the re-run — edit when the old target is no longer the current network." autocomplete="off" spellcheck="false" style="max-width:18rem" /> <select id="net-again-engine" title="Engine for the re-run. It starts on the engine this run used; change it to try another scanner." style="max-width:12rem">
+              <option value="netprobe"${(run.engine || "netprobe") === "netprobe" ? " selected" : ""}>Built-in (netprobe)</option>
+              <option value="nmap"${run.engine === "nmap" ? " selected" : ""}>nmap</option>
+              <option value="rustscan"${run.engine === "rustscan" ? " selected" : ""}>RustScan</option>
+              <option value="naabu"${run.engine === "naabu" ? " selected" : ""}>Naabu</option>
+            </select> <select id="net-again-profile" title="Profile for the re-run: the port strategy, from the server's catalog." style="max-width:16rem">${profileOptions(profiles, run.profile || "probe")}</select> <button type="button" class="btn" id="net-again">Scan again</button> ` : ``}
+            ${run.engagement_id
+              ? `<a class="btn secondary" href="#/m/netvapt/engagements/${esc(run.engagement_id)}">VAPT engagement</a> `
+              : (hosts.length && terminal ? `<button type="button" class="btn" id="net-engagement">Create VAPT engagement</button> ` : ``)}
+            <a class="btn ghost" href="#/m/netvapt">All runs</a>
+          </p>
+        </section>`;
+
+      document.getElementById("net-stop")?.addEventListener("click", async () => {
+        const btn = document.getElementById("net-stop");
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = "Stopping…";
+        }
+        try {
+          await api(`/api/m/netvapt/runs/${encodeURIComponent(id)}/stop`, { method: "POST" });
+          paint();
+        } catch (err) {
+          showToast(err.message || String(err), "error");
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = "Stop";
+          }
+        }
+      });
+
+      const hostChecks = [...document.querySelectorAll(".net-host-check")];
+      const inScopeChecks = hostChecks.filter((box) => !box.disabled);
+      const scopeBoxes = [...document.querySelectorAll(".net-host-scope")];
+      const countEl = document.getElementById("net-select-count");
+      const deepBtn = document.getElementById("net-deep-scan");
+      const selectAll = document.getElementById("net-select-all");
+      const excludeBtn = document.getElementById("net-exclude-selected");
+      const refreshSelection = () => {
+        const chosen = hostChecks.filter((box) => box.checked).length;
+        if (countEl) countEl.textContent = `${chosen} of ${inScopeChecks.length} in-scope selected`;
+        if (deepBtn) {
+          deepBtn.disabled = chosen === 0;
+          deepBtn.textContent = chosen ? `Scan selected (${chosen})` : "Scan selected";
+        }
+        if (excludeBtn) excludeBtn.disabled = chosen === 0;
+        if (selectAll) {
+          selectAll.checked = inScopeChecks.length > 0 && inScopeChecks.every((box) => box.checked);
+        }
+      };
+      hostChecks.forEach((box) => box.addEventListener("change", refreshSelection));
+      selectAll?.addEventListener("change", () => {
+        inScopeChecks.forEach((box) => { box.checked = selectAll.checked; });
+        refreshSelection();
+      });
+      document.getElementById("net-select-inscope")?.addEventListener("click", () => {
+        inScopeChecks.forEach((box) => { box.checked = true; });
+        refreshSelection();
+      });
+      excludeBtn?.addEventListener("click", async () => {
+        const ips = hostChecks.filter((box) => box.checked).map((box) => box.value);
+        if (!ips.length) return;
+        excludeBtn.disabled = true;
+        try {
+          await api(`/api/m/netvapt/runs/${encodeURIComponent(id)}/exclude`, {
+            method: "POST",
+            body: JSON.stringify({ ips, excluded: true }),
+          });
+          paint();
+        } catch (err) {
+          excludeBtn.disabled = false;
+          showToast(err.message || String(err), "error");
+        }
+      });
+      scopeBoxes.forEach((box) => box.addEventListener("change", async () => {
+        box.disabled = true;
+        try {
+          await api(`/api/m/netvapt/runs/${encodeURIComponent(id)}/exclude`, {
+            method: "POST",
+            body: JSON.stringify({ ips: [box.dataset.ip], excluded: !box.checked }),
+          });
+          paint();
+        } catch (err) {
+          box.checked = !box.checked;
+          box.disabled = false;
+          showToast(err.message || String(err), "error");
+        }
+      }));
+      refreshSelection();
+
+      // One deep-scan path for both the manual profile and the one-click advanced
+      // recon: the selected hosts, or all in-scope for advanced, become /32 targets.
+      const startDeep = async ({ ips, engine, profile, button, engagementId }) => {
+        if (!ips.length) {
+          showToast("Select at least one in-scope host.", "error");
+          return;
+        }
+        let chosenEngine = engine || document.getElementById("net-deep-engine")?.value || "nmap";
+        const chosenProfile = profile || document.getElementById("net-deep-profile")?.value || "web";
+        const meta = (state.profiles || []).find((entry) => entry.id === chosenProfile);
+        const externalOnly = meta
+          ? !!meta.external_only
+          : chosenProfile === "full" || chosenProfile === "top1000" || chosenProfile === "advanced";
+        // The helper takes one CIDR; selected hosts are several /32s.
+        if ((externalOnly || ips.length > 1) && chosenEngine === "netprobe") {
+          chosenEngine = "nmap";
+          const engineEl = document.getElementById("net-deep-engine");
+          if (engineEl) engineEl.value = "nmap";
+        }
+        if (button) button.disabled = true;
+        try {
+          const res = await api("/api/m/netvapt/runs", {
+            method: "POST",
+            body: JSON.stringify({
+              cidr: ips.join(","),
+              iface: run.iface,
+              routed: !!run.routed,
+              engine: chosenEngine,
+              profile: chosenProfile,
+              service_detection: true,
+              engagement_id: engagementId || run.engagement_id || "",
+            }),
+          });
+          location.hash = `#/m/netvapt/${res.id}`;
+        } catch (err) {
+          if (button) button.disabled = false;
+          showToast(err.message || String(err), "error");
+        }
+      };
+
+      deepBtn?.addEventListener("click", () => {
+        startDeep({
+          ips: hostChecks
+            .filter((box) => box.checked && !box.disabled)
+            .map((box) => box.value),
+          button: deepBtn,
+        });
+      });
+
+      document.getElementById("net-advanced")?.addEventListener("click", async () => {
+        const button = document.getElementById("net-advanced");
+        const selected = hostChecks
+          .filter((box) => box.checked && !box.disabled)
+          .map((box) => box.value);
+        const ips = selected.length ? selected : inScopeChecks.map((box) => box.value);
+        if (!ips.length) {
+          showToast("Select at least one in-scope host.", "error");
+          return;
+        }
+        // One click: create the engagement if this discovery run has none, then run
+        // the advanced profile into it. The engagement page collects the evidence.
+        let engagementId = run.engagement_id || "";
+        if (!engagementId) {
+          if (button) button.disabled = true;
+          try {
+            const created = await api("/api/m/netvapt/engagements", {
+              method: "POST",
+              body: JSON.stringify({
+                run_id: id,
+                name: run.cidr || id,
+                authorization: LAB_AUTHORIZATION,
+              }),
+            });
+            engagementId = created.id;
+            run.engagement_id = engagementId;
+          } catch (err) {
+            if (button) button.disabled = false;
+            showToast(err.message || String(err), "error");
+            return;
+          }
+        }
+        startDeep({
+          ips,
+          engine: "nmap",
+          profile: "advanced",
+          engagementId,
+          button,
+        });
+      });
+
+      document.getElementById("net-engagement")?.addEventListener("click", async () => {
+        const btn = document.getElementById("net-engagement");
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = "Creating…";
+        }
+        try {
+          const res = await api("/api/m/netvapt/engagements", {
+            method: "POST",
+            body: JSON.stringify({
+              run_id: id,
+              name: run.cidr || id,
+              authorization: LAB_AUTHORIZATION,
+            }),
+          });
+          location.hash = `#/m/netvapt/engagements/${res.id}`;
+        } catch (err) {
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = "Create VAPT engagement";
+          }
+          showToast(err.message || String(err), "error");
+        }
+      });
+
+      document.getElementById("net-again")?.addEventListener("click", async () => {
+        const btn = document.getElementById("net-again");
+        if (btn) btn.disabled = true;
+        try {
+          // The target is editable: a network change makes the old CIDR stale,
+          // and the engine would otherwise exit cleanly with zero hosts.
+          const cidrInput = document.getElementById("net-again-cidr");
+          const targets = String(cidrInput?.value || run.cidr || "")
+            .split(/[\s,]+/)
+            .filter(Boolean);
+          if (!targets.length) {
+            if (btn) btn.disabled = false;
+            showToast("Enter at least one network or IP address.", "error");
+            return;
+          }
+          const engineSel = document.getElementById("net-again-engine");
+          const profileSel = document.getElementById("net-again-profile");
+          let againEngine = engineSel?.value || run.engine || "netprobe";
+          if (targets.length > 1 && againEngine === "netprobe") {
+            if (btn) btn.disabled = false;
+            showToast("Multiple targets need nmap, RustScan or Naabu — switch the engine.", "error");
+            return;
+          }
+          const againProfile = profileSel?.value || run.profile || "probe";
+          const againMeta = (state.profiles || []).find((entry) => entry.id === againProfile);
+          const againExternalOnly = againMeta
+            ? !!againMeta.external_only
+            : againProfile === "full" || againProfile === "top1000";
+          if (againExternalOnly && againEngine === "netprobe") {
+            againEngine = "nmap";
+            if (engineSel) engineSel.value = "nmap";
+          }
+          const res = await api("/api/m/netvapt/runs", {
+            method: "POST",
+            body: JSON.stringify({
+              cidr: targets.join(","),
+              iface: run.iface,
+              routed: !!run.routed,
+              engine: againEngine,
+              profile: againProfile,
+            }),
+          });
+          location.hash = `#/m/netvapt/${res.id}`;
+        } catch (err) {
+          if (btn) btn.disabled = false;
+          showToast(err.message || String(err), "error");
+        }
+      });
+
+      if (run.status === "queued" || run.status === "running") setTimeout(paint, 1500);
+    };
+    paint();
   }
 
   function renderHome() {
@@ -428,6 +2268,7 @@
               <label title="The crawl stage runs straight after live probing. Uncheck to stop after live and start the crawl by hand."><input type="checkbox" name="auto_crawl" value="1" checked /> auto-crawl after the live check</label>
               <label title="After passive sources, resolve ~400 common subdomain words via DNS — plus every label in the domain itself (e.g. scanning 'kavayahcybersecurity.in' also tries kavayahcybersecurity.kavayahcybersecurity.in). Finds hosts that no passive source listed. Off by default — active DNS probing is an explicit decision."><input type="checkbox" name="brute" value="1" /> DNS brute-force (+ self-words)</label>
               <label title="Removes the enumeration's per-source timeout, the nuclei target cap and the nuclei stage timeout. Can run for a long time. The URI crawl is always unlimited — it has one mode."><input type="checkbox" name="unlimited" value="1" /> unlimited nuclei + enumeration</label>
+              <label title="Run the nuclei vulnerability pass after the crawl. Uncheck to stop at crawl results — found URLs, parameters and secrets are unaffected."><input type="checkbox" name="run_nuclei" value="1" checked /> run nuclei after the crawl</label>
               <label title="Fetch paths robots.txt disallows. Only for a target you are authorised to test — it changes nothing else, and sitemap entries are still read."><input type="checkbox" name="ignore_robots" value="1" /> ignore robots.txt</label>
               <label title="Fetch the cross-host scripts pages reference (CDNs, analytics, vendor bundles) and analyse them for routes, params and secrets. Off by default: it sends requests to hosts outside your target's scope, and those hosts show as out of scope."><input type="checkbox" name="fetch_external_scripts" value="1" /> fetch third-party scripts</label>
               <label title="After route verification, replay each verified route with the scan's auth config and unauthenticated; identical 2xx answers are flagged potential_bac. Off by default — an explicit decision for a target you are authorised to test."><input type="checkbox" name="auth_diff" value="1" id="auth-diff-toggle" /> auth-diff replay</label>
@@ -475,10 +2316,6 @@
                 </label>
                 <label title="Widen the port sweep beyond the built-in set and use a bigger sweep budget."><input type="checkbox" name="deep" value="1" /> deep port sweep</label>
               </div>
-            </details>
-            <details class="collapsible">
-              <summary>Source Selection</summary>
-              <div class="toggles" id="source-checkboxes"></div>
             </details>
             <details class="collapsible">
               <summary>Authentication</summary>
@@ -623,53 +2460,23 @@
     }
   }
 
+  // The source/tool picker is deliberately gone: a scan runs every available
+  // passive source and every installed tool. This fetch only caches the catalog
+  // for the start request, so the operator never has to choose.
   async function loadSources() {
     try {
       const payload = await api("/api/tools");
       const registry = Array.isArray(payload) ? payload : payload.registry || [];
       const passive = Array.isArray(payload) ? [] : payload.passive || [];
       const kali = Array.isArray(payload) ? [] : payload.kali || [];
-      const recommended = Array.isArray(payload) ? {} : payload.recommended || {};
-      const reliability = Array.isArray(payload) ? {} : payload.reliability || {};
-      const recPassive = recommended.passive || [];
-      const recTools = recommended.tools || [];
-      const panel = document.getElementById("source-checkboxes");
-      if (!panel) return;
-      // A source that failed every recent run is not pre-checked, and says so.
-      // The default set is the recommended one; everything else stays one
-      // click away.
-      const alwaysFailing = (name) => {
-        const r = reliability[name];
-        return !!(r && r.runs > 0 && r.failed === r.runs);
-      };
-      const relNote = (name) => {
-        const r = reliability[name];
-        if (!r || !r.runs) return "";
-        const bad = r.failed === r.runs;
-        return ` <span class="${bad ? "err" : "muted"}">${r.failed}/${r.runs} recent runs failed</span>`;
-      };
-      const recommendedOn = (name) => recPassive.includes(name) || recTools.includes(name);
-      let html = "";
-      if (passive.length) {
-        html += `<div class="group-head">passive sources (built-in)</div>`;
-        html += passive.map((name) => `
-          <label><input type="checkbox" name="sources" value="${esc(name)}" ${recommendedOn(name) && !alwaysFailing(name) ? "checked" : ""} /> ${esc(name)} <span class="ok">built-in</span>${relNote(name)}</label>
-        `).join("");
-      }
-      if (registry.length) {
-        html += `<div class="group-head">external tools</div>`;
-        html += registry.map((t) => `
-          <label><input type="checkbox" name="tools" value="${esc(t.name)}" ${recommendedOn(t.name) && t.available && !alwaysFailing(t.name) ? "checked" : ""} /> ${esc(t.name)} ${t.available ? `<span class="ok">ok</span>` : `<span class="err">missing</span>`}${relNote(t.name)}</label>
-        `).join("");
-      }
-      if (kali.length) {
-        html += `<div class="group-head">kali tools</div>`;
-        html += kali.map((t) => `
-          <label><input type="checkbox" name="tools" value="${esc(t.name)}" ${recommendedOn(t.name) && t.available && !alwaysFailing(t.name) ? "checked" : ""} /> ${esc(t.name)} ${t.available ? `<span class="ok">ok</span>` : `<span class="err">missing</span>`}${relNote(t.name)}</label>
-        `).join("");
-      }
-      panel.innerHTML = html;
-    } catch (_) { /* ignore */ }
+      const names = (list) => list.map((entry) => (typeof entry === "string" ? entry : entry?.name)).filter(Boolean);
+      const available = (list) => list.filter((entry) => entry && entry.available).map((entry) => entry.name);
+      state.allSources = names(passive);
+      state.allTools = [...available(registry), ...available(kali)];
+    } catch (_) {
+      state.allSources = state.allSources || [];
+      state.allTools = state.allTools || [];
+    }
   }
 
   async function loadTools() {
@@ -702,6 +2509,7 @@
   async function onStart(e) {
     e.preventDefault();
     const fd = new FormData(e.target);
+    if (state.allSources === null || state.allTools === null) await loadSources();
     const splitCSV = (v) => String(v || "").split(",").map(s => s.trim()).filter(Boolean);
     const body = {
       domain: String(fd.get("domain") || "").trim(),
@@ -721,8 +2529,10 @@
       dns_resolvers: splitCSV(fd.get("dns_resolvers")),
       probe_ports: splitCSV(fd.get("probe_ports")).map(Number).filter(n => n > 0),
       deep: fd.get("deep") === "1",
-      sources: fd.getAll("sources"),
-      tools: fd.getAll("tools"),
+      // No picker: every available source and tool runs.
+      sources: state.allSources || [],
+      tools: state.allTools || [],
+      skip_nuclei: fd.has("run_nuclei") ? fd.get("run_nuclei") !== "1" : false,
     };
 
     // Auth config
@@ -849,13 +2659,13 @@
     return age >= STALL_MIN ? `${base} · no progress ${Math.round(age)}m` : base;
   }
   // Rendered under the progress bar on the scan and URI pages. It names the
-  // likely cause and the two remedies (dump the goroutines, or stop the run)
+  // likely cause and the remedy (stop, then resume from persisted hosts/URLs)
   // instead of leaving a frozen bar looking live.
   function stallNotice(scan) {
     if (!scan || !ACTIVE_STATUS.has(scan.status)) return "";
     const age = progressAgeMin(scan);
     if (age < STALL_MIN) return "";
-    return `<p class="err">No progress for ${Math.round(age)} minute(s) — the ${esc(scan.status)} stage may be wedged. <a href="/api/debug/goroutines" target="_blank" rel="noopener">goroutine stacks</a>, or stop the run.</p>`;
+    return `<p class="err">No progress for ${Math.round(age)} minute(s) — the ${esc(scan.status)} worker may have been lost, for example by a server restart. Stop the run, then Resume; hosts and URLs are kept.</p>`;
   }
   // The history poll refreshes only the status cells; a full re-render happens when the
   // set of in-flight scans changes (or when the user acts). Module-level so navigating
@@ -871,7 +2681,7 @@
       const list = await api("/api/scans");
       if (hashParts()[0] !== "history") return;
       if (!list.length) {
-        app.innerHTML = `<section class="panel"><h2>History</h2><p class="muted">No scans yet.</p><a class="btn" href="#/">New scan</a></section>`;
+        app.innerHTML = `<section class="panel"><h2>History</h2><p class="muted">No scans yet.</p><a class="btn" href="#/scan">New scan</a></section>`;
         return;
       }
       // Drop ids that no longer exist so a stale selection cannot delete the wrong scan.
@@ -1435,20 +3245,21 @@
     const scope = scan.scope || {};
     const hosts = scan.hosts || [];
     const excluded = scan.excluded || [];
-    const inScopeAlive = hosts.filter((h) => h.status === "alive" && !h.out_of_scope).length;
-    const filtered = hosts.filter((h) => {
-      if (state.filter === "all") return true;
-      if (state.filter === "in_scope") return h.status === "alive" && !h.out_of_scope;
-      if (state.filter === "out_of_scope") return h.out_of_scope;
-      return h.status === state.filter;
-    });
-    const running = scan.status === "queued" || scan.status === "enumerating" || scan.status === "probing";
-    const canResume = (scan.status === "stopped" || scan.status === "cancelled") &&
-      scan.stopped_stage && scan.stopped_stage !== "crawling";
+    const inScopeAlive = scope.alive_in_scope ?? hosts.filter((h) => h.status === "alive" && !h.out_of_scope).length;
+    const running = scan.status === "queued" || scan.status === "enumerating" ||
+      scan.status === "probing" || scan.status === "crawling";
+    const interrupted = scan.status === "error" &&
+      (scan.error || "").startsWith("interrupted by server restart");
+    const canResume = ((scan.status === "stopped" || scan.status === "cancelled") &&
+      scan.stopped_stage && scan.stopped_stage !== "crawling") || interrupted;
     const canRescan = isTerminal(scan.status);
     const canOpenURI = inScopeAlive > 0 && (scan.status === "done" || scan.status === "stopped" ||
       scan.status === "cancelled" || scan.status === "error" || scan.status === "crawling");
     const stageHint = scan.stopped_stage ? ` · stopped at ${esc(scan.stopped_stage)}` : "";
+    // A stopped scan may have params/secrets without a crawl summary. Gate the tabs
+    // on any stored evidence, not on crawl_json alone.
+    const hasStoredRows = !!(scan.crawl || (scan.urls || []).length ||
+      scan.host_summary?.total || (scan.hosts || []).length);
 
     // Warnings that must survive a repaint: those recorded live from the stream, plus
     // the persisted progress frame — so reloading a finished scan still shows the banner.
@@ -1471,7 +3282,7 @@
         ${stallNotice(scan)}
         ${scan.error ? `<p class="err">${esc(scan.error)}</p>` : ""}
         <div class="counts">
-          <span>unique <strong>${enumCounts.unique ?? (scan.names || []).length}</strong></span>
+          <span>unique <strong>${enumCounts.unique ?? scan.name_count ?? (scan.names || []).length}</strong></span>
           ${enumCounts.confirmed !== undefined ? `<span>confirmed <strong>${enumCounts.confirmed}</strong></span>` : ""}
           ${enumCounts.sole !== undefined ? `<span>sole <strong>${enumCounts.sole}</strong></span>` : ""}
           ${enumCounts.resolves !== undefined ? `<span>resolve <strong>${enumCounts.resolves}</strong>${enumCounts.not_resolves ? ` (${enumCounts.not_resolves} do not)` : ""}</span>` : ""}
@@ -1497,6 +3308,7 @@
           <a class="btn secondary" href="#/scan/${esc(scan.id)}/authdiff" title="Opt-in differential replay results (potential broken access control)">Auth diff</a>
           <a class="btn secondary" href="#/scan/${esc(scan.id)}/signals" title="Passive findings — headers, cookies, DOM sinks, exposed files, API specs — plus anything the opt-in confirmation pass proved.">Signals</a>
           <button type="button" class="secondary" id="replay-btn" title="Send verified routes and request skeletons through a local HTTP proxy you control (httpx, Burp, mitmproxy…). Loopback addresses only.">Proxy replay</button>
+          <button type="button" class="secondary" id="render-btn"${inScopeAlive ? "" : ` disabled title="No in-scope alive host to render"`} title="${inScopeAlive ? "Build the DOM a headless browser would build for up to 10 in-scope hosts and store the URLs it names. The browser fetches the page's own subresources at a rate the crawl's limiter never sees, so this is a manual action." : "No in-scope alive host to render"}">Render DOM</button>
           ${(state.compareOptions || []).length ? `<label class="export-picker">
             <span class="muted">Compare…</span>
             <select id="compare-select" aria-label="Compare with another scan of this domain">
@@ -1535,13 +3347,14 @@
         ${scanWarnings.map((w) => `<div class="scan-banner" role="alert"><span aria-hidden="true">⚠</span> ${esc(w)}</div>`).join("")}
         ${enumDroppedNote(scan.enum?.dropped) ? `<div class="scan-banner" role="alert"><span aria-hidden="true">⚠</span> ${esc(enumDroppedNote(scan.enum?.dropped))}</div>` : ""}
         <div class="tabs" id="scan-tabs">
-          <button type="button" data-tab="hosts" class="${activeTab === "hosts" ? "active" : ""}">Hosts <span class="badge count">${(scan.hosts || []).length}</span></button>
-          <button type="button" data-tab="params" class="${activeTab === "params" ? "active" : ""}"${scan.crawl || (scan.urls || []).length ? "" : " disabled title=\"No crawl has run, so there are no parameters yet\""}>Parameters <span class="badge count">${paramBadge(scan)}</span></button>
-          <button type="button" data-tab="secrets" class="${activeTab === "secrets" ? "active" : ""}"${scan.crawl || (scan.urls || []).length ? "" : " disabled title=\"No crawl has run, so there are no secrets yet\""}>Secrets <span class="badge count">${secretBadge(scan)}</span></button>
+          <button type="button" data-tab="hosts" class="${activeTab === "hosts" ? "active" : ""}">Hosts <span class="badge count">${scan.host_summary?.total ?? (scan.hosts || []).length}</span></button>
+          <button type="button" data-tab="params" class="${activeTab === "params" ? "active" : ""}"${hasStoredRows ? "" : " disabled title=\"No stored rows yet\""}>Parameters <span class="badge count">${paramBadge(scan)}</span></button>
+          <button type="button" data-tab="secrets" class="${activeTab === "secrets" ? "active" : ""}"${hasStoredRows ? "" : " disabled title=\"No stored rows yet\""}>Secrets <span class="badge count">${secretBadge(scan)}</span></button>
           <button type="button" data-tab="tls" class="${activeTab === "tls" ? "active" : ""}">TLS</button>
           <button type="button" data-tab="nuclei" class="${activeTab === "nuclei" ? "active" : ""}">Nuclei</button>
           <button type="button" data-tab="auth" class="${activeTab === "auth" ? "active" : ""}" title="What authorises testing this domain: security.txt, platform scope dumps, disclose.io registry, own-site disclosure pages">Authorization</button>
           <button type="button" data-tab="evidence" class="${activeTab === "evidence" ? "active" : ""}" title="Independent evidence: OpenAPI/Swagger operations and targeted Wayback historical URLs, with an explicit gated verifier">Evidence <span class="badge count">${state.evidenceData?.summary?.total ?? scan.evidence_count ?? 0}</span></button>
+          <button type="button" data-tab="modules" class="${activeTab === "modules" ? "active" : ""}" title="Source-map original identifiers and one-hop webpack export/import bindings">Modules</button>
         </div>
         <div id="tab-content">
           ${renderScanTab(scan, activeTab)}
@@ -1556,8 +3369,9 @@
       // in the payload, §3.66), the paint runs, and ensureRows' completion
       // repaints with the rows. Same shape as renderURIs' "Loading…" shell.
       paintScan(scan);
-      if (state.scanTab === "params" || state.scanTab === "secrets") {
-        ensureRows(scan, state.scanTab);
+      if (state.scanTab === "params" || state.scanTab === "secrets" || state.scanTab === "modules" || state.scanTab === "hosts" || state.scanTab === "tls") {
+        ensureRows(scan, state.scanTab === "modules" ? "sourcenames" : state.scanTab);
+        if (state.scanTab === "modules") ensureRows(scan, "moduleexports");
       }
     });
     document.getElementById("tab-content")?.addEventListener("click", (e) => {
@@ -1570,6 +3384,18 @@
       const methodBtn = e.target.closest("button#param-method-filter");
       if (methodBtn) {
         state.paramVerifiedMethods = !state.paramVerifiedMethods;
+        paintScan(scan);
+        return;
+      }
+      const boundBtn = e.target.closest("button[data-pbound]");
+      if (boundBtn) {
+        state.paramBound = boundBtn.getAttribute("data-pbound");
+        paintScan(scan);
+        return;
+      }
+      const kindBtn = e.target.closest("button[data-pkind]");
+      if (kindBtn) {
+        state.paramKind = kindBtn.getAttribute("data-pkind");
         paintScan(scan);
         return;
       }
@@ -1659,6 +3485,32 @@
       if (other) location.hash = `#/scan/${scan.id}/diff?other=${other}`;
     });
     document.getElementById("replay-btn")?.addEventListener("click", () => openReplayModal(scan));
+    document.getElementById("render-btn")?.addEventListener("click", async (e) => {
+      // Capture the element now: the toast below runs after an await, and
+      // e.currentTarget is null by then.
+      const btn = e.currentTarget;
+      const ok = window.confirm(
+        "A headless browser will load up to 10 of this scan's in-scope hosts and fetch " +
+        "the pages' own subresources (images, fonts, third-party scripts). That is traffic " +
+        "the crawl's rate limiter never sees. Continue?");
+      if (!ok) return;
+      btn.disabled = true;
+      btn.textContent = "Rendering…";
+      try {
+        const res = await api(`/api/scans/${scan.id}/render`, { method: "POST", body: "{}" });
+        if (res.browser === "missing") {
+          showToast(res.error || "No headless browser found", "error");
+        } else {
+          const warn = (res.warnings || []).length ? ` · ${(res.warnings || []).join(" · ")}` : "";
+          showToast(`Render: ${res.hosts} host(s), ${res.stored} URL row(s)${warn}`, "info");
+        }
+      } catch (err) {
+        showToast(err.message || String(err), "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Render DOM";
+      }
+    });
     document.getElementById("exclude-btn")?.addEventListener("click", async () => {
       const text = document.getElementById("exclude-text")?.value || "";
       const btn = document.getElementById("exclude-btn");
@@ -1705,7 +3557,7 @@
     const resultCount = pageData?.total ?? 0;
     const hostExcluded = scan.excluded || [];
     const urlExcluded = scan.url_excluded || [];
-    const inScopeAlive = hosts.filter((h) => h.status === "alive" && !h.out_of_scope).length;
+    const inScopeAlive = scan.scope?.alive_in_scope ?? hosts.filter((h) => h.status === "alive" && !h.out_of_scope).length;
     // The API filtered server-side before paging, so no second narrowing pass here —
     // re-filtering a page that is already filtered would silently drop rows.
     const filteredURLs = urls;
@@ -1725,6 +3577,7 @@
     const lastHostPage = grouped && hostOffset + pageHosts >= hostTotal;
     const crawling = scan.status === "crawling";
     const unlimitedOn = scan.options?.unlimited === true;
+    const nucleiOn = scan.options?.skip_nuclei !== true;
     const ignoreRobotsOn = scan.options?.ignore_robots === true;
     const externalScriptsOn = scan.options?.fetch_external_scripts === true;
     const authDiffOn = scan.options?.auth_diff === true;
@@ -1762,6 +3615,7 @@
           <div class="actions" id="crawl-actions">
             <button type="button" ${canCrawl ? "" : "disabled"} id="crawl-start">Crawl (unlimited)</button>
             <button type="button" class="secondary${unlimitedOn ? " active" : ""}" id="crawl-unlimited" data-on="${unlimitedOn ? "1" : "0"}" title="Lift the nuclei target cap, the nuclei stage timeout and the enumeration's per-source timeout. The crawl itself is always unlimited.">Unlimited nuclei + enum: ${unlimitedOn ? "on" : "off"}</button>
+            <button type="button" class="secondary${nucleiOn ? " active" : ""}" id="crawl-nuclei" data-on="${nucleiOn ? "1" : "0"}" title="Run the nuclei vulnerability pass after the crawl. Off skips it — URLs, parameters and secrets from the crawl are unaffected.">Run nuclei: ${nucleiOn ? "on" : "off"}</button>
             <button type="button" class="secondary${ignoreRobotsOn ? " active" : ""}" id="crawl-ignore-robots" data-on="${ignoreRobotsOn ? "1" : "0"}" title="Fetch paths robots.txt disallows. Off by default — only turn this on for a target you are authorised to test. Saved on the scan when you start a crawl.">Ignore robots: ${ignoreRobotsOn ? "on" : "off"}</button>
             <button type="button" class="secondary${externalScriptsOn ? " active" : ""}" id="crawl-external-scripts" data-on="${externalScriptsOn ? "1" : "0"}" title="Fetch the cross-host scripts pages reference and analyse them for routes, params and secrets. Off by default: it sends requests to hosts outside your target's scope. Saved on the scan when you start a crawl.">Third-party JS: ${externalScriptsOn ? "on" : "off"}</button>
             <button type="button" class="secondary${authDiffOn ? " active" : ""}" id="crawl-auth-diff" data-on="${authDiffOn ? "1" : "0"}" title="After route verification, replay every verified route with the scan's auth config and a second identity — the secondary (low-priv) role when the scan has one, an unauthenticated client otherwise. Endpoints answering both identically are flagged potential_bac (admin-rated review, never auto-confirmed). Off by default.">Auth diff: ${authDiffOn ? "on" : "off"}</button>
@@ -1938,6 +3792,7 @@
       });
     };
     wireCrawlToggle("crawl-unlimited", "Unlimited");
+    wireCrawlToggle("crawl-nuclei", "Run nuclei");
     wireCrawlToggle("crawl-ignore-robots", "Ignore robots");
     wireCrawlToggle("crawl-external-scripts", "Third-party JS");
     wireCrawlToggle("crawl-auth-diff", "Auth diff");
@@ -1956,6 +3811,7 @@
             verify_secrets: document.getElementById("crawl-verify-secrets")?.getAttribute("data-on") === "1",
             probe_websockets: document.getElementById("crawl-probe-ws")?.getAttribute("data-on") === "1",
             confirm_signals: document.getElementById("crawl-confirm-signals")?.getAttribute("data-on") === "1",
+            nuclei: document.getElementById("crawl-nuclei")?.getAttribute("data-on") === "1",
           }),
         });
         state.urlFilter = "in_scope";
@@ -1973,11 +3829,31 @@
 
   function wireStopResume(scan, paint, sseView) {
     document.getElementById("stop-btn")?.addEventListener("click", async () => {
+      const btn = document.getElementById("stop-btn");
+      const msg = document.getElementById("progress-msg");
       try {
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = "Stopping…";
+        }
+        if (msg) msg.textContent = "Stop requested; waiting for the current crawl step to return.";
         await api(`/api/scans/${scan.id}/stop`, { method: "POST", body: "{}" });
-        const next = await api(`/api/scans/${scan.id}`);
+        let next = await api(`/api/scans/${scan.id}`);
+        for (let attempt = 0; attempt < 5 && next.status === "crawling"; attempt++) {
+          await new Promise((resolve) => setTimeout(resolve, 700));
+          next = await api(`/api/scans/${scan.id}`);
+        }
         paint(next);
-      } catch (err) { showToast(err.message, "error"); }
+        if (next.status === "crawling") {
+          showToast("Stop requested; the worker is still finishing the current crawl step.");
+        }
+      } catch (err) {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Stop";
+        }
+        showToast(err.message, "error");
+      }
     });
     document.getElementById("resume-btn")?.addEventListener("click", async () => {
       try {
@@ -2171,12 +4047,26 @@
   }
 
   function fmtTime(s) {
-    try { return new Date(s).toLocaleString(); } catch { return s; }
+    try {
+      const when = new Date(s);
+      if (Number.isNaN(when.getTime())) return String(s);
+      return when.toLocaleString(undefined, {
+        year: "numeric", month: "short", day: "2-digit",
+        hour: "2-digit", minute: "2-digit", hour12: true,
+        timeZoneName: "short",
+      }).replace(/\b(am|pm)\b/i, (part) => part.toUpperCase());
+    } catch {
+      return String(s);
+    }
   }
 
-  // Short clock stamp for log rows (same-day events read best as HH:MM:SS).
+  // Short clock stamp for log rows (same-day events read best as h:MM:SS AM/PM).
   function fmtClock(s) {
-    try { return new Date(s).toLocaleTimeString([], { hour12: false }); } catch { return String(s); }
+    try {
+      return new Date(s).toLocaleTimeString([], {
+        hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: true,
+      }).replace(/\b(am|pm)\b/i, (part) => part.toUpperCase());
+    } catch { return String(s); }
   }
 
   // Animated counters: ease each stat from 0 to its target so the strip feels alive
@@ -2618,6 +4508,7 @@
       case "secrets": return renderSecretsContent(scan);
       case "auth": return renderAuthContent(scan);
       case "evidence": return renderEvidenceContent(scan);
+      case "modules": return renderModulesContent(scan);
       default: return renderHostsContent(scan);
     }
   }
@@ -2830,15 +4721,19 @@
     const scanID = typeof scanOrID === "string" ? scanOrID : scanOrID.id;
     if (state.rowsCache.id === scanID && (state.rowsCache[kind] || state.rowsCache[kind + "Loading"])) return;
     if (state.rowsCache.id !== scanID) {
-      state.rowsCache = { id: scanID, params: null, secrets: null, paramsLoading: false, secretsLoading: false, badges: null, badgesLoading: false };
+      state.rowsCache = { id: scanID, params: null, secrets: null, paramsLoading: false, secretsLoading: false, sourcenames: null, moduleexports: null, sourcenamesLoading: false, moduleexportsLoading: false, hosts: null, hostsLoading: false, paramsShowAll: false, secretsShowAll: false, hostsShowAll: false, badges: null, badgesLoading: false };
     }
     state.rowsCache[kind + "Loading"] = true;
     try {
-      const res = kind === "params"
-        ? await api(`/api/scans/${encodeURIComponent(scanID)}/params?all=1`)
-        : await api(`/api/scans/${encodeURIComponent(scanID)}/secrets`);
+      let res;
+      if (kind === "params") res = await api(`/api/scans/${encodeURIComponent(scanID)}/params?all=1`);
+      else if (kind === "sourcenames") res = await api(`/api/scans/${encodeURIComponent(scanID)}/source-names`);
+      else if (kind === "moduleexports") res = await api(`/api/scans/${encodeURIComponent(scanID)}/module-exports`);
+      else if (kind === "hosts") res = await api(`/api/scans/${encodeURIComponent(scanID)}/hosts`);
+      else res = await api(`/api/scans/${encodeURIComponent(scanID)}/secrets`);
       if (state.rowsCache.id === scanID) {
-        state.rowsCache[kind] = (kind === "params" ? res.params : res.secrets) || [];
+        const field = kind === "params" ? "params" : kind === "sourcenames" ? "maps" : kind === "moduleexports" ? "rows" : kind === "hosts" ? "hosts" : "secrets";
+        state.rowsCache[kind] = res[field] || [];
       }
     } catch (err) {
       showToast(err.message, "error");
@@ -2880,6 +4775,52 @@
   function secretBadge(scan) {
     if (state.rowsCache.id === scan.id && state.rowsCache.secrets) return state.rowsCache.secrets.length;
     return scan.secret_rollup?.rows ?? (scan.secrets || []).length;
+  }
+
+  // ---- Modules tab --------------------------------------------------------
+  // The §3.78/§3.79 data: a source map's original identifiers, and the one-hop
+  // export/import bindings the crawl resolved. Structure facts, not findings —
+  // the value is attribution (which module a symbol lives in) for triage.
+  function renderModulesContent(scan) {
+    const sn = rowsFor(scan, "sourcenames");
+    const me = rowsFor(scan, "moduleexports");
+    const maps = sn.rows || [];
+    const bindings = me.rows || [];
+    const shownNames = (names) => names.length > 100
+      ? names.slice(0, 100).join(", ") + ` … (+${names.length - 100} more)`
+      : names.join(", ");
+    const mapsSection = sn.loading
+      ? `<div class="muted">Loading source-map names…</div>`
+      : maps.length === 0
+        ? `<div class="muted">No source-map identifiers recorded — no crawled map carried a names[] array.</div>`
+        : maps.map((m) => `
+          <details class="tls-host">
+            <summary><strong>${esc(m.source_url)}</strong> — ${m.count} name(s)</summary>
+            <div class="muted" style="word-break: break-word;">${esc(shownNames(m.names || []))}</div>
+          </details>`).join("");
+    const bindingsSection = me.loading
+      ? `<div class="muted">Loading module bindings…</div>`
+      : bindings.length === 0
+        ? `<div class="muted">No module bindings recorded — the crawl did not resolve a webpack/vite module map on this estate.</div>`
+        : `<div style="overflow:auto"><table>
+            <thead><tr><th>Symbol</th><th>Defined in</th><th>Module</th><th>Imported by</th></tr></thead>
+            <tbody>${bindings.slice(0, 500).map((b) => `
+              <tr>
+                <td><code>${esc(b.exported_symbol)}</code></td>
+                <td><a class="url" href="${esc(b.source_url)}" target="_blank" rel="noopener">${esc(b.source_url)}</a></td>
+                <td>${esc(b.module_id || "")}</td>
+                <td><a class="url" href="${esc(b.ref_url)}" target="_blank" rel="noopener">${esc(b.ref_url)}</a></td>
+              </tr>`).join("")}</tbody>
+          </table>${bindings.length > 500 ? `<div class="muted">Showing 500 of ${bindings.length} binding(s).</div>` : ""}</div>`;
+    return `
+      <section>
+        <h3>Source-map identifiers</h3>
+        <div class="muted" style="margin-bottom: 0.5rem;">The identifiers the pre-bundled code used — where a map names them, the bundle's minified labels have originals.</div>
+        ${mapsSection}
+        <h3 style="margin-top: 1.5rem;">Module bindings (one hop)</h3>
+        <div class="muted" style="margin-bottom: 0.5rem;">Symbols a module exports and the module that imports them — same-host, one hop, no taint analysis.</div>
+        ${bindingsSection}
+      </section>`;
   }
 
   function renderSecretsContent(scan) {
@@ -2929,12 +4870,41 @@
     // one severity, so the filter is exact.
     const visibleDistinct = distinctRows.filter(severityMatch);
     const listed = groupByValue ? visibleDistinct : visible;
+    // Render cap (§3.106): the chips and counts describe the whole set; the DOM
+    // renders the first 500 rows until the operator expands.
+    const showAllSecrets = !!state.rowsCache.secretsShowAll;
     // The URL total comes from the scope summary: the URL rows are not in the
     // payload (§3.24) and reading urls.length here reported "0 URL(s)".
     const urlScope = scan.url_scope || {};
     const crawledURLs = urlScope.total ?? (scan.urls || []).length;
 
+    const typeStats = new Map();
+    for (const s of secrets) {
+      const t = typeStats.get(s.type) || { rows: 0, live: 0, notConfirmed: 0, unchecked: 0, demoted: 0, unclassified: 0 };
+      t.rows++;
+      if (s.verified === true) t.live++;
+      else if (s.verified === false) t.notConfirmed++;
+      else t.unchecked++;
+      const pol = s.policy_status || "";
+      if (pol.startsWith("DEMOTED")) t.demoted++;
+      else if (!pol || pol === "UNCLASSIFIED") t.unclassified++;
+      typeStats.set(s.type, t);
+    }
+    const typeStatRows = [...typeStats.entries()].sort((a, b) => b[1].rows - a[1].rows).slice(0, 25);
+
     return `
+      ${typeStatRows.length ? `
+      <details class="param-section" style="margin-bottom:1rem">
+        <summary><strong>Type telemetry</strong> <span class="muted">${typeStats.size} type(s) — this scan's per-detector field counts</span></summary>
+        <div style="overflow:auto; margin-top: 0.5rem;">
+          <table>
+            <thead><tr><th>Type</th><th>Rows</th><th>live (verified)</th><th>not confirmed</th><th>never checked</th><th>triage-demoted</th><th>unclassified</th></tr></thead>
+            <tbody>
+              ${typeStatRows.map(([t, v]) => `<tr><td><code>${esc(t)}</code></td><td>${v.rows}</td><td>${v.live || '<span class="muted">—</span>'}</td><td>${v.notConfirmed || '<span class="muted">—</span>'}</td><td>${v.unchecked}</td><td>${v.demoted || '<span class="muted">—</span>'}</td><td>${v.unclassified || '<span class="muted">—</span>'}</td></tr>`).join("")}
+            </tbody>
+          </table>
+        </div>
+      </details>` : ""}
       <div class="muted" style="margin-bottom:1rem;">
         ${distinct} distinct value(s) extracted from crawled JavaScript and text responses, seen in
         ${places} place(s) across ${crawledURLs} URL(s). Values are stored
@@ -2952,6 +4922,7 @@
           <button type="button" data-sgroup="value" class="${groupByValue ? "active" : ""}" title="Group by the value instead of the row: one credential found in six bundles is one finding with six locations.">distinct values <span class="badge count">${distinct}</span></button>
         </div>
       ` : ""}
+      ${!showAllSecrets && listed.length > 500 ? `<div class="muted" style="margin:0.5rem 0">Showing the first 500 row(s) of ${listed.length} — <button type="button" class="secondary" data-expand-rows="secrets">Show all (${listed.length - 500} remaining)</button></div>` : ""}
       <div class="actions" style="margin-bottom:0.75rem">
         <button type="button" class="secondary verify-secrets-now" data-scan="${esc(scan.id)}" title="Run the opt-in read-only live checks against this scan's stored credentials now (GitHub, Slack, Stripe, AWS pair, Google). Nothing is created, listed or deleted at the provider.">Verify Secrets Now</button>
         <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=secrets">Export all secrets (plain text)</a>
@@ -2966,7 +4937,7 @@
             <th>Type</th><th>Severity</th><th>Value</th><th class="hide-sm">Verified</th><th class="hide-sm">Entropy</th><th class="hide-sm" title="How sure the value is that credential. An unnamed high-entropy string has no such judgement — its entropy is in the column beside this one.">Confidence</th><th>Source</th>
           </tr></thead>
           <tbody>
-            ${groupByValue ? visibleDistinct.map((s) => `
+            ${groupByValue ? (showAllSecrets ? visibleDistinct : visibleDistinct.slice(0, 500)).map((s) => `
               <tr>
                 <td>${esc(s.type)}</td>
                 <td class="sev-${esc(s.severity || "")}">${esc(s.severity || "")}</td>
@@ -2976,7 +4947,7 @@
                 <td class="hide-sm"></td>
                 <td class="url-col">${s.sources.map((u) => `<a class="url" href="${esc(u)}" target="_blank" rel="noopener">${esc(u)}</a>`).join("<br>")}</td>
               </tr>`).join("")
-            : visible.map((s) => `
+            : (showAllSecrets ? visible : visible.slice(0, 500)).map((s) => `
               <tr>
                 <td>${esc(s.type)}</td>
                 <td class="sev-${esc(s.severity)}">${esc(s.severity || "")}</td>
@@ -3068,9 +5039,16 @@
     const liveCounts = scan.live?.counts || {};
     const enumCounts = scan.enum?.counts || {};
     const scope = scan.scope || {};
-    const hosts = scan.hosts || [];
+    // §3.106: the shell carries counts only — the full host rows (TLS info and
+    // all) load here, once per scan visit, through the same rowsCache the
+    // params and secrets tabs use.
+    const payload = rowsFor(scan, "hosts");
+    if (payload.loading) {
+      return `<div class="muted">Loading host rows…</div>`;
+    }
+    const hosts = payload.rows;
     const excluded = scan.excluded || [];
-    const inScopeAlive = hosts.filter((h) => h.status === "alive" && !h.out_of_scope).length;
+    const inScopeAlive = scan.scope?.alive_in_scope ?? hosts.filter((h) => h.status === "alive" && !h.out_of_scope).length;
     const filtered = hosts.filter((h) => {
       if (state.filter === "all") return true;
       if (state.filter === "in_scope") return h.status === "alive" && !h.out_of_scope;
@@ -3078,6 +5056,10 @@
       if (state.filter === "takeover") return h.takeover_vulnerable;
       return h.status === state.filter;
     });
+    // A 3,500-host estate must not become 3,500 DOM rows: the cap keeps the
+    // first paint fast and the button renders the rest (diff-page pattern).
+    const showAllHosts = !!state.rowsCache.hostsShowAll;
+    const renderHosts = showAllHosts ? filtered : filtered.slice(0, 500);
 
     return `
       ${renderEnumSources(scan)}
@@ -3096,13 +5078,14 @@
           `<button type="button" data-f="${f}" class="${state.filter === f ? "active" : ""}">${f === "takeover" ? "Takeover" : f}</button>`
         ).join("")}
       </div>
+      ${filtered.length > 500 && !showAllHosts ? `<div class="muted" style="margin:0.5rem 0">Showing the first 500 host row(s) of ${filtered.length} — <button type="button" class="secondary" data-expand-rows="hosts">Show all (${filtered.length - 500} remaining)</button></div>` : ""}
       <div style="overflow:auto">
         <table>
           <thead><tr>
             <th>host</th><th>status</th><th class="hide-sm">scope</th><th class="hide-sm">code</th><th class="hide-sm">cname</th><th class="hide-sm">takeover</th><th class="hide-sm">tech hints</th><th class="hide-sm">ips</th><th class="hide-sm">reason</th>
           </tr></thead>
           <tbody>
-            ${filtered.length ? filtered.map((h) => `
+            ${renderHosts.length ? renderHosts.map((h) => `
               <tr class="${h.out_of_scope ? "oos" : ""}">
                 <td>${esc(h.host)}</td>
                 <td class="status-${esc(h.status)}">${esc(h.status)}</td>
@@ -3158,14 +5141,30 @@
     }
 
     const typeFilter = state.paramTypeFilter || "all";
-    const visible = params.filter(p => (typeFilter === "all" || p.param_type === typeFilter) &&
-      (!state.paramVerifiedMethods || (p.http_method && p.http_method !== "?")));
+    const boundFilter = state.paramBound || "all";
+    const kindFilter = state.paramKind || "all";
+    const boundCount = params.filter(p => p.bound).length;
+    const kindCounts = {};
+    for (const p of params) {
+      const k = (p.value_kind || "").trim();
+      if (k) kindCounts[k] = (kindCounts[k] || 0) + 1;
+    }
+    const kinds = Object.keys(kindCounts).sort();
+    const visible = params.filter(p =>
+      (typeFilter === "all" || p.param_type === typeFilter) &&
+      (!state.paramVerifiedMethods || (p.http_method && p.http_method !== "?")) &&
+      (boundFilter === "all" || (boundFilter === "bound" ? p.bound : !p.bound)) &&
+      (kindFilter === "all" || (p.value_kind || "") === kindFilter));
     const typeSections = typeOrder.filter(t => paramsByType[t] && (typeFilter === "all" || typeFilter === t));
 
     // Group by the subdomain each parameter was found on, so everything belonging to
     // one host reads as a single unit instead of one flat list.
+    // Render cap: the whole filtered set drives the chips; the DOM gets the
+    // first 500 rows until the operator asks for the rest.
+    const showAllParams = !!state.rowsCache.paramsShowAll;
+    const renderParams = showAllParams ? visible : visible.slice(0, 500);
     const paramsByHost = new Map();
-    for (const p of visible) {
+    for (const p of renderParams) {
       const host = p.host || "(unknown host)";
       if (!paramsByHost.has(host)) paramsByHost.set(host, []);
       paramsByHost.get(host).push(p);
@@ -3191,7 +5190,17 @@
           <button type="button" data-ptype="all" class="param-type-filter ${typeFilter === "all" ? "active" : ""}">All <span class="badge count">${params.length}</span></button>
           <button type="button" id="param-method-filter" class="param-type-filter ${state.paramVerifiedMethods ? "active" : ""}" title="Hide rows whose HTTP method was never determined (? unknown)">Verified Methods Only</button>
         </div>
+        <div class="filters" style="margin-bottom: 0.75rem;">
+          <span class="muted" style="align-self: center;">Binding</span>
+          <button type="button" data-pbound="all" class="param-type-filter ${boundFilter === "all" ? "active" : ""}">All <span class="badge count">${params.length}</span></button>
+          <button type="button" data-pbound="bound" class="param-bound-filter ${boundFilter === "bound" ? "active" : ""}">Bound <span class="badge count">${boundCount}</span></button>
+          <button type="button" data-pbound="unbound" class="param-bound-filter ${boundFilter === "unbound" ? "active" : ""}">Unbound <span class="badge count">${params.length - boundCount}</span></button>
+          ${kinds.length ? `<span class="muted" style="align-self: center; margin-left: 0.75rem;">Value kind</span>` : ""}
+          ${kinds.map(k => `<button type="button" data-pkind="${esc(k)}" class="param-kind-filter ${kindFilter === k ? "active" : ""}">${esc(k)} <span class="badge count">${kindCounts[k]}</span></button>`).join("")}
+          ${kindFilter !== "all" ? `<button type="button" data-pkind="all" class="param-kind-filter">Clear kind</button>` : ""}
+        </div>
       ` : ""}
+      ${!showAllParams && (visible.length > 500 || typeSections.some((t) => paramsByType[t] && paramsByType[t].length > 500)) ? `<div class="muted" style="margin:0.5rem 0">Showing the first 500 row(s) per list — <button type="button" class="secondary" data-expand-rows="params">Show all rows</button></div>` : ""}
       <div class="actions" style="margin-bottom: 0.75rem;">
         <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=params">Export all params</a>
         <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=params-wordlist">Export param wordlist</a>
@@ -3206,7 +5215,7 @@
           <summary><strong>${esc(host)}</strong> <span class="muted">(${rows.length} parameter${rows.length === 1 ? "" : "s"})</span></summary>
           <div style="overflow:auto; margin-top: 0.5rem;">
             <table>
-              <thead><tr><th>Parameter</th><th>Type</th><th>Method</th><th>Endpoint</th><th>Skeleton</th><th>Source URL</th><th></th></tr></thead>
+              <thead><tr><th>Parameter</th><th>Type</th><th>Method</th><th>Endpoint</th><th>Skeleton</th><th>Bound</th><th>Kind</th><th>Places</th><th>Source URL</th><th></th></tr></thead>
               <tbody>
                 ${rows.map(p => `
                   <tr>
@@ -3215,6 +5224,9 @@
                     <td>${esc(p.http_method || "")}</td>
                     <td class="url-col">${p.endpoint ? `<code>${esc(p.endpoint)}</code>` : '<span class="muted">—</span>'}</td>
                     <td class="skel-col">${p.skeleton ? `<code>${esc(p.skeleton)}</code>` : '<span class="muted">—</span>'}</td>
+                    <td>${p.bound ? "yes" : '<span class="muted">—</span>'}</td>
+                    <td>${p.value_kind ? esc(p.value_kind) : '<span class="muted">—</span>'}</td>
+                    <td>${p.occurrences || 1}</td>
                     <td class="url-col"><a class="url" href="${esc(p.source_url)}" target="_blank" rel="noopener">${esc(p.source_url)}</a></td>
                     <td class="curl-col">${paramRowActions(scan, p)}</td>
                   </tr>`).join("")}
@@ -3229,16 +5241,19 @@
           <div style="overflow:auto; margin-top: 0.5rem;">
             <table>
               <thead><tr>
-                <th>Host</th><th>Parameter</th><th>Method</th><th>Endpoint</th><th>Skeleton</th><th>Source URL</th><th></th>
+                <th>Host</th><th>Parameter</th><th>Method</th><th>Endpoint</th><th>Skeleton</th><th>Bound</th><th>Kind</th><th>Places</th><th>Source URL</th><th></th>
               </tr></thead>
               <tbody>
-                ${paramsByType[t].map(p => `
+                ${(showAllParams ? paramsByType[t] : paramsByType[t].slice(0, 500)).map(p => `
                   <tr>
                     <td>${esc(p.host)}</td>
                     <td><code>${esc(p.param_name)}</code></td>
                     <td>${esc(p.http_method || "")}</td>
                     <td class="url-col">${p.endpoint ? `<code>${esc(p.endpoint)}</code>` : '<span class="muted">—</span>'}</td>
                     <td class="skel-col">${p.skeleton ? `<code>${esc(p.skeleton)}</code>` : '<span class="muted">—</span>'}</td>
+                    <td>${p.bound ? "yes" : '<span class="muted">—</span>'}</td>
+                    <td>${p.value_kind ? esc(p.value_kind) : '<span class="muted">—</span>'}</td>
+                    <td>${p.occurrences || 1}</td>
                     <td class="url-col"><a class="url" href="${esc(p.source_url)}" target="_blank" rel="noopener">${esc(p.source_url)}</a></td>
                     <td class="curl-col">${paramRowActions(scan, p)}</td>
                   </tr>`).join("")}
@@ -3264,7 +5279,13 @@
   }
 
   function renderTLSContent(scan) {
-    const hosts = scan.hosts || [];
+    // §3.106: TLS facts ride the host rows the shell no longer carries;
+    // the tab shares the Hosts tab's cached fetch.
+    const payload = rowsFor(scan, "hosts");
+    if (payload.loading) {
+      return `<div class="muted">Loading host rows…</div>`;
+    }
+    const hosts = payload.rows;
     const tlsHosts = hosts.filter(h => h.tls_info);
 
     return `
@@ -3277,8 +5298,9 @@
         return `
           <details class="tls-host" open>
             <summary><strong>${esc(h.host)}</strong> — ${esc(tls.version)} · ${esc(tls.cipher_suite)} · ${tls.valid ? "<span class='ok'>Valid</span>" : "<span class='err'>Invalid</span>"}</summary>
-            <div class="muted">JA3: ${esc(tls.ja3 || "N/A")} | JA3S: ${esc(tls.ja3s || "N/A")} | Handshake: ${esc(tls.handshake_time + "ms")}</div>
-            <div class="muted">ALPN: ${esc(tls.alpn?.join(", ") || "N/A")} | OCSP Stapling: ${tls.ocsp_stapling ? "Yes" : "No"} | TLS Ticket: ${tls.tls_ticket ? "Yes" : "No"}</div>
+            <div class="muted">JA4S (wire): ${esc(tls.ja4s || "N/A")} | Client config hash (not JA3): ${esc(tls.client_config_sha256 || tls.ja3 || "N/A")}</div>
+            <div class="muted">ServerHello hash: ${esc(tls.server_hello_sha256 || tls.ja3s || "N/A")} | Handshake: ${esc((tls.handshake_ms ?? tls.handshake_time ?? "—") + "ms")}</div>
+            <div class="muted">ALPN: ${esc(tls.alpn?.join(", ") || "N/A")} | OCSP Stapling: ${tls.ocsp_stapling ? "Yes" : "No"} | TLS Ticket: ${tls.tls_ticket ? "Yes" : "No"} | ECH: ${h.ech_adserved ? "advertised" : "not advertised"}</div>
             ${tls.error ? `<div class="err">${esc(tls.error)}</div>` : ""}
             ${certs.length ? `
               <details>
@@ -3314,12 +5336,14 @@
     const optsLine = nucOpts
       ? `<div class="muted" style="margin-bottom:0.5rem">Configured: ${esc(JSON.stringify(nucOpts))}</div>`
       : "";
+    const nucleiSkipped = scan.options?.skip_nuclei === true;
     // A pass that was cut short is not a pass that found nothing. The stage
     // says so in the scan's warnings; this tab must not contradict it.
     const cutShort = (scan.warnings || []).find((w) => /nuclei stage cut short/i.test(w));
 
     return `
       ${optsLine}
+      ${nucleiSkipped ? `<p class="muted" style="margin-bottom:0.75rem">Nuclei was skipped for this scan (opted out at start or on the URI page). Crawl data, URLs, parameters and secrets are unaffected.</p>` : ""}
       ${nucleiRunning ? `<p class="muted" style="margin-bottom:0.75rem"><strong>Nuclei running.</strong> ${esc(prog.message || "Scanning prioritized URLs…")} Results appear here when the pass finishes (batch save — nothing streams into this tab mid-run). Default cap: 8 prioritised URLs unless the scan is unlimited; stage timeout ~15 minutes.</p>` : ""}
       ${cutShort ? `<div class="scan-banner" role="alert" style="margin-bottom:0.75rem"><span aria-hidden="true">⚠</span> ${esc(cutShort)} — an unfinished pass is not evidence that there is nothing to find.</div>` : ""}
       <div class="muted" style="margin-bottom: 1rem;">
@@ -3898,9 +5922,13 @@
 
   function paletteActions() {
     return [
+      { kind: "action", icon: "⌗", label: "Open tools", hint: "action", run: () => {
+        closePalette();
+        location.hash = "#/";
+      } },
       { kind: "action", icon: "＋", label: "New scan", hint: "action", run: () => {
         closePalette();
-        if (location.hash && location.hash !== "#/") location.hash = "#/";
+        if (location.hash !== "#/scan") location.hash = "#/scan";
         setTimeout(() => document.querySelector("input[name=domain]")?.focus(), 60);
       } },
       { kind: "action", icon: "≡", label: "Open history", hint: "action", run: () => {
@@ -3979,20 +6007,35 @@
 
   // The sticky header is static markup; keep its crumb and nav state in sync with the
   // hash route so the user always knows where they are (and where they can go back).
+  // The nav is contextual: the scanner's own views only make sense inside the
+  // scanner, and the platform home lists every tool.
   function updateChrome(parts) {
+    const section = parts[0] || "";
+    const inScan = section === "scan" || section === "history" || section === "agent";
     const crumb = document.querySelector(".crumb-current");
     if (crumb) {
-      crumb.textContent = parts[0] === "history" ? "Run history"
-        : parts[0] === "agent" ? "Agent activity"
-        : parts[0] === "scan" ? `Scan${parts[2] ? ` · ${parts[2]}` : ""}`
-        : "Launch scan";
+      crumb.textContent = parts.length === 0 ? "Tools"
+        : section === "history" ? "Run history"
+        : section === "agent" ? "Agent activity"
+        : section === "scan" ? `Scan${parts[2] ? ` · ${parts[2]}` : ""}`
+        : section === "m" ? `Network VAPT · ${parts[1] === "netvapt" ? "VAPT Assistant" : "Module"}`
+        : "Tools";
     }
-    const section = parts[0] || "";
-    document.querySelectorAll(".top nav a").forEach((a) => {
+    const moduleNav = document.getElementById("module-nav");
+    const scanNav = document.getElementById("scan-nav");
+    if (moduleNav) moduleNav.hidden = inScan;
+    if (scanNav) scanNav.hidden = !inScan;
+    // The switcher tracks the tool whose page is open: a netvapt route shows
+    // Network Recon, every scanner route shows JS Scanner, the landing keeps the
+    // default. Without this the switcher claims a tool the operator is not on,
+    // and "switching" back to it reads as a no-op.
+    syncToolSwitcher();
+    if (!inScan) return;
+    document.querySelectorAll("#scan-nav a").forEach((a) => {
       const href = a.getAttribute("href") || "";
       const active = (section === "history" && href === "#/history") ||
         (section === "agent" && href === "#/agent") ||
-        (section !== "history" && section !== "agent" && href === "#/");
+        (section === "scan" && href === "#/scan");
       if (active) a.setAttribute("aria-current", "page");
       else a.removeAttribute("aria-current");
     });
@@ -4048,6 +6091,16 @@
   // view. Opening the dashboard straight onto #/agent used to leave a blank
   // page for exactly that reason.
   route();
+  // The registry feeds the header switcher and the picker; load it once, so a
+  // deep link into the scanner still shows the right tool in the header.
+  const toolSwitcher = document.getElementById("tool-switcher");
+  if (toolSwitcher) {
+    toolSwitcher.addEventListener("change", (e) => {
+      const chosen = (state.modules || []).find((m) => m.id === e.target.value);
+      if (chosen && chosen.home_href) location.hash = chosen.home_href;
+    });
+  }
+  loadModules();
   // The Pi pill polls on every route, not just the Agent page: whether a
   // harness session is alive (and armed) is useful at a glance.
   refreshAgentPill();

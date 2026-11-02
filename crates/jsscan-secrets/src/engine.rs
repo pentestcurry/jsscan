@@ -132,6 +132,7 @@ impl<'a> State<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::expect_used)]
     fn scan_pattern(
         &mut self,
         pattern: &Pattern,

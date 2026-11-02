@@ -698,6 +698,7 @@ fn graphql_variables(var_list: &str) -> String {
 /// skeleton can carry it verbatim; the verb is bound from a router-style declaration in the
 /// same file (`router.get("/users/:id", …)`) and left empty when nothing declares it — the
 /// active verifier learns the rest.
+#[allow(clippy::expect_used)]
 pub fn path_params(body: &str, source_url: &str) -> Vec<ParamCandidate> {
     // The reference pattern is `/[:{](name)[}/]`; the trailing class is checked by hand
     // because a placeholder at the end of a literal is not a path parameter in Go either.

@@ -19,6 +19,8 @@ use crate::{binary_path, decode_events, DecodeError, Options, ScanResult};
 pub struct ProbeOutcome {
     pub result: ScanResult,
     pub timed_out: bool,
+    /// Killed at the operator's request (delete-while-running), not by the budget.
+    pub cancelled: bool,
 }
 
 /// Why a probe did not produce a result.
@@ -42,8 +44,8 @@ impl fmt::Display for ProbeFailure {
 /// The whole run's budget, derived rather than fixed.
 ///
 /// On-link a /24 costs one ARP per address, but a routed /24 costs one SYN per address per
-/// port, so the probe time scales with hosts × ports ÷ rate. The 30% and the 45 seconds are
-/// the helper's own setup and teardown.
+/// port, so the probe time scales with hosts × ports ÷ rate. The 45% covers the pacer's
+/// jitter plus the helper's retry and recheck passes; the 60 seconds are setup and teardown.
 pub fn budget(opts: &Options) -> Duration {
     let counted = crate::host_count(&opts.cidr);
     let hosts = if counted <= 0 { 1.0 } else { counted as f64 };
@@ -59,12 +61,21 @@ pub fn budget(opts: &Options) -> Duration {
     };
     let probe_seconds = hosts * ports / rate;
     let passive = Duration::from_millis(opts.passive_ms.max(0) as u64);
-    let total = passive + Duration::from_secs_f64(probe_seconds * 1.3) + Duration::from_secs(45);
+    let total = passive + Duration::from_secs_f64(probe_seconds * 1.45) + Duration::from_secs(60);
     total.min(Duration::from_secs(25 * 60))
 }
 
 /// Run the helper for `opts`, persisting nothing: the caller owns the store.
 pub fn probe(opts: &Options) -> Result<ProbeOutcome, ProbeFailure> {
+    probe_with_cancel(opts, None)
+}
+
+/// [`probe`] with an operator cancellation switch: setting the flag kills the
+/// helper at the next poll (100 ms) and the outcome comes back `cancelled`.
+pub fn probe_with_cancel(
+    opts: &Options,
+    cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<ProbeOutcome, ProbeFailure> {
     let helper = binary_path().map_err(ProbeFailure::Missing)?;
     let mut command = Command::new(&helper);
     command
@@ -102,24 +113,42 @@ pub fn probe(opts: &Options) -> Result<ProbeOutcome, ProbeFailure> {
     let stdout = child.stdout.take();
     let shared = Arc::new(Mutex::new(child));
     let timed_out = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::new(AtomicBool::new(false));
     let finished = Arc::new(AtomicBool::new(false));
 
     let watchdog = {
         let shared = Arc::clone(&shared);
         let timed_out = Arc::clone(&timed_out);
+        let cancelled = Arc::clone(&cancelled);
+        let operator_cancel = cancel.cloned();
         let finished = Arc::clone(&finished);
         let budget = budget(opts);
-        std::thread::spawn(move || {
-            std::thread::sleep(budget);
+        let deadline = std::time::Instant::now() + budget;
+        std::thread::spawn(move || loop {
             // A finished run must not be killed: the pid may already belong to another
             // process by the time the budget expires.
             if finished.load(Ordering::Relaxed) {
                 return;
             }
-            if let Ok(mut child) = shared.lock() {
-                timed_out.store(true, Ordering::Relaxed);
-                let _ = child.kill();
+            if operator_cancel
+                .as_ref()
+                .map(|flag| flag.load(Ordering::Relaxed))
+                .unwrap_or(false)
+            {
+                if let Ok(mut child) = shared.lock() {
+                    cancelled.store(true, Ordering::Relaxed);
+                    let _ = child.kill();
+                }
+                return;
             }
+            if std::time::Instant::now() >= deadline {
+                if let Ok(mut child) = shared.lock() {
+                    timed_out.store(true, Ordering::Relaxed);
+                    let _ = child.kill();
+                }
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         })
     };
 
@@ -155,6 +184,7 @@ pub fn probe(opts: &Options) -> Result<ProbeOutcome, ProbeFailure> {
             Ok(ProbeOutcome {
                 result,
                 timed_out: was_cut,
+                cancelled: cancelled.load(Ordering::Relaxed),
             })
         }
         Err(DecodeError::Permission(message)) => Err(ProbeFailure::Permission(message)),
@@ -163,6 +193,7 @@ pub fn probe(opts: &Options) -> Result<ProbeOutcome, ProbeFailure> {
                 return Ok(ProbeOutcome {
                     result: ScanResult::default(),
                     timed_out: true,
+                    cancelled: cancelled.load(Ordering::Relaxed),
                 });
             }
             Err(ProbeFailure::Helper(error.to_string()))

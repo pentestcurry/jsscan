@@ -8,8 +8,10 @@
 //!
 //! **Port scope.** This is the decoding and scope half: the event stream, the merged
 //! result, the CIDR bounds, the host count and the interface's scannable prefixes. Running
-//! the helper (`Probe`), enumerating interfaces and reverse DNS need OS access and a
-//! process group; they land with the netvapt routes, which is the only caller.
+//! the helper (`Probe`) and enumerating interfaces need OS access and a process
+//! group; they land with the netvapt routes, which is the only caller. Device names
+//! arrive as `hostnames` on the helper's host events — the helper reads them from
+//! the mDNS/LLMNR responses a device sends, so no resolver is needed here.
 
 use std::fmt;
 use std::io::BufRead;
@@ -38,14 +40,33 @@ pub struct Host {
     pub os_hint: String,
     pub ttl: i32,
     pub sources: Vec<String>,
+    /// Facts the device published about itself.
+    pub identity: Vec<String>,
     pub ports: Vec<Port>,
 }
 
 /// One TCP answer to a SYN probe.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Port {
     pub port: i32,
     pub state: String,
+    /// Canonical service name from the version pass (`nginx`, `microsoft-ds`).
+    #[serde(default)]
+    pub service: String,
+    /// Structured metadata from nmap's XML service element. These stay separate
+    /// from the display label so rules can use the actual product/version.
+    #[serde(default)]
+    pub product: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub extrainfo: String,
+    #[serde(default)]
+    pub cpe: Vec<String>,
+    #[serde(default)]
+    pub tunnel: String,
+    #[serde(default)]
+    pub method: String,
 }
 
 /// One run, already validated by the caller.
@@ -56,12 +77,18 @@ pub struct Options {
     pub passive_ms: i32,
     pub rate_pps: f64,
     pub ports: Vec<i32>,
-    /// Fill hostnames from reverse DNS when the probe finishes. Off by default so a test
-    /// or a caller that does not want resolver traffic stays quiet.
-    pub reverse_dns: bool,
     /// The targets sit behind the gateway rather than on the local segment: ARP is skipped
     /// and every SYN goes to the gateway's MAC.
     pub routed: bool,
+    /// Scan every TCP port instead of `ports`. Only external engines honour it; the
+    /// built-in helper is capped at 64 ports per run.
+    pub full_ports: bool,
+    /// Ask an external engine for its top-1000 port set. Ignored by the built-in probe.
+    pub top_ports: bool,
+    /// Run an `nmap -sV` pass over the open ports once the scan finishes.
+    pub service_detection: bool,
+    /// Use the deeper version probe (no `--version-light`) for the service pass.
+    pub advanced: bool,
 }
 
 /// What the run found.
@@ -121,13 +148,29 @@ struct Event {
     #[serde(default)]
     vendor: String,
     #[serde(default)]
+    hostnames: Vec<String>,
+    #[serde(default)]
     sources: Vec<String>,
+    #[serde(default)]
+    identity: Vec<String>,
     #[serde(default)]
     ttl: i32,
     #[serde(default)]
     port: i32,
     #[serde(default)]
     state: String,
+    /// Application identification emitted by the app-probe phase. Older helpers
+    /// omit these, so the defaults keep the decoder compatible.
+    #[serde(default)]
+    service: String,
+    #[serde(default)]
+    product: String,
+    #[serde(default)]
+    product_version: String,
+    #[serde(default)]
+    detail: String,
+    #[serde(default)]
+    method: String,
     #[serde(default)]
     packets_sent: i64,
     #[serde(default)]
@@ -182,9 +225,19 @@ pub fn decode_events(reader: impl BufRead) -> Result<ScanResult, DecodeError> {
                 if event.ttl > 0 {
                     host.ttl = event.ttl;
                 }
+                for name in event.hostnames {
+                    if !host.hostnames.contains(&name) {
+                        host.hostnames.push(name);
+                    }
+                }
                 for source in event.sources {
                     if !host.sources.contains(&source) {
                         host.sources.push(source);
+                    }
+                }
+                for fact in event.identity {
+                    if !host.identity.contains(&fact) {
+                        host.identity.push(fact);
                     }
                 }
             }
@@ -193,11 +246,43 @@ pub fn decode_events(reader: impl BufRead) -> Result<ScanResult, DecodeError> {
                     continue;
                 }
                 let host = host_mut(&mut by_ip, &event.ip);
-                host.ports.push(Port {
-                    port: event.port,
-                    state: event.state,
-                });
-                result.ports += 1;
+                // A SYN reply's TTL is visible even in routed mode, where ARP and
+                // link-local discovery are not: it is the one fact that fills the
+                // OS hint for a scan through a gateway.
+                if event.ttl > 0 && host.ttl == 0 {
+                    host.ttl = event.ttl;
+                }
+                if let Some(known) = host.ports.iter_mut().find(|known| known.port == event.port) {
+                    // A second event for the same port carries the application
+                    // identification; the original SYN answer keeps the state.
+                    if !event.service.is_empty() {
+                        known.service = event.service;
+                    }
+                    if !event.product.is_empty() {
+                        known.product = event.product;
+                    }
+                    if !event.product_version.is_empty() {
+                        known.version = event.product_version;
+                    }
+                    if !event.detail.is_empty() {
+                        known.extrainfo = event.detail;
+                    }
+                    if !event.method.is_empty() {
+                        known.method = event.method;
+                    }
+                } else {
+                    host.ports.push(Port {
+                        port: event.port,
+                        state: event.state,
+                        service: event.service,
+                        product: event.product,
+                        version: event.product_version,
+                        extrainfo: event.detail,
+                        method: event.method,
+                        ..Default::default()
+                    });
+                    result.ports += 1;
+                }
             }
             "done" => {
                 result.packets_sent = event.packets_sent;
@@ -215,6 +300,9 @@ pub fn decode_events(reader: impl BufRead) -> Result<ScanResult, DecodeError> {
 
     for host in &mut by_ip {
         host.ports.sort_by_key(|port| port.port);
+        if host.ttl > 0 && host.os_hint.is_empty() {
+            host.os_hint = os_hint(host.ttl).to_string();
+        }
     }
     by_ip.sort_by(|left, right| {
         if less_ip_string(&left.ip, &right.ip) {
@@ -229,6 +317,7 @@ pub fn decode_events(reader: impl BufRead) -> Result<ScanResult, DecodeError> {
     Ok(result)
 }
 
+#[allow(clippy::expect_used)]
 fn host_mut<'a>(hosts: &'a mut Vec<Host>, ip: &str) -> &'a mut Host {
     if let Some(index) = hosts.iter().position(|host| host.ip == ip) {
         return &mut hosts[index];
@@ -254,19 +343,45 @@ pub fn os_hint(ttl: i32) -> &'static str {
     }
 }
 
-/// Resolve the helper: an explicit override wins, then the repo build output, then PATH.
+/// Resolve the helper: an explicit override wins, then the deployment location
+/// (`bin/netprobe`), then the repo build output, then PATH.
+///
+/// Candidates that carry a path separator are checked **directly, relative to the
+/// working directory** — `./bin/netprobe` joined under every PATH directory is a
+/// different file that does not exist, and the PATH walk silently hid the deployed
+/// helper (found live: the LAN module's interface list came back empty with the
+/// helper sitting in `bin/`). Only the bare name walks PATH.
 pub fn binary_path() -> Result<String, String> {
     if let Ok(overridden) = std::env::var("JSSCAN_NETPROBE") {
         if !overridden.is_empty() {
             return Ok(overridden);
         }
     }
-    for candidate in ["./bin/netprobe", "netprobe"] {
-        if let Some(found) = lookup(candidate) {
-            return Ok(found);
+    first_existing(&[
+        "./bin/netprobe",
+        "netprobe/target/release/netprobe",
+        "netprobe",
+    ])
+    .ok_or_else(|| ERR_HELPER_MISSING.to_string())
+}
+
+/// The candidate scan behind [`binary_path`]: a candidate carrying a separator is
+/// checked **directly, relative to the working directory** — `./bin/netprobe`
+/// joined under every PATH directory is a different file that does not exist, and
+/// the PATH walk silently hid the deployed helper (found live: the LAN module's
+/// interface list came back empty with the helper sitting in `bin/`). Only a bare
+/// name walks PATH.
+fn first_existing(candidates: &[&str]) -> Option<String> {
+    for candidate in candidates {
+        if candidate.contains('/') {
+            if std::path::Path::new(candidate).is_file() {
+                return Some(candidate.to_string());
+            }
+        } else if let Some(found) = lookup(candidate) {
+            return Some(found);
         }
     }
-    Err(ERR_HELPER_MISSING.to_string())
+    None
 }
 
 fn lookup(name: &str) -> Option<String> {
@@ -284,7 +399,7 @@ pub mod interfaces;
 pub mod probe;
 
 pub use interfaces::{from_helper as interfaces_from_helper, interfaces, InterfaceInfo};
-pub use probe::{budget as probe_budget, probe, ProbeFailure, ProbeOutcome};
+pub use probe::{budget as probe_budget, probe, probe_with_cancel, ProbeFailure, ProbeOutcome};
 
 /// An IPv4 network, always masked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -470,10 +585,40 @@ fn parse_quad(text: &str) -> Result<[u8; 4], ()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_path_carrying_candidate_is_checked_directly_not_through_path() {
+        // The regression the live run found: "./bin/netprobe" sent through the PATH
+        // walk joins it under every PATH directory and never sees the file the
+        // operator deployed at the working directory. Absolute candidates prove the
+        // direct filesystem check without touching the process CWD.
+        let dir = std::env::temp_dir().join(format!("netprobe-resolve-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let helper = dir.join("netprobe");
+        std::fs::write(&helper, b"#!/bin/sh\n").expect("write");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+        let absolute = helper.to_string_lossy().into_owned();
+        assert_eq!(
+            first_existing(&[absolute.as_str()]).as_deref(),
+            Some(absolute.as_str()),
+            "the deployed helper is found where it was put"
+        );
+        assert!(
+            first_existing(&["/nonexistent/netprobe-placeholder"]).is_none(),
+            "a missing candidate resolves to nothing"
+        );
+        let _ = std::fs::remove_file(&helper);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
     const FIXTURE: &str = r#"{"v":1,"event":"hello","iface":"eth0","cidr":"192.168.1.0/24","capable":true}
-{"v":1,"event":"host","ip":"192.168.1.10","mac":"02:00:00:00:00:0a","sources":["passive-arp"]}
-{"v":1,"event":"host","ip":"192.168.1.9","sources":["mdns"]}
-{"v":1,"event":"host","ip":"192.168.1.10","sources":["mdns"],"ttl":64}
+{"v":1,"event":"host","ip":"192.168.1.10","mac":"02:00:00:00:00:0a","hostnames":["printer.local"],"sources":["passive-arp"]}
+{"v":1,"event":"host","ip":"192.168.1.9","hostnames":["nas"],"sources":["mdns"]}
+{"v":1,"event":"host","ip":"192.168.1.10","hostnames":["printer.local","printer.lan"],"sources":["mdns"],"ttl":64}
 {"v":1,"event":"port","ip":"192.168.1.10","port":443,"state":"open","ttl":64}
 {"v":1,"event":"port","ip":"192.168.1.10","port":22,"state":"closed","ttl":64}
 {"v":1,"event":"progress","phase":"syn","done":0,"total":12,"hosts":2}
@@ -495,6 +640,12 @@ mod tests {
         let tenth = &result.hosts[1];
         assert_eq!(tenth.mac, "02:00:00:00:00:0a");
         assert_eq!(tenth.ttl, 64);
+        assert_eq!(result.hosts[0].hostnames, vec!["nas"]);
+        assert_eq!(
+            tenth.hostnames,
+            vec!["printer.local", "printer.lan"],
+            "a repeated name is merged once"
+        );
         assert_eq!(tenth.sources, vec!["passive-arp", "mdns"]);
         assert_eq!(
             tenth.ports.iter().map(|port| port.port).collect::<Vec<_>>(),
@@ -504,6 +655,74 @@ mod tests {
         assert_eq!(tenth.ports[1].state, "open");
         assert_eq!(result.ports, 2);
         assert_eq!((result.packets_sent, result.duration_ms), (42, 61000));
+        assert_eq!(tenth.os_hint, "Linux/Unix", "TTL 64 reads as Linux/Unix");
+    }
+
+    #[test]
+    fn host_identity_facts_are_merged_once_per_host() {
+        let input = concat!(
+            r#"{"v":1,"event":"host","ip":"192.168.1.20","identity":["mdns:model=Printer 9000"]}"#,
+            "\n",
+            r#"{"v":1,"event":"host","ip":"192.168.1.20","identity":["mdns:model=Printer 9000","dhcp:vendor_class=MSFT 5.0"]}"#,
+            "\n",
+            r#"{"v":1,"event":"done","packets_sent":1,"duration_ms":5}"#,
+            "\n"
+        );
+        let result = decode(input).expect("decode");
+        assert_eq!(
+            result.hosts[0].identity,
+            vec![
+                "mdns:model=Printer 9000".to_string(),
+                "dhcp:vendor_class=MSFT 5.0".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_second_port_event_fills_the_service_without_duplicating_the_port() {
+        let input = concat!(
+            r#"{"v":1,"event":"port","ip":"192.168.1.10","port":8081,"state":"open","ttl":64}"#,
+            "\n",
+            r#"{"v":1,"event":"port","ip":"192.168.1.10","port":8081,"state":"open","service":"http","product":"nginx","product_version":"1.24.0","detail":"HTTP/1.1 200 OK","method":"app-probe"}"#,
+            "\n",
+            r#"{"v":1,"event":"done","packets_sent":2,"duration_ms":10}"#,
+            "\n"
+        );
+        let result = decode(input).expect("decode");
+        assert_eq!(result.ports, 1, "the second event updates, it does not add");
+        let port = &result.hosts[0].ports[0];
+        assert_eq!(port.service, "http");
+        assert_eq!(port.product, "nginx");
+        assert_eq!(port.version, "1.24.0");
+        assert_eq!(port.extrainfo, "HTTP/1.1 200 OK");
+        assert_eq!(port.method, "app-probe");
+        assert_eq!(port.state, "open", "the SYN answer keeps the state");
+    }
+
+    #[test]
+    fn a_syn_reply_ttl_fills_the_os_hint_even_without_arp() {
+        // Routed runs see no MAC and no link-local multicast, but every SYN reply
+        // carries the target's initial TTL — the one OS fact that survives a hop.
+        let input = concat!(
+            r#"{"v":1,"event":"host","ip":"192.168.1.61","sources":["syn"]}"#,
+            "
+",
+            r#"{"v":1,"event":"port","ip":"192.168.1.61","port":8443,"state":"open","ttl":127}"#,
+            "
+",
+            r#"{"v":1,"event":"port","ip":"192.168.1.61","port":445,"state":"open","ttl":126}"#,
+            "
+",
+            r#"{"v":1,"event":"done","packets_sent":9,"duration_ms":800}"#,
+            "
+"
+        );
+        let result = decode(input).expect("decode");
+        assert_eq!(result.hosts.len(), 1);
+        let host = &result.hosts[0];
+        assert_eq!(host.ttl, 127, "the first reply's TTL wins");
+        assert_eq!(host.os_hint, "Windows", "a 128-class TTL reads as Windows");
+        assert_eq!(host.mac, "", "routed mode sees no MAC — honestly empty");
     }
 
     #[test]

@@ -76,6 +76,7 @@ pub fn provider_patterns2() -> &'static [Pattern] {
     })
 }
 
+#[allow(clippy::expect_used)]
 pub fn monday_patterns() -> &'static [Pattern] {
     MONDAY.get_or_init(|| {
         vec![Pattern {
@@ -97,6 +98,7 @@ pub fn monday_patterns() -> &'static [Pattern] {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn built(
     regex: &str,
     type_name: &'static str,

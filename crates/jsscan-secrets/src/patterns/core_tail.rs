@@ -28,6 +28,7 @@ use crate::util::has_mixed_character_classes;
 
 static PATTERNS: OnceLock<Vec<Pattern>> = OnceLock::new();
 
+#[allow(clippy::expect_used)]
 pub fn core_tail_patterns() -> &'static [Pattern] {
     PATTERNS.get_or_init(|| {
         vec![
@@ -122,6 +123,7 @@ pub fn core_tail_patterns() -> &'static [Pattern] {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn plain(
     regex: &str,
     type_name: &'static str,

@@ -16,6 +16,7 @@
 //! The fetch is injected, so the whole pipeline is testable without a network — which
 //! is the only reason any of this has been verified at all.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -88,7 +89,7 @@ pub fn run_scan<F>(
     mut fetch: F,
 ) -> anyhow_like::Result<ScanReport>
 where
-    F: FnMut(&str) -> std::io::Result<Fetched>,
+    F: FnMut(&str) -> std::io::Result<Fetched> + Send,
 {
     // The anonymous crawl does not need to set headers; the auth-diff replay does. The
     // wrapper keeps every existing caller and test on the simple signature while the
@@ -109,7 +110,7 @@ pub fn run_scan_with_auth<F>(
     fetch: F,
 ) -> anyhow_like::Result<ScanReport>
 where
-    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched>,
+    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched> + Send,
 {
     run_pipeline(
         store,
@@ -134,7 +135,7 @@ pub fn run_scan_with_hub<F>(
     fetch: F,
 ) -> anyhow_like::Result<ScanReport>
 where
-    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched>,
+    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched> + Send,
 {
     run_pipeline(
         store,
@@ -160,7 +161,7 @@ pub fn run_scan_with_resolver<F>(
     fetch: F,
 ) -> anyhow_like::Result<ScanReport>
 where
-    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched>,
+    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched> + Send,
 {
     run_pipeline(
         store,
@@ -186,7 +187,7 @@ pub fn run_scan_cancellable<F>(
     fetch: F,
 ) -> anyhow_like::Result<ScanReport>
 where
-    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched>,
+    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched> + Send,
 {
     run_pipeline(
         store,
@@ -214,7 +215,7 @@ fn run_pipeline<F>(
     mut fetch: F,
 ) -> anyhow_like::Result<ScanReport>
 where
-    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched>,
+    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched> + Send,
 {
     // Options carries many fields the runner does not set; serde fills the rest with
     // the same defaults the Go request decoder applies.
@@ -286,28 +287,34 @@ where
     if options.enumerate && !options.domain.is_empty() {
         type Parse =
             fn(&str, &str, &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result<Vec<String>, String>;
-        let sources: [(&str, Parse); 6] = [
+        let sources: [(&str, &str, Parse); 6] = [
             (
+                "hackertarget",
                 jsscan_enum::sources::hackertarget::DEFAULT_ENDPOINT,
                 jsscan_enum::sources::hackertarget::collect,
             ),
             (
+                "wayback",
                 jsscan_enum::sources::wayback::DEFAULT_ENDPOINT,
                 jsscan_enum::sources::wayback::collect,
             ),
             (
+                "anubis",
                 jsscan_enum::sources::anubis::DEFAULT_ENDPOINT,
                 jsscan_enum::sources::anubis::collect,
             ),
             (
+                "urlscan",
                 jsscan_enum::sources::urlscan::DEFAULT_ENDPOINT,
                 jsscan_enum::sources::urlscan::collect,
             ),
             (
+                "ct",
                 jsscan_enum::sources::ct::DEFAULT_ENDPOINT,
                 jsscan_enum::sources::ct::collect,
             ),
             (
+                "certspotter",
                 jsscan_enum::sources::certspotter::DEFAULT_ENDPOINT,
                 jsscan_enum::sources::certspotter::collect,
             ),
@@ -315,7 +322,7 @@ where
 
         let mut bodies: std::collections::HashMap<String, Vec<u8>> =
             std::collections::HashMap::new();
-        for (endpoint, _) in sources {
+        for (_, endpoint, _) in sources {
             let url = jsscan_enum::sources::build_url(endpoint, &options.domain);
             if let Ok(page) = fetch(&url, &[]) {
                 if page.status == 200 {
@@ -351,12 +358,19 @@ where
         };
 
         let mut discovered = 0usize;
+        let mut name_sources: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut source_raw_counts: BTreeMap<String, usize> = BTreeMap::new();
         if github_entry.is_some() {
             let signed = |url: &str, _headers: &[(String, String)]| lookup(url);
             if let Ok(names) = jsscan_enum::sources::github::collect(&options.domain, &signed) {
                 for name in names {
                     if let Some(record) = jsscan_enum::normalize_subdomain(&name) {
                         if record.wildcard_parent.is_none() {
+                            name_sources
+                                .entry(record.name.clone())
+                                .or_default()
+                                .insert("github".to_string());
+                            *source_raw_counts.entry("github".to_string()).or_default() += 1;
                             seeds.push(format!("https://{}/", record.name));
                             discovered += 1;
                         }
@@ -364,16 +378,65 @@ where
                 }
             }
         }
-        for (endpoint, parse) in sources {
+        for (source, endpoint, parse) in sources {
             if let Ok(names) = parse(&options.domain, endpoint, &lookup) {
                 for name in names {
                     if let Some(record) = jsscan_enum::normalize_subdomain(&name) {
                         if record.wildcard_parent.is_none() {
+                            name_sources
+                                .entry(record.name.clone())
+                                .or_default()
+                                .insert(source.to_string());
+                            *source_raw_counts.entry(source.to_string()).or_default() += 1;
                             seeds.push(format!("https://{}/", record.name));
                             discovered += 1;
                         }
                     }
                 }
+            }
+        }
+        // The external enumerators run concurrently with each other and are bounded
+        // per tool, so one slow or broken binary cannot hold up the rest. The list
+        // lives on the scan row (the request's options), not on this in-memory job.
+        let external_tools = jsscan_store::read_scan::load_scan_row(store, scan_id)
+            .ok()
+            .flatten()
+            .map(|scan| scan.options.tools)
+            .unwrap_or_default();
+        for (source, names) in crate::tools::run_selected(
+            &options.domain,
+            &external_tools,
+            std::time::Duration::from_secs(120),
+        ) {
+            let count = names.len();
+            for name in names {
+                if let Some(record) = jsscan_enum::normalize_subdomain(&name) {
+                    if record.wildcard_parent.is_none() {
+                        name_sources
+                            .entry(record.name.clone())
+                            .or_default()
+                            .insert(source.clone());
+                        *source_raw_counts.entry(source.clone()).or_default() += 1;
+                        seeds.push(format!("https://{}/", record.name));
+                        discovered += 1;
+                    }
+                }
+            }
+            eprintln!("enumeration: {source} contributed {count} name(s)");
+        }
+        if !name_sources.is_empty() {
+            let rows: Vec<(String, Vec<String>)> = name_sources
+                .iter()
+                .map(|(name, sources)| {
+                    (
+                        name.clone(),
+                        sources.iter().cloned().collect::<Vec<String>>(),
+                    )
+                })
+                .collect();
+            match jsscan_store::merge_names(store, scan_id, &rows) {
+                Ok(count) => eprintln!("enumeration: stored {count} name(s)"),
+                Err(error) => eprintln!("enumerated names not stored: {error}"),
             }
         }
         // Duplicates are the crawl's problem, not the seed list's: the frontier
@@ -383,14 +446,13 @@ where
             // here — a name that does not resolve is still worth crawling on a target
             // that sits behind a split-horizon resolver — but the counts say what the
             // list is made of, and `unverified` is deliberately separate from
-            // `unresolved`.
-            let names: Vec<jsscan_enum::resolve::Name> = seeds
+            // `unresolved`. Resolve the unique discovered names, not the duplicate seed
+            // list, so the budget is spent once per name.
+            let names: Vec<jsscan_enum::resolve::Name> = name_sources
                 .iter()
-                .filter_map(|seed| url::Url::parse(seed).ok())
-                .filter_map(|parsed| parsed.host_str().map(|host| host.to_string()))
-                .map(|host| jsscan_enum::resolve::Name {
-                    name: host,
-                    sources: vec!["enumeration".to_string()],
+                .map(|(name, sources)| jsscan_enum::resolve::Name {
+                    name: name.clone(),
+                    sources: sources.iter().cloned().collect(),
                 })
                 .collect();
 
@@ -403,21 +465,108 @@ where
                 "enumeration: {discovered} candidate names; {} resolve, {} do not, {} unverified",
                 report.resolved, report.unresolved, report.unverified
             );
+
+            let mut source_name_counts: BTreeMap<String, usize> = BTreeMap::new();
+            let mut source_sole_counts: BTreeMap<String, usize> = BTreeMap::new();
+            let mut confirmed = 0usize;
+            let mut sole = 0usize;
+            for sources in name_sources.values() {
+                for source in sources {
+                    *source_name_counts.entry(source.clone()).or_default() += 1;
+                }
+                if sources.len() >= 2 {
+                    confirmed += 1;
+                } else if sources.len() == 1 {
+                    sole += 1;
+                    for source in sources {
+                        *source_sole_counts.entry(source.clone()).or_default() += 1;
+                    }
+                }
+            }
+            let summary = json!({
+                "wildcarded": false,
+                "counts": {
+                    "collected": discovered,
+                    "unique": name_sources.len(),
+                    "confirmed": confirmed,
+                    "sole": sole,
+                    "dropped_unresolvable": 0,
+                },
+                "source_counts": source_raw_counts,
+                "source_name_counts": source_name_counts,
+                "source_sole_counts": source_sole_counts,
+                "source_resolves": report.source_resolves,
+                "source_totals": report.source_totals,
+            });
+            if let Err(error) = jsscan_store::set_enum_summary(store, scan_id, &summary) {
+                eprintln!("enumeration summary not stored: {error}");
+            }
         }
     }
+
+    // Enumerators overlap heavily. Dedupe before liveness so the probe budget is spent
+    // once per name and the live stage does not warn about thousands of duplicate seeds.
+    seeds.sort();
+    seeds.dedup();
 
     // The liveness stage runs before the crawl and writes the host rows: the crawl should
     // visit names that answer, and a catch-all vhost must be excluded here rather than
     // crawled and reported as hundreds of live pages.
+    publisher.emit(
+        "probing",
+        50,
+        &format!("live-checking {} hosts", seeds.len()),
+    );
     let mut live_probes: u64 = 0;
     let live = {
         let mut probe = |url: &str| {
             live_probes += 1;
             fetch(url, &[])
         };
-        crate::live::stage(store, scan_id, &options.domain, &seeds, resolve, &mut probe)
-            .map_err(|error| error.to_string())?
+        let progress = |done: usize, total: usize| {
+            let pct: i64 = 50 + (done * 45).checked_div(total).unwrap_or(0) as i64;
+            publisher.emit("probing", pct, &format!("checked {done}/{total} hosts"));
+        };
+        crate::live::stage(
+            store,
+            scan_id,
+            &options.domain,
+            &seeds,
+            resolve,
+            &mut probe,
+            &cancel,
+            Some(&progress),
+            Some(&publisher),
+        )
+        .map_err(|error| error.to_string())?
     };
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Err(error) = store.set_stopped_stage(scan_id, "probing") {
+            eprintln!("stopped stage not stored: {error}");
+        }
+        if let Err(error) = store.set_status(
+            scan_id,
+            Status::Stopped,
+            "stopped — partial live results kept",
+        ) {
+            eprintln!("scan status not stored: {error}");
+        }
+        publisher.stopped("stopped — partial live results kept");
+        return Ok(ScanReport {
+            scan_id: scan_id.to_string(),
+            ..Default::default()
+        });
+    }
+    publisher.emit(
+        "probing",
+        95,
+        &format!(
+            "alive={} dead={} no_http={}",
+            live.counts.get("alive").copied().unwrap_or(0),
+            live.counts.get("dead").copied().unwrap_or(0),
+            live.counts.get("no_http").copied().unwrap_or(0)
+        ),
+    );
     let crawl_seeds: Vec<String> = if live.alive.is_empty() {
         seeds.to_vec()
     } else {
@@ -628,7 +777,9 @@ where
                     })
                     .collect();
                 evidence_rows = rows.len();
-                let _ = jsscan_store::write::insert_evidence(store, scan_id, &rows);
+                if let Err(error) = jsscan_store::write::insert_evidence(store, scan_id, &rows) {
+                    eprintln!("evidence rows not stored: {error}");
+                }
             }
         }
     }
@@ -651,7 +802,11 @@ where
                 .and_then(|parsed| parsed.host_str().map(|host| host.to_string()))
                 .unwrap_or_default();
             let names = jsscan_crawl::cap_source_names(&payload.names);
-            let _ = jsscan_store::insert_source_names(store, scan_id, &host, map_url, &names);
+            if let Err(error) =
+                jsscan_store::insert_source_names(store, scan_id, &host, map_url, &names)
+            {
+                eprintln!("source names not stored: {error}");
+            }
             source_names = names.len();
         }
         for (index, name) in payload.sources.iter().enumerate() {
@@ -792,8 +947,17 @@ where
     // failed. "Stopped with partial data" and "no page could be fetched" are different
     // outcomes and must not share a status.
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        let _ = store.set_stopped_stage(scan_id, "crawling");
-        let _ = store.set_status(scan_id, Status::Stopped, "stopped — partial crawl kept");
+        if let Err(error) = jsscan_store::save_crawl_summary(store, scan_id, "mild") {
+            eprintln!("crawl summary not stored: {error}");
+        }
+        if let Err(error) = store.set_stopped_stage(scan_id, "crawling") {
+            eprintln!("stopped stage not stored: {error}");
+        }
+        if let Err(error) =
+            store.set_status(scan_id, Status::Stopped, "stopped — partial crawl kept")
+        {
+            eprintln!("scan status not stored: {error}");
+        }
         publisher.stopped("stopped — partial crawl kept");
         return Ok(ScanReport {
             scan_id: scan_id.to_string(),
@@ -806,7 +970,9 @@ where
     if outcome.visits.is_empty() {
         if let Some((url, message)) = outcome.errors.first() {
             let detail = format!("no page could be fetched ({url}: {message})");
-            let _ = store.set_status(scan_id, Status::Error, &detail);
+            if let Err(error) = store.set_status(scan_id, Status::Error, &detail) {
+                eprintln!("scan status not stored: {error}");
+            }
             // The terminal frame is the queue's to publish: it is the layer that knows
             // whether this run was one of its jobs, and a second terminal frame would
             // close a subscriber that is about to be told the same thing again.
@@ -884,11 +1050,21 @@ where
     // The post-crawl vulnerability pass runs over the scan's whole stored URL set, not just
     // this run's crawl output: a rescan skips pages it already has, and the scan can still
     // hold thousands of URLs worth testing. Off unless the process enabled it.
-    let nuclei_rows = if nuclei_stage_enabled() {
+    // A scan can opt out of the vulnerability pass without losing its crawl.
+    let skip_nuclei = jsscan_store::read_scan::load_scan_row(store, scan_id)
+        .ok()
+        .flatten()
+        .map(|scan| scan.options.skip_nuclei)
+        .unwrap_or(false);
+    let nuclei_rows = if nuclei_stage_enabled() && !skip_nuclei {
         nuclei::run_nuclei_pass(store, scan_id)
     } else {
         0
     };
+
+    if let Err(error) = jsscan_store::save_crawl_summary(store, scan_id, "mild") {
+        eprintln!("crawl summary not stored: {error}");
+    }
 
     let mut report = ScanReport {
         scan_id: scan_id.to_string(),
@@ -990,7 +1166,7 @@ fn timed_fetch<'a, F>(
     samples: &'a std::cell::RefCell<Vec<Sample>>,
 ) -> impl FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched> + 'a
 where
-    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched>,
+    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched> + Send,
 {
     move |url: &str, headers: &[(String, String)]| {
         let start = std::time::Instant::now();
@@ -1201,7 +1377,9 @@ pub fn replay_auth(
     if rows.is_empty() {
         return 0;
     }
-    let _ = jsscan_store::write::insert_authdiff(store, scan_id, &rows);
+    if let Err(error) = jsscan_store::write::insert_authdiff(store, scan_id, &rows) {
+        eprintln!("authdiff rows not stored: {error}");
+    }
     rows.len()
 }
 
@@ -1254,10 +1432,14 @@ pub fn store_url(store: &Store, scan_id: &str, url: &str, fetched: &Fetched) -> 
     };
 
     let writer = jsscan_store::BatchWriter::new(store.clone(), scan_id, 0, Duration::ZERO);
-    if writer.add_url(row).is_err() {
+    if let Err(error) = writer.add_url(row) {
+        eprintln!("page row not queued: {error}");
         return 0;
     }
-    let _ = writer.flush();
+    if let Err(error) = writer.flush() {
+        eprintln!("page row not stored: {error}");
+        return 0;
+    }
     1
 }
 
@@ -1288,7 +1470,10 @@ pub fn scan_and_store(store: &Store, scan_id: &str, url: &str, body: &[u8]) -> u
             written += 1;
         }
     }
-    let _ = writer.flush();
+    if let Err(error) = writer.flush() {
+        eprintln!("secret rows not stored for {url}: {error}");
+        return 0;
+    }
     written
 }
 
@@ -1304,6 +1489,7 @@ pub mod params;
 pub mod routes;
 pub mod signals_stage;
 pub mod supervisor;
+pub mod tools;
 pub mod verify;
 pub mod wasm_stage;
 pub use hub::{Hub, Publisher, StreamEvent, Subscription};
@@ -1555,7 +1741,7 @@ mod tests {
             second_headers: Vec::new(),
             archived_bundles: false,
         };
-        let requested = std::cell::RefCell::new(Vec::new());
+        let requested = std::sync::Mutex::new(Vec::new());
 
         let _ = run_scan(
             &store,
@@ -1563,7 +1749,10 @@ mod tests {
             &options,
             &["https://a.test/app.js".to_string()],
             |url| {
-                requested.borrow_mut().push(url.to_string());
+                requested
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(url.to_string());
                 let (body, content_type) = if url.ends_with(".map") {
                     (
                         br#"{"version":3,"sources":["https://other.test/x.ts"],"mappings":"AAAA"}"#
@@ -1588,9 +1777,12 @@ mod tests {
             },
         );
 
-        let requested = requested.into_inner();
         assert!(
-            !requested.iter().any(|url| url.contains("other.test")),
+            !requested
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .any(|url| url.contains("other.test")),
             "a source on another host must never be requested: {requested:?}"
         );
 
@@ -1608,7 +1800,7 @@ mod tests {
             second_headers: Vec::new(),
             archived_bundles: false,
         };
-        let requested = std::cell::RefCell::new(Vec::new());
+        let requested = std::sync::Mutex::new(Vec::new());
 
         let _ = run_scan(
             &store,
@@ -1616,7 +1808,10 @@ mod tests {
             &options,
             &["https://a.test/app.js".to_string()],
             |url| {
-                requested.borrow_mut().push(url.to_string());
+                requested
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(url.to_string());
                 let (body, content_type) = if url.ends_with("/robots.txt") {
                     (b"User-agent: *\nDisallow: /src/\n".to_vec(), "text/plain")
                 } else if url.ends_with(".map") {
@@ -1645,13 +1840,20 @@ mod tests {
             },
         );
 
-        let requested = requested.into_inner();
         assert!(
-            !requested.iter().any(|url| url.ends_with("/src/a.ts")),
+            !requested
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .any(|url| url.ends_with("/src/a.ts")),
             "a disallowed source must not be requested: {requested:?}"
         );
         assert!(
-            requested.iter().any(|url| url.ends_with("/public/b.ts")),
+            requested
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .any(|url| url.ends_with("/public/b.ts")),
             "an allowed source must still be fetched: {requested:?}"
         );
 
@@ -1670,7 +1872,7 @@ mod tests {
             archived_bundles: false,
         };
 
-        let requested = std::cell::RefCell::new(Vec::new());
+        let requested = std::sync::Mutex::new(Vec::new());
         let _ = run_scan(
             &store,
             "scan9",
@@ -1680,7 +1882,10 @@ mod tests {
                 "https://b.test/app.js".to_string(),
             ],
             |url| {
-                requested.borrow_mut().push(url.to_string());
+                requested
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(url.to_string());
                 let (body, content_type) = if url.starts_with("https://a.test/robots.txt") {
                     (b"User-agent: *\nDisallow: /src/\n".to_vec(), "text/plain")
                 } else if url.starts_with("https://b.test/robots.txt") {
@@ -1708,13 +1913,20 @@ mod tests {
             },
         );
 
-        let requested = requested.into_inner();
         assert!(
-            !requested.iter().any(|url| url == "https://a.test/src/a.ts"),
+            !requested
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .any(|url| url == "https://a.test/src/a.ts"),
             "a.test forbids /src/: {requested:?}"
         );
         assert!(
-            requested.iter().any(|url| url == "https://b.test/src/a.ts"),
+            requested
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .any(|url| url == "https://b.test/src/a.ts"),
             "b.test allows it, so its own policy must apply: {requested:?}"
         );
 
@@ -1773,7 +1985,7 @@ mod tests {
             second_headers: Vec::new(),
             archived_bundles: false,
         };
-        let requested = std::cell::RefCell::new(Vec::new());
+        let requested = std::sync::Mutex::new(Vec::new());
 
         // A resolver that resolves nothing keeps this test about enumeration: with a real
         // lookup the seed list would depend on the machine's DNS, and every `.test` name
@@ -1785,7 +1997,10 @@ mod tests {
             &["https://example.com/".to_string()],
             &|_host: &str| Vec::new(),
             |url, _headers| {
-                requested.borrow_mut().push(url.to_string());
+                requested
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(url.to_string());
                 let body = if url.contains("hackertarget") {
                     b"api.example.com,93.184.216.34\n".to_vec()
                 } else if url.contains("cdx") {
@@ -1812,10 +2027,13 @@ mod tests {
         )
         .expect("scan");
 
-        let requested = requested.into_inner();
         for source in ["hackertarget", "cdx", "anubis", "urlscan"] {
             assert!(
-                requested.iter().any(|url| url.contains(source)),
+                requested
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .iter()
+                    .any(|url| url.contains(source)),
                 "the {source} source must be asked for: {requested:?}"
             );
         }
@@ -1844,6 +2062,29 @@ mod tests {
             );
         }
         assert!(report.pages >= 5, "four discovered hosts plus the seed");
+
+        let names = jsscan_store::load_names(&store, "scanEnum").expect("names");
+        let api = names
+            .iter()
+            .find(|name| name.name == "api.example.com")
+            .expect("the enumerated name is stored");
+        assert!(api.sources.contains(&"hackertarget".to_string()));
+        assert!(names.iter().any(|name| name.name == "wayback.example.com"
+            && name.sources.contains(&"wayback".to_string())));
+
+        let shell = jsscan_store::read_scan::get_scan_shell_json(&store, "scanEnum")
+            .expect("shell")
+            .expect("row");
+        assert_eq!(shell["enum"]["counts"]["unique"].as_u64(), Some(4));
+        assert_eq!(shell["enum"]["counts"]["sole"].as_u64(), Some(4));
+        assert_eq!(
+            shell["enum"]["source_name_counts"]["hackertarget"].as_u64(),
+            Some(1)
+        );
+        assert!(
+            shell["crawl"]["counts"]["urls"].as_u64().unwrap_or(0) >= 4,
+            "the crawl summary is written from stored URL rows"
+        );
     }
 
     #[test]

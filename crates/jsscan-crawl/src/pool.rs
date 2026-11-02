@@ -41,6 +41,7 @@ impl<T> Pool<T> {
     /// Borrow the pooled entry for `key`, opening one if there is none.
     ///
     /// `open` runs only on a miss, so the count of calls *is* the count of connections.
+    #[allow(clippy::expect_used)]
     pub fn get_or_open<E>(
         &mut self,
         key: &str,

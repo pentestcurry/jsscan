@@ -119,6 +119,10 @@ pub struct Options {
     pub auto_crawl: Option<bool>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub unlimited: bool,
+    /// Skip the post-crawl nuclei pass for this scan. The crawl, its URLs,
+    /// parameters and secrets are unaffected — only the vulnerability pass is.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skip_nuclei: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub archived_bundles: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -220,7 +224,11 @@ pub struct SecretRow {
     pub description: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub type_field: String,
-    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    #[serde(
+        default,
+        skip_serializing_if = "is_zero_f64",
+        serialize_with = "go_float"
+    )]
     pub entropy: f64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub confidence: String,
@@ -245,6 +253,17 @@ pub struct SecretRow {
     pub occurrences: u32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub verify_detail: String,
+}
+
+/// Serialize a float the way Go's `encoding/json` does: a whole value carries no
+/// `.0` (`6`, not `6.0`), because the stored rows were written by Go and every
+/// reader that diffs bytes sees the difference.
+fn go_float<S: serde::Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+    if value.fract() == 0.0 && value.abs() < 1e15 {
+        serializer.serialize_i64(*value as i64)
+    } else {
+        serializer.serialize_f64(*value)
+    }
 }
 
 fn is_zero_f64(value: &f64) -> bool {
@@ -496,11 +515,11 @@ pub struct ParamRow {
     /// query | body_json | graphql | path
     #[serde(default)]
     pub param_type: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub http_method: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub endpoint: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub body_shape: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub content_type: String,

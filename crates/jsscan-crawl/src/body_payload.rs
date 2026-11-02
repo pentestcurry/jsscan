@@ -217,6 +217,7 @@ pub fn mutate_body_identifier(payload: &[u8], observed: &ObservedValues) -> Opti
     serde_json::to_string(&body).ok()
 }
 
+#[allow(clippy::expect_used)]
 fn collect_identifiers(
     value: &Value,
     path: &mut Vec<String>,

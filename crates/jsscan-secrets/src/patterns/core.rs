@@ -345,6 +345,7 @@ pub fn core_patterns() -> &'static [Pattern] {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn built(
     regex: &str,
     type_name: &'static str,
@@ -367,6 +368,7 @@ fn built(
 
 /// A detector whose keyword is the whole rule; the Go original carries no
 /// validator either.
+#[allow(clippy::expect_used)]
 fn plain(
     regex: &str,
     type_name: &'static str,

@@ -105,8 +105,11 @@ fn serve_connection(mut stream: TcpStream, app: &App) -> io::Result<()> {
         }
     };
 
+    let mut head_only_issued = false;
     let response = match parse_request_line(&head) {
         Some(request) => {
+            let head_only = request.method.eq_ignore_ascii_case("HEAD");
+            head_only_issued = head_only;
             let request = request.with_body(body);
             // The live routes keep the socket open and write frames as they arrive, so
             // they cannot go through the buffered response path.
@@ -115,20 +118,28 @@ fn serve_connection(mut stream: TcpStream, app: &App) -> io::Result<()> {
                     return write_stream(&mut stream, plan);
                 }
                 Some(Err(response)) => response,
-                None => app.handle(&request),
+                None => {
+                    let mut response = app.handle(&request);
+                    // A HEAD is answered by the GET handler with the body suppressed,
+                    // the way Go's mux does: same status, same headers, no bytes.
+                    if head_only {
+                        response.body.clear();
+                    }
+                    response
+                }
             }
         }
         None => api::Response::json(400, serde_json::json!({ "error": "bad request line" })),
     };
 
-    stream.write_all(&api::to_bytes(&response))?;
+    stream.write_all(&api::to_bytes_for(&response, head_only_issued))?;
     stream.flush()
 }
 
 /// Write a streaming response: a chunked head, then each frame as the plan produces it.
 fn write_stream(stream: &mut TcpStream, plan: api::StreamPlan) -> io::Result<()> {
     let mut head = format!(
-        "HTTP/1.1 {} {}\r\ncontent-type: {}\r\ntransfer-encoding: chunked\r\nconnection: close\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n",
         plan.status,
         if plan.status == 200 { "OK" } else { "Error" },
         plan.content_type
@@ -348,11 +359,11 @@ mod tests {
 
         assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
         assert!(
-            response.contains("content-type: text/event-stream"),
+            response.contains("Content-Type: text/event-stream"),
             "{response}"
         );
         assert!(
-            response.contains("transfer-encoding: chunked"),
+            response.contains("Transfer-Encoding: chunked"),
             "{response}"
         );
         assert!(response.contains("data: "), "{response}");

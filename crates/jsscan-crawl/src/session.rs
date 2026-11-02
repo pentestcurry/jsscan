@@ -19,7 +19,7 @@ use std::net::TcpStream;
 use std::sync::Arc;
 
 use jsscan_net::client::ClientProfile;
-use rustls::pki_types::ServerName;
+use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConnection, StreamOwned};
 use url::Url;
 
@@ -58,6 +58,20 @@ impl Write for Stream {
         match self {
             Stream::Plain(stream) => stream.flush(),
             Stream::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+impl Stream {
+    /// The certificate chain the peer presented, when the stream speaks TLS.
+    ///
+    /// The handshake accepted any certificate (the target stages record validity as a
+    /// finding rather than refusing), so the chain is unverified bytes — the caller
+    /// decides what it means.
+    pub fn peer_certificates(&self) -> Option<Vec<CertificateDer<'static>>> {
+        match self {
+            Stream::Plain(_) => None,
+            Stream::Tls(stream) => Some(stream.conn.peer_certificates()?.to_vec()),
         }
     }
 }
@@ -144,6 +158,26 @@ impl Session {
         extra: &[(String, String)],
         body: &[u8],
     ) -> io::Result<Fetched> {
+        self.probe_with_certs(method, url, profile, user_agent, extra, body)
+            .map(|(fetched, _)| fetched)
+    }
+
+    /// One verification probe, also returning the certificate chain the peer
+    /// presented.
+    ///
+    /// The live stage needs the chain to decide `tls_valid` — whether the
+    /// certificate the host served is one a browser would accept — and the probe
+    /// connection is the only place that chain exists. Everything else is
+    /// `probe` exactly.
+    pub fn probe_with_certs(
+        &mut self,
+        method: &str,
+        url: &str,
+        profile: &ClientProfile,
+        user_agent: &str,
+        extra: &[(String, String)],
+        body: &[u8],
+    ) -> io::Result<(Fetched, Option<Vec<CertificateDer<'static>>>)> {
         let parsed = Url::parse(url)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
         let host = parsed.host_str().unwrap_or_default().to_string();
@@ -158,12 +192,15 @@ impl Session {
         let opens_before = self.pool.opens();
         let result = {
             let connection = self.pool.get_or_open(&key, || open(url, profile))?;
-            connection.send(method, url, &headers, body, cap, true)
+            let sent = connection.send(method, url, &headers, body, cap, true);
+            let certs = connection.stream().peer_certificates();
+            (sent, certs)
         };
         remember_reuse(self.pool.opens() == opens_before);
 
-        match result {
-            Ok(response) => Ok(response),
+        let (response, certs) = result;
+        match response {
+            Ok(fetched) => Ok((fetched, certs)),
             Err(error) => {
                 self.pool.discard(&key);
                 Err(error)
@@ -222,7 +259,10 @@ impl Session {
 }
 
 /// Open a fresh connection for a URL.
-fn open(url: &str, profile: &ClientProfile) -> io::Result<Connection<Stream>> {
+///
+/// Public because the live stage's probe is one guarded socket per request — Go's
+/// `DisableKeepAlives` — and builds the same connection the pool would, without one.
+pub fn open(url: &str, profile: &ClientProfile) -> io::Result<Connection<Stream>> {
     let parsed = Url::parse(url)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     let socket = connect(url)?;

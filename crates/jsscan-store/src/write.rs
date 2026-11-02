@@ -17,6 +17,7 @@
 //!   `flush_locked` refuses to run once closed — the wrong order dropped every
 //!   row still buffered at teardown.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -161,6 +162,62 @@ pub struct EvidenceRow {
     pub detail: String,
     pub note: String,
     pub fetched_at: String,
+}
+
+/// Replace a scan's enumeration summary. Kept separate from `merge_names`
+/// because resolution produces the counts after the names are merged.
+pub fn set_enum_summary(store: &Store, scan_id: &str, summary: &serde_json::Value) -> Result<()> {
+    store.db().execute(
+        "UPDATE scans SET enum_json=?1 WHERE id=?2",
+        params![summary.to_string(), scan_id],
+    )?;
+    Ok(())
+}
+
+/// Merge enumerated names into `scan_names`, unioning sources per name.
+///
+/// Ported from Go's `MergeEnum`: a rescan accumulates names instead of
+/// replacing them, and a name reported by two sources keeps both. The whole
+/// set is rewritten in one transaction because the table's primary key is the
+/// dedupe and a partial merge would leave a half-updated source list.
+pub fn merge_names(store: &Store, scan_id: &str, names: &[(String, Vec<String>)]) -> Result<usize> {
+    if names.is_empty() {
+        return Ok(0);
+    }
+    let mut merged: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for row in crate::read_scan::load_names(store, scan_id)? {
+        merged.insert(row.name, row.sources.into_iter().collect());
+    }
+    for (name, sources) in names {
+        let name = name.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        let entry = merged.entry(name).or_default();
+        for source in sources {
+            let source = source.trim();
+            if !source.is_empty() {
+                entry.insert(source.to_string());
+            }
+        }
+    }
+    let mut conn = store.db();
+    let transaction = conn.transaction()?;
+    transaction.execute("DELETE FROM scan_names WHERE scan_id=?1", params![scan_id])?;
+    {
+        let mut statement = transaction
+            .prepare("INSERT INTO scan_names (scan_id, name, sources_json) VALUES (?1, ?2, ?3)")?;
+        for (name, sources) in &merged {
+            let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
+            statement.execute(params![
+                scan_id,
+                name,
+                serde_json::to_string(&sources).unwrap_or_else(|_| "[]".to_string())
+            ])?;
+        }
+    }
+    transaction.commit()?;
+    Ok(merged.len())
 }
 
 /// Store the original identifiers a source map names.

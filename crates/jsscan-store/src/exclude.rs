@@ -13,11 +13,13 @@ use regex::Regex;
 
 use crate::store::Store;
 
+#[allow(clippy::expect_used)]
 fn numbered_prefix() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)^\s*(?:\d+[.)\-:\]]\s*|\d+\s+)").expect("numbering"))
 }
 
+#[allow(clippy::expect_used)]
 fn bullet_prefix() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)^\s*[-*•]\s+").expect("bullet"))

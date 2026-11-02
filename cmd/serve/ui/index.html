@@ -6,32 +6,45 @@
   <meta name="color-scheme" content="dark light" />
   <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f4f6fc" />
   <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0b1220" />
-  <meta name="description" content="JS Scanner — local attack-surface dashboard: subdomain enumeration, URI crawling, secret detection, TLS analysis and differential auth replay." />
+  <meta name="description" content="Local attack-surface platform: each tool runs on loopback against one target, from JavaScript secret scanning to the next tool added here." />
   <meta name="jsscan-build" content="{{BUILD}}" />
-  <title>JS Scanner</title>
+  <title>Attack Surface Platform</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/assets/styles.css" />
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%234f6ef7'/%3E%3Ctext x='16' y='21' font-family='Arial' font-size='11' font-weight='700' fill='white' text-anchor='middle'%3EJS%3C/text%3E%3C/svg%3E" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%234f6ef7'/%3E%3Ctext x='16' y='21' font-family='Arial' font-size='11' font-weight='700' fill='white' text-anchor='middle'%3EAS%3C/text%3E%3C/svg%3E" />
 </head>
 <body>
   <a href="#app" class="skip-link">Skip to main content</a>
   <div class="noise" aria-hidden="true"></div>
   <header class="top">
-    <div class="crumb-home">⌂</div>
-    <a class="brand-mini" href="#/">JS Scanner</a>
+    <a class="brand-mini" href="#/" aria-label="Attack Surface Platform — home">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3.2 4.8 6v5.6c0 4.1 3 7.6 7.2 8.9 4.2-1.3 7.2-4.8 7.2-8.9V6L12 3.2Z" />
+          <circle cx="12" cy="10.8" r="2.4" />
+          <path d="M12 6.4v1.9M12 13.3v1.9M7.6 10.8h1.9M14.5 10.8h1.9" />
+        </svg>
+      </span>
+      <span class="brand-label" data-brand>Attack Surface Platform</span>
+    </a>
     <span class="crumb-slash">/</span>
-    <span class="crumb-current">Launch scan</span>
-    <nav>
-      <a href="#/" aria-current="page">Launch scan</a>
+    <span class="crumb-current">Tools</span>
+    <select class="tool-switcher" id="tool-switcher" aria-label="Switch tool" title="Registered tools"></select>
+    <nav id="module-nav">
+      <a href="#/" aria-current="page">Tools</a>
+      <a href="#/m/netvapt/engagements" data-module-link="netvapt">VAPT Assistant</a>
+    </nav>
+    <nav id="scan-nav" hidden>
+      <a href="#/scan">Launch scan</a>
       <a href="#/history">Run history</a>
       <a href="#/agent">Agent</a>
     </nav>
     <a class="top-status agent-pill" id="agent-pill" href="#/agent" title="Pi harness activity — click for the live log">
       <span class="agent-dot" aria-hidden="true"></span><span id="agent-pill-text">Pi: —</span>
     </a>
-    <div class="top-status"><span class="live-dot" aria-hidden="true"></span>Scanner online</div>
+    <div class="top-status"><span class="live-dot" aria-hidden="true"></span>Local</div>
     <button class="theme-toggle" id="theme-toggle" aria-label="Toggle dark/light mode" title="Toggle theme (T)">
       <span class="theme-icon" aria-hidden="true">🌙</span>
       <span class="theme-text">Dark</span>
@@ -39,7 +52,7 @@
   </header>
   <main id="app"></main>
   <footer class="foot">
-    <span>JS Scanner — local security dashboard</span>
+    <span data-brand>Attack Surface Platform</span>
     <span class="muted">Loopback only · Data under <code>data/</code> is sensitive</span>
     <span class="muted" title="Build stamp — if this differs from the server, reload">build {{BUILD}}</span>
   </footer>
@@ -54,7 +67,7 @@
         <tbody>
           <tr><td><kbd>Ctrl</kbd>+<kbd>K</kbd></td><td>Open command palette</td></tr>
           <tr><td><kbd>T</kbd></td><td>Toggle dark/light theme</td></tr>
-          <tr><td><kbd>N</kbd></td><td>New scan (from home)</td></tr>
+          <tr><td><kbd>N</kbd></td><td>New scan (from the launch page)</td></tr>
           <tr><td><kbd>H</kbd></td><td>Go to history</td></tr>
           <tr><td><kbd>/</kbd></td><td>Focus search (on URI page)</td></tr>
           <tr><td><kbd>?</kbd></td><td>Show this help</td></tr>
@@ -68,7 +81,7 @@
   </div>
   <noscript>
     <div style="max-width:640px;margin:4rem auto;padding:2rem;text-align:center;font-family:system-ui,sans-serif">
-      <h1>JS Scanner</h1>
+      <h1>Attack Surface Platform</h1>
       <p>This dashboard is an interactive single-page app and requires JavaScript.</p>
     </div>
   </noscript>

@@ -474,6 +474,7 @@ fn values(entries: &[Entry]) -> Vec<String> {
     entries.iter().map(|entry| entry.value.clone()).collect()
 }
 
+#[allow(clippy::expect_used)]
 fn policy_block_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?s)```policy-json[^\n]*\n(.*?)```").expect("policy block"))

@@ -24,6 +24,7 @@ pub struct App {
     /// The harness policy file the approve route writes. Go's default path, settable so
     /// a test or a deployment with a different tree does not write into the repo.
     policy_path: String,
+    vdp_dumps_dir: String,
     /// The latest agent heartbeat and when it arrived.
     agent: crate::agent::SharedAgentState,
     /// One in-flight slot per LAN segment.
@@ -38,6 +39,7 @@ impl App {
             modules: crate::modules::registry(),
             hub: jsscan_runner::Hub::new(),
             policy_path: default_policy_path(),
+            vdp_dumps_dir: Self::default_vdp_dumps_dir(),
             agent: crate::agent::shared(),
             net_guard: crate::netvapt_module::RunGuard::default(),
         }
@@ -51,9 +53,17 @@ impl App {
             modules: crate::modules::registry(),
             hub: jsscan_runner::Hub::new(),
             policy_path: default_policy_path(),
+            vdp_dumps_dir: Self::default_vdp_dumps_dir(),
             agent: crate::agent::shared(),
             net_guard: crate::netvapt_module::RunGuard::default(),
         }
+    }
+
+    /// Where the platform scope dumps cache, the same layout the Go server keeps
+    /// under its data directory.
+    pub fn with_vdp_dumps_dir(mut self, path: &str) -> Self {
+        self.vdp_dumps_dir = path.to_string();
+        self
     }
 
     /// Share the hub the queue publishes to, so a live subscriber sees the same frames
@@ -73,6 +83,37 @@ impl App {
         self
     }
 
+    pub(crate) fn default_vdp_dumps_dir() -> String {
+        "data/vdp".to_string()
+    }
+
+    /// One discovery GET, over the same session rules the evidence stage uses:
+    /// certificates verified (public infrastructure, not a target), five
+    /// same-host redirects, the attributable VDP agent.
+    fn vdp_fetch(&self) -> impl jsscan_vdp::live::Fetch {
+        struct SessionFetch;
+        impl jsscan_vdp::live::Fetch for SessionFetch {
+            fn get(&self, url: &str) -> Result<jsscan_vdp::live::FetchReply, String> {
+                let mut session = jsscan_crawl::Session::new();
+                let profile = jsscan_net::client::profile(jsscan_net::client::Stage::Evidence, 1);
+                let fetched = session
+                    .fetch(url, &profile, jsscan_vdp::live::USER_AGENT)
+                    .map_err(|error| error.to_string())?;
+                let content_type = fetched
+                    .headers
+                    .header("content-type")
+                    .unwrap_or_default()
+                    .to_string();
+                Ok(jsscan_vdp::live::FetchReply {
+                    status: fetched.status,
+                    content_type,
+                    body: fetched.body,
+                })
+            }
+        }
+        SessionFetch
+    }
+
     pub(crate) fn store_ref(&self) -> Option<&Store> {
         self.store.as_ref()
     }
@@ -82,8 +123,15 @@ impl App {
         crate::stream::plan(self, request)
     }
 
+    #[allow(clippy::expect_used)]
     pub fn handle(&self, request: &Request) -> Response {
-        let method = request.method.to_uppercase();
+        // Go's ServeMux answers a HEAD with the GET handler's headers and no body;
+        // the listener suppresses the bytes, the routing here just has to match.
+        let method = if request.method.eq_ignore_ascii_case("HEAD") {
+            "GET".to_string()
+        } else {
+            request.method.to_uppercase()
+        };
 
         // Go serves the UI by prefix under /assets/ and redirects the bare prefix to the
         // slash form, so a mistyped link still lands on the listing.
@@ -109,12 +157,129 @@ impl App {
             "/api/health" => Response::json(200, json!({ "status": "ok" })),
             "/api/build" => Response::json(200, json!({ "build": ui::build_stamp() })),
             "/api/modules" => self.module_list(),
+            "/api/m/netvapt/catalog" => Response::json(200, crate::knowledge::health()),
+            "/api/m/netvapt/knowledge" => Response::json(200, crate::knowledge::health()),
+            "/api/m/netvapt/knowledge/coverage" => {
+                crate::knowledge::coverage_response(self.store.as_ref(), request)
+            }
+            "/api/m/netvapt/knowledge/gaps" => {
+                crate::knowledge::gaps_response(self.store.as_ref(), request)
+            }
+            "/api/m/netvapt/knowledge/methods" => crate::knowledge::methods_response(),
             "/api/m/netvapt/interfaces" => crate::netvapt_module::interfaces(),
+            "/api/m/netvapt/profiles" => crate::netvapt_module::profiles(),
+            "/api/m/netvapt/engagements" => {
+                if method == "POST" {
+                    crate::vapt_assistant::create(self.store.as_ref(), request)
+                } else {
+                    crate::vapt_assistant::list(self.store.as_ref())
+                }
+            }
+            "/api/m/netvapt/engagements/{}/checks/queue" => {
+                if method == "POST" {
+                    crate::vapt_queue::start(self.store.as_ref(), &params[0], request)
+                } else {
+                    crate::vapt_queue::status(&params[0])
+                }
+            }
+            "/api/m/netvapt/engagements/{}/checks/queue/stop" => {
+                if method == "POST" {
+                    crate::vapt_queue::stop(&params[0])
+                } else {
+                    Response::json(405, json!({ "error": "method not allowed" }))
+                }
+            }
+            "/api/m/netvapt/engagements/{}/analyze" => {
+                if method == "POST" {
+                    crate::vapt_assistant::analyze(self.store.as_ref(), &params[0], request)
+                } else {
+                    Response::json(405, json!({ "error": "method not allowed" }))
+                }
+            }
+            "/api/m/netvapt/engagements/{}/authorization" => {
+                if method == "POST" {
+                    crate::vapt_assistant::set_authorization(
+                        self.store.as_ref(),
+                        &params[0],
+                        request,
+                    )
+                } else {
+                    Response::json(405, json!({ "error": "method not allowed" }))
+                }
+            }
+            "/api/m/netvapt/engagements/{}/hypotheses/{}" => {
+                if method == "POST" {
+                    crate::vapt_assistant::set_hypothesis(
+                        self.store.as_ref(),
+                        &params[0],
+                        &params[1],
+                        request,
+                    )
+                } else {
+                    Response::json(405, json!({ "error": "method not allowed" }))
+                }
+            }
+            "/api/m/netvapt/engagements/{}/hypotheses/{}/run" => {
+                if method == "POST" {
+                    crate::vapt_assistant::run_check(self.store.as_ref(), &params[0], &params[1])
+                } else {
+                    Response::json(405, json!({ "error": "method not allowed" }))
+                }
+            }
+            "/api/m/netvapt/engagements/{}/findings/{}/retest" => {
+                if method == "POST" {
+                    crate::vapt_assistant::retest_finding(
+                        self.store.as_ref(),
+                        &params[0],
+                        &params[1],
+                    )
+                } else {
+                    Response::json(405, json!({ "error": "method not allowed" }))
+                }
+            }
+            "/api/m/netvapt/engagements/{}/findings/{}/status" => {
+                if method == "POST" {
+                    crate::vapt_assistant::set_finding_status(
+                        self.store.as_ref(),
+                        &params[0],
+                        &params[1],
+                        request,
+                    )
+                } else {
+                    Response::json(405, json!({ "error": "method not allowed" }))
+                }
+            }
+            "/api/m/netvapt/engagements/{}/report" => {
+                crate::vapt_assistant::report(self.store.as_ref(), &params[0])
+            }
+            "/api/m/netvapt/engagements/{}/summary" => {
+                crate::vapt_assistant::summary(self.store.as_ref(), &params[0])
+            }
+            "/api/m/netvapt/engagements/{}/summary.csv" => {
+                crate::vapt_assistant::summary_csv(self.store.as_ref(), &params[0])
+            }
+            "/api/m/netvapt/engagements/{}" => {
+                crate::vapt_assistant::get(self.store.as_ref(), &params[0])
+            }
             "/api/m/netvapt/runs" => {
                 if method == "POST" {
                     crate::netvapt_module::start_run(&self.net_guard, self.store.as_ref(), request)
                 } else {
                     crate::netvapt_module::list_runs(self.store.as_ref(), request)
+                }
+            }
+            "/api/m/netvapt/runs/{}/exclude" => {
+                if method == "POST" {
+                    crate::netvapt_module::set_host_scope(self.store.as_ref(), &params[0], request)
+                } else {
+                    Response::json(405, json!({ "error": "method not allowed" }))
+                }
+            }
+            "/api/m/netvapt/runs/{}/stop" => {
+                if method == "POST" {
+                    crate::netvapt_module::stop_run(self.store.as_ref(), &params[0])
+                } else {
+                    Response::json(405, json!({ "error": "method not allowed" }))
                 }
             }
             "/api/m/netvapt/runs/{}" => {
@@ -181,13 +346,23 @@ impl App {
             }
             "/api/scans/{}/schedule" => self.patch_schedule(request, &params[0]),
             "/api/scans/{}/cancel" | "/api/scans/{}/stop" => self.cancel_scan(&params[0]),
-            "/api/scans/{}/resume" => self.submit_existing(&params[0], "resuming", None),
-            "/api/scans/{}/rescan" => self.submit_existing(&params[0], "rescanning", None),
+            "/api/scans/{}/resume" => self.submit_existing(&params[0], "resuming", None, None),
+            "/api/scans/{}/rescan" => self.submit_existing(&params[0], "rescanning", None, None),
+            "/api/scans/{}/replay" => {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&request.body).unwrap_or(serde_json::Value::Null);
+                let outcome = crate::replay::run(
+                    self.store.as_ref().expect("store checked"),
+                    &params[0],
+                    &body,
+                );
+                Response::json(outcome.status, outcome.body)
+            }
             "/api/scans/{}/crawl" => {
                 if method == "DELETE" {
                     self.clear_crawl(&params[0])
                 } else {
-                    self.submit_existing(&params[0], "crawling", Some("unlimited"))
+                    self.submit_existing(&params[0], "crawling", Some("unlimited"), Some(request))
                 }
             }
             "/api/scans/{}/findings" => self.findings(&params[0]),
@@ -939,18 +1114,84 @@ impl App {
     /// Queue a fresh run of an existing scan: resume, rescan and the crawl-only start all
     /// share it. The seeds are the scan's alive hosts, with the apex as the fallback so a
     /// scan whose hosts were never probed still has somewhere to begin.
-    fn submit_existing(&self, id: &str, status: &str, mode: Option<&str>) -> Response {
+    fn submit_existing(
+        &self,
+        id: &str,
+        status: &str,
+        mode: Option<&str>,
+        request: Option<&Request>,
+    ) -> Response {
         let Some(store) = &self.store else {
             return scan_not_found();
         };
-        let scan = match jsscan_store::read_scan::load_scan_row(store, id) {
+        let mut scan = match jsscan_store::read_scan::load_scan_row(store, id) {
             Ok(Some(scan)) => scan,
             Ok(None) => return scan_not_found(),
             Err(error) => return internal(error),
         };
+
+        // The URI page's toggles arrive with the crawl request. Persist them on
+        // the scan before queueing, because the worker reads its flags from the
+        // stored row — a toggle that only lived in this request would be lost.
+        if let Some(request) = request {
+            let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+            fn apply_bool(body: &Value, key: &str, field: &mut bool) -> bool {
+                match body.get(key).and_then(Value::as_bool) {
+                    Some(value) if *field != value => {
+                        *field = value;
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            let mut changed = false;
+            changed |= apply_bool(&body, "unlimited", &mut scan.options.unlimited);
+            changed |= apply_bool(&body, "ignore_robots", &mut scan.options.ignore_robots);
+            changed |= apply_bool(
+                &body,
+                "fetch_external_scripts",
+                &mut scan.options.fetch_external_scripts,
+            );
+            changed |= apply_bool(&body, "auth_diff", &mut scan.options.auth_diff);
+            changed |= apply_bool(&body, "verify_secrets", &mut scan.options.verify_secrets);
+            changed |= apply_bool(
+                &body,
+                "probe_websockets",
+                &mut scan.options.probe_websockets,
+            );
+            changed |= apply_bool(&body, "confirm_signals", &mut scan.options.confirm_signals);
+            if let Some(run_nuclei) = body.get("nuclei").and_then(Value::as_bool) {
+                let skip = !run_nuclei;
+                if scan.options.skip_nuclei != skip {
+                    scan.options.skip_nuclei = skip;
+                    changed = true;
+                }
+            }
+            if changed {
+                if let Err(error) = store.set_scan_options(id, &scan.options) {
+                    return internal(error);
+                }
+            }
+        }
         let Some(queue) = &self.queue else {
             return Response::json(503, json!({ "error": "no worker configured" }));
         };
+
+        // Go's runner refuses work for a scan that is already running, and a resume
+        // is only meaningful for a run that stopped: anything else is a conflict,
+        // not a fresh start wearing the same id.
+        if queue.is_running(id) {
+            return Response::json(409, json!({ "error": "scan is already running" }));
+        }
+        if status == "resuming" {
+            let resumeable = matches!(scan.status.as_str(), "stopped" | "cancelled");
+            if !resumeable {
+                return Response::json(
+                    409,
+                    json!({ "error": format!("nothing to resume (status={})", scan.status) }),
+                );
+            }
+        }
 
         let mut seeds: Vec<String> = jsscan_store::load_hosts(store, id)
             .unwrap_or_default()
@@ -970,7 +1211,14 @@ impl App {
                     .ok()
                     .and_then(|value| value.parse().ok())
                     .unwrap_or(500),
-                enumerate: std::env::var("JSSCAN_ENUM").is_ok(),
+                // The UI no longer offers a picker: it sends every available
+                // source/tool, so a non-empty list means "enumerate". A crawl-only
+                // start goes straight to the crawl; re-running the enumerators
+                // there would make the URI page's Crawl button wait on eight tools.
+                enumerate: status != "crawling"
+                    && (!scan.options.sources.is_empty()
+                        || !scan.options.tools.is_empty()
+                        || std::env::var("JSSCAN_ENUM").is_ok()),
                 auth_headers: Vec::new(),
                 second_headers: Vec::new(),
                 // A resume of an opted-in scan keeps asking the archive.
@@ -1288,49 +1536,70 @@ impl App {
         }
     }
 
-    /// `GET /api/vdp/{domain}` — the stored record.
-    ///
-    /// Go runs a lookup when nothing is stored or `refresh=1` is given. That is a bounded
-    /// set of GETs against public policy pages and belongs to the vdp crate; until it
-    /// lands this answers 501 rather than pretending the domain publishes no policy.
+    /// `GET /api/vdp/{domain}` — the stored authorisation record. A lookup runs when
+    /// nothing is stored or `refresh=1` is given; the result is stored so the next
+    /// read is local. A GET is safe here: a lookup only reads public policy pages
+    /// (bounded) and writes the discovery record itself — no target state is touched.
     fn vdp_get(&self, request: &Request, domain: &str) -> Response {
         let domain = normalize_domain(domain);
         if domain.is_empty() {
             return Response::json(400, json!({ "error": "empty domain" }));
         }
-        if query_text(request, "refresh").as_deref() == Some("1") {
-            return Response::json(
-                501,
-                json!({ "error": "live VDP lookup is not ported yet (wave 9)" }),
-            );
-        }
         let Some(store) = &self.store else {
-            return Response::json(
-                501,
-                json!({ "error": "live VDP lookup is not ported yet (wave 9)" }),
-            );
+            return Response::json(503, json!({ "error": "no store configured" }));
         };
-        match store.get_vdp_record(&domain) {
-            Ok(Some(record)) => {
-                let body: Value =
-                    serde_json::from_slice(&record.record_json).unwrap_or(Value::Null);
-                Response::json(
-                    200,
-                    json!({
-                        "domain": domain,
-                        "verdict": record.verdict,
-                        "fetched_at": record.fetched_at,
-                        "source": "stored",
-                        "record": body,
-                    }),
-                )
+        if query_text(request, "refresh").as_deref() != Some("1") {
+            match store.get_vdp_record(&domain) {
+                Ok(Some(record)) => {
+                    let body: Value =
+                        serde_json::from_slice(&record.record_json).unwrap_or(Value::Null);
+                    return Response::json(
+                        200,
+                        json!({
+                            "domain": domain,
+                            "verdict": record.verdict,
+                            "fetched_at": record.fetched_at,
+                            "source": "stored",
+                            "record": body,
+                        }),
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => return internal(error),
             }
-            Ok(None) => Response::json(
-                501,
-                json!({ "error": "live VDP lookup is not ported yet (wave 9)" }),
-            ),
-            Err(error) => internal(error),
         }
+
+        let record = jsscan_vdp::live::lookup(
+            &self.vdp_fetch(),
+            &domain,
+            &jsscan_vdp::live::LookupOptions {
+                dumps_dir: Some(self.vdp_dumps_dir.clone()),
+                probe: true,
+                ..jsscan_vdp::live::LookupOptions::default()
+            },
+        );
+        let verdict = record.verdict();
+        let fetched_at = record.fetched_at.clone();
+        let body = match serde_json::to_value(&record) {
+            Ok(body) => body,
+            Err(error) => return internal(error.to_string()),
+        };
+        let record_bytes = serde_json::to_vec(&body).unwrap_or_default();
+        if let Err(error) = store.save_vdp_record(&domain, verdict, &fetched_at, &record_bytes) {
+            // The lookup ran; a failed save is logged-shaped into the response's
+            // source marker the next read will redo the work anyway.
+            eprintln!("save vdp record {domain}: {error}");
+        }
+        Response::json(
+            200,
+            json!({
+                "domain": domain,
+                "verdict": verdict,
+                "fetched_at": fetched_at,
+                "source": "live",
+                "record": body,
+            }),
+        )
     }
 
     /// `GET /api/agent/state` — the supervision snapshot, clock-derived.
@@ -1567,19 +1836,13 @@ impl App {
         }
 
         let id = format!("scan-{}", next_id());
-        let mut payload = json!({ "domain": domain });
-        if body["sources"].is_array() {
-            payload["sources"] = body["sources"].clone();
-        }
-        // The archive pass is opt-in; a request that asks for it is honoured, and the
-        // default stays off.
-        if body["archived_bundles"].is_boolean() {
-            payload["archived_bundles"] = body["archived_bundles"].clone();
-        }
-        let options: jsscan_core::model::Options = match serde_json::from_value(payload) {
+        // Store every option the request carried: unlimited, the nuclei opt-out,
+        // source/tool lists, crawl flags and tuning all live in this object.
+        let mut options: jsscan_core::model::Options = match serde_json::from_slice(&request.body) {
             Ok(options) => options,
             Err(error) => return Response::json(400, json!({ "error": error.to_string() })),
         };
+        options.domain = domain.clone();
 
         match store.create_scan(&id, &options) {
             Ok(_) => {
@@ -1592,7 +1855,9 @@ impl App {
                             domain: domain.clone(),
                             // The request carries no cap yet; the environment lets a
                             // live run choose one so it can terminate.
-                            enumerate: std::env::var("JSSCAN_ENUM").is_ok(),
+                            enumerate: !options.sources.is_empty()
+                                || !options.tools.is_empty()
+                                || std::env::var("JSSCAN_ENUM").is_ok(),
                             auth_headers: Vec::new(),
                             second_headers: Vec::new(),
                             archived_bundles: options.archived_bundles,
@@ -2251,6 +2516,15 @@ mod tests {
                 [],
             )
             .expect("names");
+        // The export marks a URL whose host never answered out of scope (Go's
+        // markUnscannedURLs), so the fixture carries the host row a real scan has.
+        store
+            .db()
+            .execute(
+                "INSERT INTO scan_hosts (scan_id, host, status) VALUES ('x1','a.a.test','alive')",
+                [],
+            )
+            .expect("hosts");
         store
             .db()
             .execute(
@@ -2479,6 +2753,12 @@ mod tests {
         let options: jsscan_core::model::Options =
             serde_json::from_value(json!({"domain": "a.test"})).expect("options");
         store.create_scan("r1", &options).expect("create");
+        // A resume is only meaningful for a stopped run; the gate refuses anything
+        // else, so the fixture stops the scan the way a stop button would.
+        store
+            .db()
+            .execute("UPDATE scans SET status='stopped' WHERE id='r1'", [])
+            .expect("stop");
         store
             .db()
             .execute(
@@ -2731,8 +3011,14 @@ mod tests {
     fn a_net_run_is_listed_read_and_deleted_through_the_module_prefix() {
         let dir = jsscan_core::testtemp::TestDir::new();
         let store = Store::open(dir.db_path()).expect("open");
-        let mut run =
-            jsscan_store::netvapt::NetRun::queued("run1", "192.168.1.0/24", "eth0", false);
+        let mut run = jsscan_store::netvapt::NetRun::queued(
+            "run1",
+            "192.168.1.0/24",
+            "eth0",
+            false,
+            "netprobe",
+            "probe",
+        );
         run.created_at = "2026-10-29T12:00:00.123456789Z".into();
         store.create_net_run(&run).expect("create");
         store

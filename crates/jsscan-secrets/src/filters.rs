@@ -207,6 +207,7 @@ pub fn looks_like_identifier(value: &str) -> bool {
 }
 
 /// Shapes that fill a minified bundle and are not credentials.
+#[allow(clippy::expect_used)]
 pub fn false_positive_patterns() -> &'static [Regex] {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
@@ -232,6 +233,7 @@ pub fn false_positive_patterns() -> &'static [Regex] {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn uuid_pattern() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     PATTERN.get_or_init(|| {
@@ -265,6 +267,7 @@ pub fn public_by_design_type(secret_type: &str) -> bool {
     )
 }
 
+#[allow(clippy::expect_used)]
 fn config_filename_pattern() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     PATTERN.get_or_init(|| {

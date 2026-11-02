@@ -14,9 +14,17 @@
 
 /// A record type this client asks for.
 pub const TYPE_A: u16 = 1;
+/// IPv6 address, asked beside A so a dual-stack name reports both families.
+pub const TYPE_AAAA: u16 = 28;
+/// Name server: a name with only NS records is a live DNS entity, not a dead one.
+pub const TYPE_NS: u16 = 2;
 pub const TYPE_CNAME: u16 = 5;
 /// The HTTPS RR, whose SvcParams carry ECH.
 pub const TYPE_HTTPS: u16 = 65;
+/// Mail exchanger: the record type that makes a hostless name `dns_only`.
+pub const TYPE_MX: u16 = 15;
+/// Text record: SPF, verification tokens, provider metadata.
+pub const TYPE_TXT: u16 = 16;
 /// The class we ever ask in.
 const CLASS_IN: u16 = 1;
 /// A DNS header is twelve bytes, and anything shorter cannot carry an RCODE.

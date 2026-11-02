@@ -13,12 +13,50 @@ use jsscan_server::{App, Server};
 use jsscan_store::Store;
 
 fn main() -> std::io::Result<()> {
-    let path = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "data/scans.db".to_string());
+    // The Go server's flags, honoured so a launcher works against either binary:
+    // the store is the positional path, `--policy` is where the policy pen writes,
+    // and `--addr` overrides the environment the way JSSCAN_ADDR does.
+    let mut path = "data/scans.db".to_string();
+    let mut policy_path: Option<String> = None;
+    let mut address: Option<String> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let mut positional = true;
+        for flag in ["--policy", "-policy", "--addr", "-addr"] {
+            if arg == flag || arg.starts_with(&format!("{flag}=")) {
+                let value = if let Some(inline) = arg.split_once('=').map(|(_, v)| v.to_string()) {
+                    inline
+                } else {
+                    args.next().unwrap_or_default()
+                };
+                if flag.ends_with("policy") {
+                    policy_path = Some(value);
+                } else {
+                    address = Some(value);
+                }
+                positional = false;
+            }
+        }
+        if positional {
+            path = arg;
+        }
+    }
+    if let Some(address) = &address {
+        std::env::set_var("JSSCAN_ADDR", address);
+    }
 
     let store = Store::open(&path)
         .map_err(|error| std::io::Error::other(format!("cannot open {path}: {error}")))?;
+    match store.recover_interrupted_checks() {
+        Ok(0) => {}
+        Ok(count) => eprintln!("recovered {count} interrupted safe check(s) as errors"),
+        Err(error) => eprintln!("cannot recover interrupted safe checks: {error}"),
+    }
+    match store.recover_interrupted_scans() {
+        Ok(0) => {}
+        Ok(count) => eprintln!("recovered {count} interrupted scan(s) as errors"),
+        Err(error) => eprintln!("cannot recover interrupted scans: {error}"),
+    }
 
     // The crawl stage's profile: h2 offered, certificates not verified, both because
     // an expired certificate on a target is a finding rather than a reason to stop.
@@ -45,8 +83,21 @@ fn main() -> std::io::Result<()> {
     // The post-crawl nuclei pass is opt-in at the process level so library tests never
     // shell out; the server is the production entry point and turns it on here.
     jsscan_runner::enable_nuclei_stage(true);
+    // The live probe pipeline is on the same switch: library tests inject fake
+    // transports and must not touch the network; the server runs the full Check —
+    // DoH resolution, TLS analysis, the port sweep, takeover and ECH.
+    jsscan_runner::live::enable_live_full_check(true);
 
-    let app = App::with_queue(store, queue).with_hub(hub);
+    let mut app = App::with_queue(store, queue).with_hub(hub);
+    if let Some(policy_path) = &policy_path {
+        app = app.with_policy_path(policy_path);
+    }
+    // The platform dumps cache beside the store, the layout the Go server keeps.
+    let data_dir = std::path::Path::new(&path)
+        .parent()
+        .map(|parent| parent.join("vdp"))
+        .unwrap_or_else(|| std::path::PathBuf::from("data/vdp"));
+    app = app.with_vdp_dumps_dir(&data_dir.display().to_string());
     // The port is settable so a gate can run this binary beside the operator's Go
     // dashboard instead of fighting it for 8080.
     let address = std::env::var("JSSCAN_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string());

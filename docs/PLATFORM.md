@@ -66,6 +66,7 @@ Rules that fall out of it:
 | `/api/health`, `/api/build`, `/api/modules`, `/api/debug/goroutines` | platform | `cmd/serve/server.go` → `routesHost` |
 | every `/api/scans/...`, `/api/vdp`, `/api/policy`, `/api/agent`, `/api/tools` | the `jsscan` module | `cmd/serve/server.go` → `routesJSScan` |
 | `/api/m/netvapt/interfaces`, `/api/m/netvapt/runs[...]` | the `netvapt` module | `cmd/serve/modules_netvapt.go` → `Register` |
+| `/api/m/netvapt/knowledge[...]` | the compiled knowledge pack (version, coverage, gaps, methods) | `crates/jsscan-server/src/knowledge.rs` |
 | anything a new tool adds | that tool, under `/api/m/<id>/...` | the tool's own `Register` |
 | `GET /`, `GET /scan/{id}`, `GET /history`, `/assets/` | the shell (platform) | `cmd/serve/handlers_admin.go` → `setupUI` |
 

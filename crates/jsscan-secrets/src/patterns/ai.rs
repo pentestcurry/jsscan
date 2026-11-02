@@ -55,6 +55,7 @@ pub fn ai_patterns() -> &'static [Pattern] {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn built(
     regex: &str,
     type_name: &'static str,

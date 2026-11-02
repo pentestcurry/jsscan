@@ -3,6 +3,7 @@
 //! The numbers here are the ones the scan page shows first, and the scenario is
 //! built to exercise all three ways a URL can fall out of scope: a dead host, a
 //! host on the operator's exclusion list, and an exact URL exclusion.
+#![allow(clippy::expect_used)]
 
 use jsscan_core::testtemp::TestDir;
 use jsscan_store::{count_route_endpoints, load_url_exclusions, summarize_urls, Store};

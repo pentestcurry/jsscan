@@ -9,6 +9,7 @@
 //! is stored verbatim and this module never rewrites the published text: identifiers are
 //! kept exactly as published, and normalisation exists only for comparison.
 
+pub mod live;
 pub mod scope;
 
 use serde::{Deserialize, Serialize};

@@ -44,6 +44,12 @@ impl<S: Read + Write> Connection<S> {
         self.buffer.len()
     }
 
+    /// The socket this connection owns. The live stage reads the TLS peer
+    /// certificates off it after a probe; the framing layer never touches it.
+    pub fn stream(&self) -> &S {
+        &self.stream
+    }
+
     /// Send one request and read exactly one response.
     pub fn fetch(
         &mut self,

@@ -3,6 +3,7 @@
 //! The cascade and the buffer semantics are the two things in this store that
 //! have already caused real data loss once. Both are pinned here, including the
 //! schema-derived check that the cascade list cannot fall behind the schema.
+#![allow(clippy::expect_used)]
 
 use std::time::Duration;
 

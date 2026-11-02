@@ -43,6 +43,7 @@ impl Site {
     }
 }
 
+#[allow(clippy::expect_used)]
 fn header_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -51,6 +52,7 @@ fn header_re() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn sdk_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -61,6 +63,7 @@ fn sdk_re() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn param_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -69,6 +72,7 @@ fn param_re() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn prop_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"([A-Za-z_$][\w$.]{0,80})$").expect("prop"))

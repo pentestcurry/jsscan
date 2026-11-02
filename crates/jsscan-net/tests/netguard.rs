@@ -4,6 +4,7 @@
 //! addresses that must survive. A guard is only as good as the list it checks, and
 //! this list is the whole control: one missing prefix means a scanner that will
 //! happily crawl a metadata endpoint.
+#![allow(clippy::expect_used)]
 
 use std::net::IpAddr;
 

@@ -17,6 +17,7 @@ use crate::{Request, Response};
 
 const FORMATS: &str = "format must be json, names, alive, alive-all, excluded, urls, urls-all, js, routes, takeovers, cnames, params, params-wordlist, skeletons, routes-verified, openapi, postman, evidence, secrets, secrets-high or secrets-values";
 
+#[allow(clippy::expect_used)]
 pub fn export(store: &Store, request: &Request, id: &str) -> Response {
     let format = query(request, "format").unwrap_or_else(|| "json".to_string());
     let Some(scan) = read_full(store, id) else {
@@ -353,7 +354,7 @@ fn attachment(mut response: Response, filename: &str) -> Response {
     response
 }
 
-fn verified_routes(scan: &Value) -> Vec<Value> {
+pub(crate) fn verified_routes(scan: &Value) -> Vec<Value> {
     urls(scan)
         .iter()
         .filter(|url| {
@@ -375,6 +376,7 @@ fn verified_routes(scan: &Value) -> Vec<Value> {
 
 // ── OpenAPI ────────────────────────────────────────────────────────────────────
 
+#[allow(clippy::expect_used)]
 fn build_openapi(scan: &Value) -> Value {
     let domain = text(scan, "domain");
     let mut paths: Map<String, Value> = Map::new();

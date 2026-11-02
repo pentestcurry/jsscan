@@ -9,6 +9,7 @@
 //! has to prove it produces the same bytes.
 
 pub mod agent;
+pub mod engagements;
 pub mod exclude;
 pub mod hosts;
 pub mod migrate;
@@ -53,7 +54,7 @@ pub use read_urls::{
     count_route_endpoints, load_url_exclusions, load_urls, out_of_scope_expression, summarize_urls,
     url_exclusion_parts,
 };
-pub use scans::{clear_crawl, delete_scan, SCAN_SCOPED_TABLES};
+pub use scans::{clear_crawl, delete_scan, save_crawl_summary, SCAN_SCOPED_TABLES};
 pub use schedule::MAX_CRAWL_FRONTIER_ITEMS;
 pub use scope::{apply_host_exclusions, host_summary};
 pub use store::{Db, ReadPool, Store};
@@ -61,5 +62,6 @@ pub use store_sources::{source_reliability, SourceReliabilityEntry};
 pub use vdp::{StoredVdpRecord, VdpRecordSummary};
 pub use write::{
     insert_evidence, insert_module_exports, insert_source_names, mark_evidence_verified,
-    record_evidence_run, BatchWriter, ModuleExportRow, DEFAULT_BATCH_SIZE, DEFAULT_FLUSH_INTERVAL,
+    merge_names, record_evidence_run, set_enum_summary, BatchWriter, ModuleExportRow,
+    DEFAULT_BATCH_SIZE, DEFAULT_FLUSH_INTERVAL,
 };

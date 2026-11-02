@@ -39,6 +39,17 @@ pub const SCAN_SCOPED_TABLES: [&str; 14] = [
 ];
 
 impl Store {
+    /// Replace the options a scan carries. The URI page's crawl toggles call it
+    /// so the worker reads the same flags the operator just chose.
+    pub fn set_scan_options(&self, id: &str, options: &Options) -> Result<()> {
+        let payload = serde_json::to_string(options)?;
+        self.db().execute(
+            "UPDATE scans SET options_json=?1 WHERE id=?2",
+            params![payload, id],
+        )?;
+        Ok(())
+    }
+
     /// Insert a new scan in `queued`, stamping the creation time.
     pub fn create_scan(&self, id: &str, options: &Options) -> Result<Scan> {
         let created_at = now_rfc3339_nano();
@@ -113,6 +124,37 @@ impl Store {
             params![json, id],
         )?;
         Ok(())
+    }
+
+    /// The stored warning list, so a stage can merge its own additions in
+    /// (read, extend, `set_warnings`) instead of replacing the operator's.
+    pub fn warnings(&self, id: &str) -> Result<Vec<String>> {
+        let conn = self.db();
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT warnings_json FROM scans WHERE id=?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(json
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default())
+    }
+
+    /// Active scans run in memory, so a restart leaves their rows with no
+    /// worker. Mark them `error` with a clear Resume hint instead of showing a
+    /// crawling scan that can never advance. Crawl output and URLs are kept.
+    pub fn recover_interrupted_scans(&self) -> Result<usize> {
+        let changed = self.db().execute(
+            "UPDATE scans
+             SET status='error',
+                 error='interrupted by server restart; use Resume to continue',
+                 finished_at=?1
+             WHERE status IN ('queued','enumerating','probing','crawling')",
+            params![now_rfc3339_nano()],
+        )?;
+        Ok(changed)
     }
 
     /// Persist the latest progress frame. `progress_at` records when it was
@@ -227,8 +269,44 @@ ORDER BY r.created_at DESC"#
     }
 }
 
-/// Remove a scan and every row keyed to it.
-///
+/// Persist the crawl summary from the rows that were actually stored. The older Go
+/// runner wrote `crawl_json` at completion; without it a finished Rust scan has no
+/// crawl counts even though `scan_urls` holds the rows.
+pub fn save_crawl_summary(store: &Store, scan_id: &str, mode: &str) -> Result<()> {
+    let conn = store.db();
+    let mut counts: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    {
+        let mut statement = conn.prepare(
+            "SELECT lower(kind), COUNT(*) FROM scan_urls WHERE scan_id=?1 GROUP BY lower(kind)",
+        )?;
+        let mut rows = statement.query([scan_id])?;
+        while let Some(row) = rows.next()? {
+            counts.insert(row.get(0)?, row.get(1)?);
+        }
+    }
+    let route_rows = counts.get("route").copied().unwrap_or(0);
+    let route_distinct: i64 = conn.query_row(
+        "SELECT COUNT(DISTINCT url) FROM scan_urls WHERE scan_id=?1 AND lower(kind)='route'",
+        [scan_id],
+        |row| row.get(0),
+    )?;
+    let urls = counts.get("page").copied().unwrap_or(0)
+        + counts.get("js").copied().unwrap_or(0)
+        + counts.get("other").copied().unwrap_or(0);
+    counts.insert("urls".to_string(), urls);
+    counts.insert("route_rows".to_string(), route_rows);
+    counts.insert("route".to_string(), route_distinct);
+    let summary = serde_json::json!({
+        "mode": mode,
+        "counts": counts,
+    });
+    conn.execute(
+        "UPDATE scans SET crawl_json=?1 WHERE id=?2",
+        rusqlite::params![summary.to_string(), scan_id],
+    )?;
+    Ok(())
+}
+
 /// Remove everything the crawl produced for a scan, plus the crawl summary.
 ///
 /// Ported from `ClearCrawl`. The URI exclusions and the secret rows go with the URLs: they

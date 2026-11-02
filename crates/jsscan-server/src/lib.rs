@@ -153,8 +153,34 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/api/health", &["GET"]),
     ("/api/build", &["GET"]),
     ("/api/modules", &["GET"]),
+    ("/api/m/netvapt/catalog", &["GET"]),
     ("/api/m/netvapt/interfaces", &["GET"]),
+    ("/api/m/netvapt/profiles", &["GET"]),
+    ("/api/m/netvapt/engagements", &["GET", "POST"]),
+    (
+        "/api/m/netvapt/engagements/{}/checks/queue",
+        &["GET", "POST"],
+    ),
+    ("/api/m/netvapt/engagements/{}/checks/queue/stop", &["POST"]),
+    ("/api/m/netvapt/engagements/{}/analyze", &["POST"]),
+    ("/api/m/netvapt/engagements/{}/authorization", &["POST"]),
+    ("/api/m/netvapt/engagements/{}/hypotheses/{}", &["POST"]),
+    ("/api/m/netvapt/engagements/{}/hypotheses/{}/run", &["POST"]),
+    (
+        "/api/m/netvapt/engagements/{}/findings/{}/retest",
+        &["POST"],
+    ),
+    (
+        "/api/m/netvapt/engagements/{}/findings/{}/status",
+        &["POST"],
+    ),
+    ("/api/m/netvapt/engagements/{}/report", &["GET"]),
+    ("/api/m/netvapt/engagements/{}/summary", &["GET"]),
+    ("/api/m/netvapt/engagements/{}/summary.csv", &["GET"]),
+    ("/api/m/netvapt/engagements/{}", &["GET"]),
     ("/api/m/netvapt/runs", &["GET", "POST"]),
+    ("/api/m/netvapt/runs/{}/exclude", &["POST"]),
+    ("/api/m/netvapt/runs/{}/stop", &["POST"]),
     ("/api/m/netvapt/runs/{}", &["GET", "DELETE"]),
     ("/api/tools", &["GET"]),
     ("/api/policy/proposal", &["GET"]),
@@ -183,6 +209,7 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/api/scans/{}/stop", &["POST"]),
     ("/api/scans/{}/resume", &["POST"]),
     ("/api/scans/{}/rescan", &["POST"]),
+    ("/api/scans/{}/replay", &["POST"]),
     ("/api/scans/{}/crawl", &["POST", "DELETE"]),
     ("/api/scans/{}/findings", &["GET"]),
     ("/api/scans/{}/evidence", &["GET"]),
@@ -207,6 +234,16 @@ pub fn handle(request: &Request) -> Response {
 
 /// Serialise a response: status line, headers, body.
 pub fn to_bytes(response: &Response) -> Vec<u8> {
+    to_bytes_for(response, false)
+}
+
+/// Serialise a response, optionally dropping the body for a HEAD request.
+///
+/// Go's mux runs the GET handler and writes the headers with the body
+/// suppressed, so a HEAD still carries an honest `Content-Length`. The header
+/// names are canonicalised the way Go's `net/http` writes them — a client that
+/// dict-looks up `Cache-Control` must not depend on this server's spelling.
+pub fn to_bytes_for(response: &Response, head_only: bool) -> Vec<u8> {
     let mut head = format!(
         "HTTP/1.1 {} {}\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n",
         response.status,
@@ -215,12 +252,34 @@ pub fn to_bytes(response: &Response) -> Vec<u8> {
         response.body.len()
     );
     for (name, value) in &response.headers {
-        head.push_str(&format!("{name}: {value}\r\n"));
+        head.push_str(&format!("{}: {value}\r\n", canonical_header_name(name)));
     }
     head.push_str("\r\n");
 
     let mut out = head.into_bytes();
-    out.extend_from_slice(&response.body);
+    if !head_only {
+        out.extend_from_slice(&response.body);
+    }
+    out
+}
+
+/// The canonical MIME header key, as Go's `textproto.CanonicalMIMEHeaderKey`
+/// builds it: the first letter of the key and of every dash-separated part is
+/// upper case, the rest lower.
+pub fn canonical_header_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut upper = true;
+    for character in name.chars() {
+        if character == '-' {
+            upper = true;
+            out.push('-');
+        } else if upper {
+            out.extend(character.to_uppercase());
+            upper = false;
+        } else {
+            out.extend(character.to_lowercase());
+        }
+    }
     out
 }
 
@@ -353,15 +412,21 @@ pub mod diff;
 pub mod evidence_collect;
 pub mod evidence_verify;
 pub mod export;
+pub mod knowledge;
 pub mod modules;
 pub mod netvapt_module;
 pub mod render;
+pub mod replay;
 pub mod report;
 pub mod scope_import;
 pub mod serve;
 pub mod stream;
 pub mod tools;
 pub mod ui;
+pub mod vapt_approaches;
+pub mod vapt_assistant;
+pub mod vapt_catalog;
+pub mod vapt_queue;
 pub use app::App;
 pub use serve::Server;
 pub use stream::StreamPlan;

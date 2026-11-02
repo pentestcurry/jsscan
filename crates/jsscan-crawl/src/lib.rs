@@ -22,6 +22,7 @@ pub mod observed;
 pub mod original_source;
 pub mod pool;
 pub mod probe;
+pub mod proxy;
 pub mod request;
 pub mod robots;
 pub mod scan;
@@ -29,6 +30,7 @@ pub mod session;
 pub mod sitemap;
 pub mod sourcemap;
 pub mod tls;
+pub mod tls_analyze;
 pub mod wasm;
 pub mod webpack;
 

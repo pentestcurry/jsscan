@@ -148,6 +148,7 @@ pub fn extended_patterns() -> &'static [Pattern] {
 
 /// The unnamed-credential family: a long quoted string with enough entropy to be
 /// a key. Last in the registry so a specific pattern gets first claim.
+#[allow(clippy::expect_used)]
 pub fn entropy_pattern() -> &'static [Pattern] {
     ENTROPY.get_or_init(|| {
         vec![Pattern {
@@ -165,6 +166,7 @@ pub fn entropy_pattern() -> &'static [Pattern] {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn built(
     regex: &str,
     type_name: &'static str,

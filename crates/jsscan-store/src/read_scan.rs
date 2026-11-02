@@ -709,6 +709,7 @@ pub fn get_scan_shell_json(store: &Store, scan_id: &str) -> Result<Option<Value>
 /// This is the export read. It is deliberately not what a scan page opens with — the shell
 /// exists because 44k parameter rows and 22k secret rows are not a page header — but an
 /// export is exactly the caller that wants them all.
+#[allow(clippy::expect_used)]
 pub fn get_scan_full_json(store: &Store, scan_id: &str) -> Result<Option<Value>> {
     let Some(mut shell) = get_scan_shell_json(store, scan_id)? else {
         return Ok(None);
@@ -719,10 +720,16 @@ pub fn get_scan_full_json(store: &Store, scan_id: &str) -> Result<Option<Value>>
     let scope = scope_stats(&marked_hosts, excluded.len());
 
     let url_excluded = load_url_exclusions(store, scan_id)?;
-    let urls = crate::read_url_page::apply_url_exclusions(
-        crate::read_urls::load_urls(store, scan_id)?,
-        &url_excluded,
-        &excluded,
+    // Go's row-loaded read marks twice: ApplyURLExclusions for the operator's
+    // exclusions, then markUnscannedURLs — a URL whose host never answered is out
+    // of scope, and the export's rows and scope stats both carry that verdict.
+    let urls = crate::read_url_page::mark_unscanned_urls(
+        crate::read_url_page::apply_url_exclusions(
+            crate::read_urls::load_urls(store, scan_id)?,
+            &url_excluded,
+            &excluded,
+        ),
+        &marked_hosts,
     );
 
     let names = load_names(store, scan_id)?;
@@ -755,6 +762,31 @@ pub fn get_scan_full_json(store: &Store, scan_id: &str) -> Result<Option<Value>>
     object.insert("urls".into(), serde_json::to_value(&urls)?);
     object.insert("secrets".into(), serde_json::to_value(&secrets)?);
     object.insert("params".into(), serde_json::to_value(&params)?);
+    // Go's `urlScopeStats` over the marked rows — not the SQL summary the shell
+    // carries. On the row-loaded path every in-scope route row counts as a
+    // candidate and `route_candidate_rows` is never filled; the quirk is the
+    // reference's shape, and the export must match it.
+    let total = urls.len() as i64;
+    let excluded_count = urls.iter().filter(|url| url.out_of_scope).count() as i64;
+    let js_in_scope = urls
+        .iter()
+        .filter(|url| !url.out_of_scope && url.kind.eq_ignore_ascii_case("js"))
+        .count() as i64;
+    let route_candidates = urls
+        .iter()
+        .filter(|url| !url.out_of_scope && url.kind.eq_ignore_ascii_case("route"))
+        .count() as i64;
+    object.insert(
+        "url_scope".into(),
+        json!({
+            "total": total,
+            "excluded_count": excluded_count,
+            "in_scope": total - excluded_count,
+            "js_in_scope": js_in_scope,
+            "route_candidates": route_candidates,
+            "route_candidate_rows": 0,
+        }),
+    );
     Ok(Some(shell))
 }
 

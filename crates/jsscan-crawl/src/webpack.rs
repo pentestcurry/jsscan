@@ -116,6 +116,7 @@ fn resolve(base_url: &str, text: &str) -> String {
     }
 }
 
+#[allow(clippy::expect_used)]
 fn regex(pattern: &str) -> regex::Regex {
     regex::Regex::new(pattern).expect("chunk pattern")
 }

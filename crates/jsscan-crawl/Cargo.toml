@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 jsscan-jsparse = { path = "../jsscan-jsparse" }
 jsscan-secrets = { path = "../jsscan-secrets" }
+jsscan-core = { path = "../jsscan-core" }
 regex = "1"
 sha2 = "0.10"
 serde.workspace = true
@@ -24,3 +25,10 @@ rustls = { version = "0.23", features = ["ring", "std", "tls12"] }
 tokio-rustls = "0.26"
 webpki-roots = "0.26"
 http-body-util = "0.1"
+# Certificate parsing for the live stage's TLS analyzer (Go's crypto/x509). Pure Rust,
+# no unsafe; the only reader of DER in the workspace, so the shapes it decodes stay in
+# one place.
+x509-parser = "0.18"
+
+[dev-dependencies]
+base64.workspace = true

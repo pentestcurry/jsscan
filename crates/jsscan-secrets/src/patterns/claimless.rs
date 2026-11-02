@@ -114,6 +114,7 @@ fn percent_encoded(value: &str) -> bool {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn claimless(
     regex: &str,
     type_name: &'static str,

@@ -22,6 +22,36 @@ use rusqlite::Connection;
 
 use crate::schema;
 
+/// Older ledger rows predate `context_tokens`; their note records the value.
+fn backfill_assistant_context(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT id, note FROM engagement_assistant_runs
+         WHERE context_tokens=0 AND note LIKE '%context tokens compiled locally%'",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    for (id, note) in rows {
+        let Some((head, _)) = note.split_once(" context tokens compiled locally") else {
+            continue;
+        };
+        let Some(number) = head.rsplit(|c: char| !c.is_ascii_digit()).next() else {
+            continue;
+        };
+        let Ok(tokens) = number.parse::<i64>() else {
+            continue;
+        };
+        conn.execute(
+            "UPDATE engagement_assistant_runs SET context_tokens=?1 WHERE id=?2",
+            rusqlite::params![tokens, id],
+        )?;
+    }
+    Ok(())
+}
+
 /// Apply the whole schema. Safe to call on every open.
 pub fn migrate(conn: &mut Connection) -> Result<()> {
     conn.execute_batch(schema::SCHEMA)
@@ -32,6 +62,10 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
     for statement in schema::ADDED_COLUMNS {
         let _ = conn.execute(statement, []);
     }
+
+    // Ledger rows written before the context column existed still carry the
+    // compiled size in their note. Recover it so totals are not understated.
+    backfill_assistant_context(conn)?;
 
     // Split the two vocabularies that `source` used to hold. The WHERE clause is
     // what makes it idempotent.

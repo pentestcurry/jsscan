@@ -75,6 +75,7 @@ pub fn extract_source_map_url(headers: &Head, body: &str, source_url: &str) -> S
 }
 
 /// The first `//# sourceMappingURL=` comment in a body.
+#[allow(clippy::expect_used)]
 fn comment_url(body: &str) -> Option<String> {
     use std::sync::OnceLock;
     static PATTERN: OnceLock<regex::Regex> = OnceLock::new();

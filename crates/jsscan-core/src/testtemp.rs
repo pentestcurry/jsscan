@@ -29,6 +29,7 @@ impl TestDir {
         Self::with_prefix("jsscan-test-")
     }
 
+    #[allow(clippy::expect_used)]
     pub fn with_prefix(prefix: &str) -> Self {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -46,6 +47,7 @@ impl TestDir {
     }
 
     /// Create `dir/parts...` and return it.
+    #[allow(clippy::expect_used)]
     pub fn sub(&self, parts: &[&str]) -> PathBuf {
         let mut path = self.path.clone();
         for part in parts {

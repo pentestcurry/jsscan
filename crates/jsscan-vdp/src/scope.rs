@@ -618,6 +618,7 @@ fn html_to_text(text: &str) -> String {
 
 // ── regexes ────────────────────────────────────────────────────────────────────
 
+#[allow(clippy::expect_used)]
 fn host_shape_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -628,6 +629,7 @@ fn host_shape_re() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn scope_token_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -636,26 +638,31 @@ fn scope_token_re() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn md_heading_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^ {0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$").expect("heading"))
 }
 
+#[allow(clippy::expect_used)]
 fn setext_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^ {0,3}(?:=+|-{3,})[ \t]*$").expect("setext"))
 }
 
+#[allow(clippy::expect_used)]
 fn md_bullet_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[ \t]*(?:[-*•+]|\d{1,3}[.)])[ \t]+").expect("bullet"))
 }
 
+#[allow(clippy::expect_used)]
 fn blockquote_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[ \t]*>+[ \t]*").expect("blockquote"))
 }
 
+#[allow(clippy::expect_used)]
 fn scope_label_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -664,6 +671,7 @@ fn scope_label_re() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn out_phrase_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -672,6 +680,7 @@ fn out_phrase_re() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn in_phrase_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -680,6 +689,7 @@ fn in_phrase_re() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn in_heading_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -687,11 +697,13 @@ fn in_heading_re() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn backtick_span_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new("`([^`\n]{1,300})`").expect("backtick"))
 }
 
+#[allow(clippy::expect_used)]
 fn env_category_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -700,11 +712,13 @@ fn env_category_re() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn ws_run_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new("[ \t\u{c}\u{b}\u{a0}]+").expect("whitespace"))
 }
 
+#[allow(clippy::expect_used)]
 fn html_drop_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -715,16 +729,19 @@ fn html_drop_re() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn html_code_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?is)<(?:code|pre)[^>]*>(.*?)</(?:code|pre)\s*>").expect("code"))
 }
 
+#[allow(clippy::expect_used)]
 fn html_heading_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?is)<h([1-6])[^>]*>(.*?)</h[1-6]\s*>").expect("h"))
 }
 
+#[allow(clippy::expect_used)]
 fn html_block_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -733,6 +750,7 @@ fn html_block_re() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn html_strip_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?s)<[^>]*>").expect("strip"))

@@ -20,6 +20,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
+#[allow(clippy::expect_used)]
 fn decl_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -30,6 +31,7 @@ fn decl_re() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn window_assign_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -40,6 +42,7 @@ fn window_assign_re() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn obj_prop_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -50,6 +53,7 @@ fn obj_prop_re() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn const_prop_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {

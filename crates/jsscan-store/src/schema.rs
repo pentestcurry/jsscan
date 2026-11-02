@@ -214,6 +214,8 @@ CREATE TABLE IF NOT EXISTS net_runs (
   id TEXT PRIMARY KEY,
   cidr TEXT NOT NULL,
   iface TEXT NOT NULL,
+  engine TEXT NOT NULL DEFAULT 'netprobe',
+  profile TEXT NOT NULL DEFAULT 'probe',
   routed INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'queued',
   error TEXT NOT NULL DEFAULT '',
@@ -232,6 +234,10 @@ CREATE TABLE IF NOT EXISTS net_hosts (
   os_hint TEXT NOT NULL DEFAULT '',
   ttl INTEGER NOT NULL DEFAULT 0,
   sources TEXT NOT NULL DEFAULT '',
+  -- Facts the device published about itself: DHCP vendor class/client id,
+  -- mDNS TXT, SSDP manufacturer/model/friendlyName. Comma-separated.
+  identity TEXT NOT NULL DEFAULT '',
+  excluded INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (run_id, ip)
 );
 CREATE TABLE IF NOT EXISTS net_ports (
@@ -239,6 +245,13 @@ CREATE TABLE IF NOT EXISTS net_ports (
   ip TEXT NOT NULL,
   port INTEGER NOT NULL,
   state TEXT NOT NULL DEFAULT 'open',
+  service TEXT NOT NULL DEFAULT '',
+  product TEXT NOT NULL DEFAULT '',
+  version TEXT NOT NULL DEFAULT '',
+  extrainfo TEXT NOT NULL DEFAULT '',
+  cpe TEXT NOT NULL DEFAULT '',
+  tunnel TEXT NOT NULL DEFAULT '',
+  method TEXT NOT NULL DEFAULT '',
   tls_subject TEXT NOT NULL DEFAULT '',
   tls_issuer TEXT NOT NULL DEFAULT '',
   tls_not_after TEXT NOT NULL DEFAULT '',
@@ -246,6 +259,107 @@ CREATE TABLE IF NOT EXISTS net_ports (
 );
 CREATE INDEX IF NOT EXISTS idx_net_hosts_run ON net_hosts(run_id);
 CREATE INDEX IF NOT EXISTS idx_net_runs_created ON net_runs(created_at DESC);
+
+-- VAPT engagement: the long-lived object that owns the scope, the linked discovery
+-- and deep-scan runs, the hypotheses and the assistant's token budget.
+CREATE TABLE IF NOT EXISTS engagements (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  cidr TEXT NOT NULL DEFAULT '',
+  iface TEXT NOT NULL DEFAULT '',
+  authorization TEXT NOT NULL DEFAULT '',
+  token_budget INTEGER NOT NULL DEFAULT 20000,
+  tokens_used INTEGER NOT NULL DEFAULT 0,
+  cache_hits INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'open',
+  created_at TEXT NOT NULL,
+  knowledge_version TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS engagement_hypotheses (
+  id TEXT PRIMARY KEY,
+  engagement_id TEXT NOT NULL,
+  host TEXT NOT NULL,
+  claim TEXT NOT NULL,
+  rationale TEXT NOT NULL,
+  confidence TEXT NOT NULL DEFAULT 'medium',
+  severity TEXT NOT NULL DEFAULT 'info',
+  status TEXT NOT NULL DEFAULT 'proposed',
+  fingerprint TEXT NOT NULL,
+  check_action TEXT NOT NULL DEFAULT '',
+  port INTEGER NOT NULL DEFAULT 0,
+  service TEXT NOT NULL DEFAULT '',
+  check_id TEXT NOT NULL DEFAULT '',
+  check_class TEXT NOT NULL DEFAULT 'safe',
+  check_status TEXT NOT NULL DEFAULT 'none',
+  check_result TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (engagement_id, host, fingerprint)
+);
+CREATE TABLE IF NOT EXISTS engagement_checks (
+  id TEXT PRIMARY KEY,
+  engagement_id TEXT NOT NULL,
+  hypothesis_id TEXT NOT NULL,
+  host TEXT NOT NULL,
+  action TEXT NOT NULL,
+  class TEXT NOT NULL DEFAULT 'safe',
+  status TEXT NOT NULL DEFAULT 'done',
+  command TEXT NOT NULL DEFAULT '',
+  output TEXT NOT NULL DEFAULT '',
+  parsed TEXT NOT NULL DEFAULT '',
+  error TEXT NOT NULL DEFAULT '',
+  started_at TEXT NOT NULL,
+  finished_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_engagement_checks
+  ON engagement_checks(engagement_id, started_at DESC);
+CREATE TABLE IF NOT EXISTS engagement_findings (
+  id TEXT PRIMARY KEY,
+  engagement_id TEXT NOT NULL,
+  hypothesis_id TEXT NOT NULL,
+  host TEXT NOT NULL,
+  title TEXT NOT NULL,
+  severity TEXT NOT NULL DEFAULT 'info',
+  status TEXT NOT NULL DEFAULT 'open',
+  evidence TEXT NOT NULL DEFAULT '',
+  remediation TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (engagement_id, hypothesis_id)
+);
+CREATE INDEX IF NOT EXISTS idx_engagement_findings
+  ON engagement_findings(engagement_id, severity);
+CREATE INDEX IF NOT EXISTS idx_engagement_hypotheses
+  ON engagement_hypotheses(engagement_id, host);
+CREATE TABLE IF NOT EXISTS engagement_assistant_runs (
+  id TEXT PRIMARY KEY,
+  engagement_id TEXT NOT NULL,
+  model TEXT NOT NULL DEFAULT 'rules',
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_hits INTEGER NOT NULL DEFAULT 0,
+  escalations INTEGER NOT NULL DEFAULT 0,
+  note TEXT NOT NULL DEFAULT '',
+  purpose TEXT NOT NULL DEFAULT 'analyze',
+  context_tokens INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_engagement_assistant_runs
+  ON engagement_assistant_runs(engagement_id, created_at DESC);
+-- The context compiler's cache: a service fingerprint maps to a rule-derived
+-- hypothesis template. A hit costs zero tokens and is reused across hosts/runs.
+CREATE TABLE IF NOT EXISTS hypothesis_cache (
+  fingerprint TEXT PRIMARY KEY,
+  claim TEXT NOT NULL,
+  rationale TEXT NOT NULL,
+  confidence TEXT NOT NULL,
+  severity TEXT NOT NULL,
+  check_action TEXT NOT NULL,
+  check_id TEXT NOT NULL DEFAULT '',
+  check_class TEXT NOT NULL DEFAULT 'safe',
+  hits INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
 "#;
 
 /// `ALTER TABLE ... ADD COLUMN` statements applied after `SCHEMA`.
@@ -255,6 +369,7 @@ CREATE INDEX IF NOT EXISTS idx_net_runs_created ON net_runs(created_at DESC);
 /// is a no-op that errors. That is the design, not an oversight — see the
 /// comment in the Go original.
 pub const ADDED_COLUMNS: &[&str] = &[
+    r#"ALTER TABLE engagements ADD COLUMN knowledge_version TEXT NOT NULL DEFAULT ''"#,
     // The scans table grew these after the first stores were written.
     r#"ALTER TABLE scans ADD COLUMN crawl_json TEXT NOT NULL DEFAULT ''"#,
     r#"ALTER TABLE scans ADD COLUMN progress_json TEXT NOT NULL DEFAULT ''"#,
@@ -325,6 +440,39 @@ pub const ADDED_COLUMNS: &[&str] = &[
     // duration_ms is the helper's own runtime, not created_at→finished_at: the
     // difference between the two is queue time and Go-side reverse DNS.
     r#"ALTER TABLE net_runs ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0"#,
+    // The engine that produced the run (built-in netprobe, nmap or rustscan).
+    // Existing rows are the built-in probe by definition.
+    r#"ALTER TABLE net_runs ADD COLUMN engine TEXT NOT NULL DEFAULT 'netprobe'"#,
+    // probe (service ports) or full (all TCP ports). Older rows used the service set.
+    r#"ALTER TABLE net_runs ADD COLUMN profile TEXT NOT NULL DEFAULT 'probe'"#,
+    // net_ports gained a service label when the nmap -sV pass landed.
+    r#"ALTER TABLE net_ports ADD COLUMN service TEXT NOT NULL DEFAULT ''"#,
+    // Structured service metadata from nmap XML: product, version, extra info,
+    // CPE identifiers, tunnel and probe method. Kept beside the display label.
+    r#"ALTER TABLE net_ports ADD COLUMN product TEXT NOT NULL DEFAULT ''"#,
+    r#"ALTER TABLE net_ports ADD COLUMN version TEXT NOT NULL DEFAULT ''"#,
+    r#"ALTER TABLE net_ports ADD COLUMN extrainfo TEXT NOT NULL DEFAULT ''"#,
+    r#"ALTER TABLE net_ports ADD COLUMN cpe TEXT NOT NULL DEFAULT ''"#,
+    r#"ALTER TABLE net_ports ADD COLUMN tunnel TEXT NOT NULL DEFAULT ''"#,
+    r#"ALTER TABLE net_ports ADD COLUMN method TEXT NOT NULL DEFAULT ''"#,
+    // net_hosts gained an operator scope flag when recon-first VAPT landed.
+    r#"ALTER TABLE net_hosts ADD COLUMN excluded INTEGER NOT NULL DEFAULT 0"#,
+    // Self-description harvested from DHCP/mDNS/SSDP, comma-separated key=value facts.
+    r#"ALTER TABLE net_hosts ADD COLUMN identity TEXT NOT NULL DEFAULT ''"#,
+    // A run belongs to the engagement it was started for.
+    r#"ALTER TABLE net_runs ADD COLUMN engagement_id TEXT NOT NULL DEFAULT ''"#,
+    // P1: hypotheses carry their target and the safe-check action.
+    r#"ALTER TABLE engagement_hypotheses ADD COLUMN port INTEGER NOT NULL DEFAULT 0"#,
+    r#"ALTER TABLE engagement_hypotheses ADD COLUMN service TEXT NOT NULL DEFAULT ''"#,
+    r#"ALTER TABLE engagement_hypotheses ADD COLUMN check_id TEXT NOT NULL DEFAULT ''"#,
+    r#"ALTER TABLE engagement_hypotheses ADD COLUMN check_class TEXT NOT NULL DEFAULT 'safe'"#,
+    r#"ALTER TABLE engagement_hypotheses ADD COLUMN check_status TEXT NOT NULL DEFAULT 'none'"#,
+    r#"ALTER TABLE engagement_hypotheses ADD COLUMN check_result TEXT NOT NULL DEFAULT ''"#,
+    r#"ALTER TABLE hypothesis_cache ADD COLUMN check_id TEXT NOT NULL DEFAULT ''"#,
+    r#"ALTER TABLE hypothesis_cache ADD COLUMN check_class TEXT NOT NULL DEFAULT 'safe'"#,
+    // The assistant ledger records what each call was for and how much context it compiled.
+    r#"ALTER TABLE engagement_assistant_runs ADD COLUMN purpose TEXT NOT NULL DEFAULT 'analyze'"#,
+    r#"ALTER TABLE engagement_assistant_runs ADD COLUMN context_tokens INTEGER NOT NULL DEFAULT 0"#,
 ];
 
 /// The `source` split, applied to rows written before the split existed.

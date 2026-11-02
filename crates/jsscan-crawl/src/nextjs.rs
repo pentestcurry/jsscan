@@ -15,6 +15,7 @@ use jsscan_jsparse::routes::RouteCandidate;
 const MANIFEST_MARKERS: [&str; 3] = ["_buildManifest", "_ssgManifest", "static/chunks/pages/"];
 
 /// Routes named by a Next.js client manifest.
+#[allow(clippy::expect_used)]
 pub fn extract_manifest_routes(js: &str, source_url: &str) -> Vec<RouteCandidate> {
     if !MANIFEST_MARKERS.iter().any(|marker| js.contains(marker)) {
         return Vec::new();
@@ -71,6 +72,7 @@ pub fn extract_manifest_routes(js: &str, source_url: &str) -> Vec<RouteCandidate
 }
 
 /// Chunk JS files a manifest references, resolved against the page that served it.
+#[allow(clippy::expect_used)]
 pub fn extract_chunk_urls(js: &str, base_url: &str) -> Vec<String> {
     if !js.contains("_next/static/") {
         return Vec::new();

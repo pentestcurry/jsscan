@@ -25,13 +25,23 @@ use rustls::{ClientConfig, DigitallySignedStruct, Error, RootCertStore, Signatur
 #[derive(Debug)]
 pub struct AcceptAnyCert {
     provider: CryptoProvider,
+    /// Whether the server sent an OCSP staple. rustls hands the status message to
+    /// the verifier rather than exposing it on the connection, and the live stage's
+    /// analyzer reads it back from here — Go reads `state.OCSPResponse`.
+    ocsp_seen: std::sync::atomic::AtomicBool,
 }
 
 impl AcceptAnyCert {
     pub fn new() -> Self {
         Self {
             provider: rustls::crypto::ring::default_provider(),
+            ocsp_seen: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Whether a non-empty OCSP staple reached this verifier.
+    pub fn ocsp_seen(&self) -> bool {
+        self.ocsp_seen.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -47,10 +57,14 @@ impl ServerCertVerifier for AcceptAnyCert {
         _end_entity: &CertificateDer<'_>,
         _intermediates: &[CertificateDer<'_>],
         _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
+        ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
         // The policy decision: expiry, name mismatch and chain trust are all findings.
+        if !ocsp_response.is_empty() {
+            self.ocsp_seen
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(ServerCertVerified::assertion())
     }
 
@@ -94,27 +108,41 @@ impl ServerCertVerifier for AcceptAnyCert {
 /// `offer_http2` becomes ALPN `["h2", "http/1.1"]`; without it the offer is HTTP/1.1
 /// only, which is what makes the same host see two different fingerprints depending on
 /// the stage — a difference the Go implementation has and this port must keep.
+#[allow(clippy::expect_used)]
 pub fn client_config(insecure_skip_verify: bool, offer_http2: bool) -> ClientConfig {
-    // `ClientConfig::builder()` panics when more than one provider is compiled in
-    // (ring and aws-lc both are here). Naming the provider explicitly makes the choice
-    // a decision instead of a build accident.
+    let verifier = Arc::new(AcceptAnyCert::new());
+    if insecure_skip_verify {
+        with_alpn(client_config_with_verifier(verifier), offer_http2)
+    } else {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("ring supports the default protocol versions");
+        let roots = RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        with_alpn(
+            builder.with_root_certificates(roots).with_no_client_auth(),
+            offer_http2,
+        )
+    }
+}
+
+/// Build the permissive client config around a specific verifier, so the caller can
+/// read back what the handshake told it (the OCSP staple).
+#[allow(clippy::expect_used)]
+pub fn client_config_with_verifier(verifier: Arc<AcceptAnyCert>) -> ClientConfig {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("ring supports the default protocol versions");
+    builder
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth()
+}
 
-    let mut config = if insecure_skip_verify {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert::new()))
-            .with_no_client_auth()
-    } else {
-        let roots = RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        builder.with_root_certificates(roots).with_no_client_auth()
-    };
-
+fn with_alpn(mut config: ClientConfig, offer_http2: bool) -> ClientConfig {
     config.alpn_protocols = if offer_http2 {
         vec![b"h2".to_vec(), b"http/1.1".to_vec()]
     } else {

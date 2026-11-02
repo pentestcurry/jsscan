@@ -371,6 +371,7 @@ pub fn analyze_cookies(headers: &Headers, raw_url: &str) -> Vec<Finding> {
     out
 }
 
+#[allow(clippy::expect_used)]
 fn jwt_re() -> &'static Regex {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
@@ -378,6 +379,7 @@ fn jwt_re() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn sensitive_claim_re() -> &'static Regex {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)password|secret|ssn|card").expect("claim"))
@@ -524,6 +526,7 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+#[allow(clippy::expect_used)]
 fn dom_sink_re() -> &'static Regex {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
@@ -532,6 +535,7 @@ fn dom_sink_re() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn jquery_sink_re() -> &'static Regex {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
@@ -540,11 +544,13 @@ fn jquery_sink_re() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn attr_sink_re() -> &'static Regex {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)(setAttribute|setAttributeNS|\.attr)\s*\(").expect("attr"))
 }
 
+#[allow(clippy::expect_used)]
 fn nav_sink_re() -> &'static Regex {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
@@ -553,6 +559,7 @@ fn nav_sink_re() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn post_message_re() -> &'static Regex {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
@@ -560,6 +567,7 @@ fn post_message_re() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn merge_call_re() -> &'static Regex {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
@@ -567,6 +575,7 @@ fn merge_call_re() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
 fn runtime_context_re() -> &'static Regex {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
@@ -878,6 +887,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
+#[allow(clippy::expect_used)]
 fn sensitive_field_re() -> &'static Regex {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)user|admin|password|token|email").expect("field"))
