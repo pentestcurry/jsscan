@@ -1,0 +1,4 @@
+# `expect()` in tests is fine; in production paths it means a panic the caller cannot
+# recover from. The workspace lints enable `expect_used`, and this keeps the signal on
+# non-test code.
+allow-expect-in-tests = true

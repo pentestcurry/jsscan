@@ -16,7 +16,7 @@ How data travels between the browser SPA and the loopback API. The UI is a
 
 | File | Role |
 |------|------|
-| `index.html` | Static shell **and app chrome** — no routing, no data: skip link, `.noise`, sticky `header.top` (breadcrumb `⌂` + brand + nav + “Scanner online” live dot + **Agent pill** `#agent-pill`/`#agent-pill-text` [Pi active / working / offline] + `#theme-toggle` with `.theme-icon`/`.theme-text`), `<main id="app">`, `footer.foot`, `#toast-container`, `#shortcut-help-overlay` (a static shortcut table + `#close-shortcut-help`), an inline SVG data-URI favicon, Google Fonts (Inter + JetBrains Mono) and the two asset links. |
+| `index.html` | Static shell **and app chrome** — no routing, no data: skip link, `.noise`, sticky `header.top` (breadcrumb `⌂` + platform brand `[data-brand]` + contextual nav — `#module-nav` outside the scanner, `#scan-nav` inside it — + **tool switcher** `#tool-switcher` [hidden while only one tool is registered] + **Agent pill** `#agent-pill`/`#agent-pill-text` [Pi active / working / offline] + `#theme-toggle` with `.theme-icon`/`.theme-text`), `<main id="app">`, `footer.foot`, `#toast-container`, `#shortcut-help-overlay` (a static shortcut table + `#close-shortcut-help`), an inline SVG data-URI favicon, Google Fonts (Inter + JetBrains Mono) and the two asset links. |
 | `app.js` | All rendering, state, routing, and network. One IIFE, no framework, no build step. |
 | `styles.css` | A design system, not a patch file: custom properties on `:root` plus a full `[data-theme=dark]` palette, glass header, cards, tables, badges, progress bars, modal/palette/toast surfaces, responsive breakpoints and `prefers-reduced-motion`. It has been replaced wholesale out-of-band before — **append new rules at the end rather than restructuring**, and re-check the tokens exist before referencing them. |
 
@@ -39,7 +39,15 @@ viewed — e.g. the nuclei binary missing — re-rendered on every paint), `auth
 does not repeat the lookup), `evidenceData`/`evidenceSource` (the last
 `/api/scans/{id}/evidence` payload and the client-side source chip),
 `agentPaused`/`agentKind` (Agent-page poll state and filter, kept across its 2 s
-repaints), and `es` (the live SSE connection).
+repaints), `modules`/`brand` (the platform shell's cached `/api/modules` answer —
+the picker, the header switcher and `[data-brand]` all read it, and one promise
+guards the fetch so boot never asks twice), and `es` (the live SSE connection).
+
+**The shell is module-neutral.** Nothing in `index.html` or `app.js` names a tool:
+the brand text and the tool list arrive from `/api/modules`, and `updateChrome`
+toggles `#module-nav` vs `#scan-nav` from the route. A new tool needs no markup
+change — it appears in the picker and the switcher as soon as the server
+registers it. The full platform contract is `docs/PLATFORM.md`.
 
 Theme is **not** in `state`: it lives on `<html data-theme>` and in
 `localStorage.theme` (`initTheme` → `toggleTheme` → `updateThemeToggle`, which also
@@ -53,10 +61,15 @@ then parses the path into `parts` and dispatches:
 
 | Hash | Page |
 |------|------|
-| (none) `#/` | Launch scan: hero, four stat cards (`#stats-strip`), form, passive-source checkboxes (`#source-checkboxes`) and the tools panel (`#tools-panel`) |
+| (none) `#/` | **Tool picker** (`#tool-picker`, `#tool-grid`): one card per registered module from `/api/modules`, the scanner's marked `default`; a module with no `home_href` renders as "API only" |
+| `#/scan` | Launch scan: hero, four stat cards (`#stats-strip`), form (`#start-form`), passive-source checkboxes (`#source-checkboxes`) and the tools panel (`#tools-panel`) |
 | `#/history` | Run history (selection, bulk delete, quick links) |
 | `#/scan/{id}` | Scan detail: counts, monitor editor, progress bar, tabs (Hosts `#app` default, Parameters, Secrets, TLS, Nuclei, Authorization, Evidence), actions |
 | `#/scan/{id}/urls` | URI page: paginated URL table + crawl controls |
+| `#/m/netvapt` | **Network discovery** (`#netvapt-view`): step one — interface/network picklist from `/api/m/netvapt/interfaces`, listen-window selector, start form, runs table and engagements list |
+| `#/m/netvapt/engagements` | **VAPT Assistant** home: engagement/hypothesis/token/cache stats, the discover→scope→advanced-recon→hypotheses steps, unlinked finished runs with **Create engagement**, and the engagement table |
+| `#/m/netvapt/{id}` | One discovery/deep run: status, device table (in-scope toggle, address, MAC, vendor, names, OS hint, ports/services with risk badges, evidence trail); mark exclusions, select in-scope hosts and run a profile-scoped deep scan or the one-click Advanced recon (top-1000 + versions); polls every 1.5 s while `queued`/`running` |
+| `#/m/netvapt/engagements/{id}` | **VAPT engagement**: authorization gate, linked runs, token-budget meter, device table, run diff, hypotheses with safe-check execution and version/CVE leads, findings with retest/resolve, check audit, compiled assistant context, rules/LLM ledger and a Markdown report export |
 | `#/scan/{id}/diff?other={id}` | Scan diff: this run (newer) against `other` (older baseline) |
 | `#/scan/{id}/authdiff` | Auth-differential replay results |
 | `#/scan/{id}/signals` | Signals findings: estate rollup, findings, hygiene, changes |
@@ -78,22 +91,26 @@ async function api(path, opts = {})   // fetch + JSON.parse; merges custom heade
 
 | Page / control | Calls | Notes |
 |----------------|-------|-------|
+| Platform shell (every page, once) | `GET /api/modules` | `{brand, modules: [{id, name, summary, category, default, home_href}]}`. Fills `[data-brand]`, the header `#tool-switcher` (grouped with `<optgroup>` by category) and the `#/` tool picker (grouped sections). Cached in `state.modules` behind a single promise (`loadModules`); on failure the shell falls back to an empty tool list and the scanner's own hashes still work |
+| Network Recon (`#/m/netvapt`) | `GET /api/m/netvapt/interfaces`, `GET /api/m/netvapt/profiles`, `GET/POST /api/m/netvapt/runs` | Interfaces plus the private CIDRs they carry prefill the form; the engine (netprobe/nmap/RustScan/Naabu) and the server-owned profile catalog choose the port strategy; starting a run returns 202 `{id}` and navigates to `#/m/netvapt/{id}`. Refusals (public CIDR, oversized prefix, network not on the interface, 409 in-flight) render inline in `#netvapt-error` |
+| Network Recon run (`#/m/netvapt/{id}`) | `GET /api/m/netvapt/runs/{id}` | Run plus device rows; polled every 1.5 s while `queued`/`running`, stopping as soon as the hash moves. `DELETE` on the same path cascades through the run's tables |
 | Build-drift watch (every page) | `GET /api/build` | polled every 60 s and on focus/visibility change. The shell carries the build it was served with (`<meta name="jsscan-build">`, plus a `build <stamp>` in the footer); when the server's stamp differs, a fixed notice appears — "the dashboard was rebuilt while this tab was open — the numbers on screen may be stale" — with **Reload** and **Dismiss**. The stamp hashes the embedded UI, so a restart of the same binary does not nag a current page |
 | Header Agent pill (every page) | `GET /api/agent/state` | refreshed every 15 s at IIFE scope; renders `Pi: active` / `working…` / `armed Nm` / `read-only` / `no policy` / `offline` / `no session`, with session, policy hash/domain and heartbeat age in the tooltip. The heartbeat may come from the dashboard-supervised headless RPC session (`--pi-autostart`) or an operator-run TUI; the pill is identical. Clicking it opens `#/agent` |
 | Stats strip (home) | `GET /api/scans` | compact history rows; the four cards (scans / running / names found / alive hosts) are summed client-side from the rows, then animated by `countUpStats` — on failure the strip is just emptied |
 | Source checkboxes + tools panel (home) | `GET /api/tools` | **one endpoint, two views.** The payload is `{registry, kali, nuclei, passive, recommended, reliability}`: `passive` → built-in source checkboxes, `registry` → external-tool checkboxes, and `registry`+`kali`+`nuclei` render as rows into `#tools-panel`, which stays `display:none` until the call resolves. A checkbox is pre-checked only when its name is in `recommended` (the measured default set) **and** the source is not failing every recent run; `reliability` carries the observed `failed/runs` per source from the last 20 scans, shown next to the name. Kali tools get their own checkbox group so `knockpy` and `fierce` — the sources that uniquely find live hosts — can be selected |
 | Scan detail | `GET /api/scans/{id}` **+** `GET /api/scans?domain=` | full detail: names, hosts (+exclusions applied server-side), scope, enum/live/crawl summaries, secrets, params (+ skeletons rendered at query time so old scans render too), progress, options (drive the crawl toggles + monitor editor). The enum summary carries the quality counters: `counts.confirmed` (names 2+ sources agree on), `counts.sole` (one source), `counts.dropped_unresolvable` (candidates DNS proved absent), `source_name_counts` / `source_sole_counts` per source, and `dropped` with the families. The domain-scoped list call only feeds `state.compareOptions` for the "Compare…" dropdown (same domain, newest first) |
 | History list | `GET /api/scans` | statuses drive Stop/Resume/Rescan button visibility; each row carries `schedule_interval_min`/`schedule_paused` so the monitor badge renders without loading full scans; rows also carry `progress` (stage/pct/message), so a **running row renders live status** — `running · <stage> <pct>%` with the message in the tooltip — and self-polls the list endpoint every 5 s in place (`statusText`, `#scan-status[data-scan]`; `stopHistoryPoll` cancels the poll on repaint, navigation or terminal state) |
-| Hosts tab | same detail payload | client-side filter chips: all / in_scope / out_of_scope / takeover / per-status (`data-f` clicks flip `state.filter` and re-render locally — no new request) |
-| Params tab | same detail payload | filters by `state.paramTypeFilter`, grouped by host or type; **Verified Methods Only** chip (`#param-method-filter`) drops rows whose method was never determined (`""`/`?`) |
-| Secrets tab | `GET /api/scans/{id}/secrets` (cached per scan visit; the shell has no rows) | severity chips (`data-ssev` → `state.secretSeverity`), plus a `live (verified)` chip rendered only when at least one row has `verified === true`; the same predicate filters **both** the per-row list and the default grouped-by-value table (`visible` / `visibleDistinct`) — before §3.71 the grouped view ignored the chips. Values verbatim, **Verified column**: `live` badge (true), `dead` badge (false), `—` (never actively verified) |
-| Evidence tab | `GET /api/scans/{id}/evidence` (collection/verification are POSTs) | not part of the scan payload: `paintScan` calls `fillEvidencePanel` when the tab is active. Shows summary counts (OpenAPI ops **and unique ops**, specs, Wayback URLs, verified/not-found/pending), source chips, and per-source tables. **Collect OpenAPI + targeted Wayback** posts `/evidence/collect` (synchronous; `max_hosts: 25`, Wayback can take minutes); **Verify 20 unverified** posts `/evidence/verify` after a confirm (GET/HEAD/OPTIONS, 1 req/s, netguard + scan scope, templates skipped; non-GET operations use OPTIONS). **use scan auth** applies the scan's `auth_config` to target requests and is disabled with “none configured”; the **one-shot bearer token** field authenticates a single collect/verify request without storing the credential (it takes precedence over the checkbox); **Export evidence** downloads `export?format=evidence`. `state.evidenceData` caches the payload; the tab badge updates after a load |
+| Hosts tab | `GET /api/scans/{id}/hosts` (cached per scan visit via `rowsCache`; the shell carries only `host_summary` counts — §3.106) | client-side filter chips: all / in_scope / out_of_scope / takeover / per-status (`data-f` clicks flip `state.filter` and re-render locally — no new request); renders at most 500 rows with a **Show all** button |
+| Params tab | same detail payload | filters by `state.paramTypeFilter`, grouped by host or type; **Verified Methods Only** chip (`#param-method-filter`) drops rows whose method was never determined (`""`/`?`); **Bound/Unbound** chips (`data-pbound`) and **value-kind** chips (`data-pkind`) narrow the same set, and the tables show Bound, Kind and Places (`occurrences`); the DOM renders at most 500 rows per list with **Show all** (§3.106 — the chips still count the whole set) |
+| Secrets tab | `GET /api/scans/{id}/secrets` (cached per scan visit; the shell has no rows) | severity chips (`data-ssev` → `state.secretSeverity`), plus a `live (verified)` chip rendered only when at least one row has `verified === true`; the same predicate filters **both** the per-row list and the default grouped-by-value table (`visible` / `visibleDistinct`) — before §3.71 the grouped view ignored the chips. Values verbatim, **Verified column**: `live` badge (true), `dead` badge (false), `—` (never actively verified). Both views render-cap at 500 rows with **Show all** (§3.106) |
+| Evidence tab | `GET /api/scans/{id}/evidence` (collection/verification are POSTs) | not part of the scan payload: `paintScan` calls `fillEvidencePanel` when the tab is active. A scan created with `archived_bundles: true` makes the next Collect add the off-by-default `archived-bundles` source (rows say `wayback-archive`), and the crawl stage runs those archived bodies through the crawler's own analyzer (routes/params/secrets/findings); the UI has no archive toggle, it is an API/scan option. Shows summary counts (OpenAPI ops **and unique ops**, specs, Wayback URLs, verified/not-found/pending), source chips, and per-source tables. **Collect OpenAPI + targeted Wayback** posts `/evidence/collect` (synchronous; `max_hosts: 25`, Wayback can take minutes); **Verify 20 unverified** posts `/evidence/verify` after a confirm (GET/HEAD/OPTIONS, 1 req/s, netguard + scan scope, templates skipped; non-GET operations use OPTIONS). **use scan auth** applies the scan's `auth_config` to target requests and is disabled with “none configured”; the **one-shot bearer token** field authenticates a single collect/verify request without storing the credential (it takes precedence over the checkbox); **Export evidence** downloads `export?format=evidence`. `state.evidenceData` caches the payload; the tab badge updates after a load |
 | Authorization tab | `GET /api/vdp/{domain}` (stored-first; `?refresh=1` for **Check again**) | not part of the scan payload: `paintScan` calls `fillAuthPanel` when the tab is active. Shows the verdict (`platform` / `own` / `none` / `unknown`), security.txt, matched platform programmes (association kinds are registry leads, not scope claims), policy documents **verbatim**, own-site probe hits, cache freshness, and the **Draft policy for &lt;domain&gt;** box. `state.authData` caches the payload per domain so a tab switch or SSE repaint does not re-run the lookup. An `unknown` verdict means a discovery layer was blocked, never "no programme found" |
 | URI page | `GET /api/scans/{id}/urls?offset=&limit=&filter=&q=&group=&sort=` | paginated in **subdomains** by default; paging/search/sort params live in `state`, refresh re-fetches. **Every chip is a server-side filter**, applied in SQL before paging: kind (`page`/`js`/`other`/`route`), verification state (`verified`/`unverified` — route rows the soft-404 check settled or not) and crawl-generated sources (`config-probe`, `ws-discovery`). Because the filter runs in the query, the page totals and subdomain paging describe the whole match set, not one loaded page. A `source=ws-discovery` row may carry a **handshake badge** next to its source (`connected` / `auth_required` / `refused` / `tls_error`) from the opt-in realtime probe |
 | Scan diff page | `GET /api/scans/{id}/diff?other={id}` + `GET /api/scans/{id}` + `GET /api/scans/{id}/findings` | `ScanDiff` JSON (hosts/URLs/params/secrets/nuclei added+removed, `js_content_changed`, tech hints); the badge counts are computed client-side from array lengths — the endpoint returns no summary object. Each non-empty section is a `<details open>` table capped at 250 rendered rows, with the remainder behind a “Show all (N remaining)” button (rows are held in memory, so expanding costs no request). The findings fetch is filtered client-side to `kind === "delta"` and rendered as a **Delta findings** section plus a `Δ findings` badge — new hosts, verified routes and secret values against the previous completed run. That fetch is wrapped so a failure yields an empty list rather than breaking the diff |
 | Auth diff page | `GET /api/scans/{id}/authdiff` + `GET /api/scans/{id}` (for the domain header) | rows sorted `confirmed_idor` → `potential_bac` → `auth_walls`; result of the opt-in differential replay. Verdict chips (`all` / `confirmed_idor` / `potential_bac`) re-paint from the cached rows — no refetch — and every row carries the same Copy cURL / Copy Raw HTTP / Replay ↗ actions as the Parameters tab. `confirmed_idor` rows render in red (`sev-critical`); the others keep `potential_bac`-high / `auth_walls`-low |
 | Signals page | `GET /api/scans/{id}/findings` + `GET /api/scans/{id}` (for the domain header) | findings arrive already sorted by score descending, plus a server-computed `rollup` (each `(kind, evidence)` pattern sighted on ≥ 3 hosts, with its host list and distinct-URL count) cached in `state.signalRollup`. The page renders four sections: **Estate-wide** (the rollup, ordered by blast radius — `xN` hosts with the host list in the tooltip plus the URL count), **Findings** (score ≥ 50) and **Hygiene** (score < 50) from the collapsed rows, and **Changes** — `kind === "delta"` rows kept out of the tiers, each carrying the severity of the thing it reports. Kind chips (`data-sig` → `state.signalFilter`) re-paint all four from the cached rows — no refetch. Each row shows score, kind (with the parameter when there is one), a severity badge, host, the URL with its **verbatim evidence** beneath it, and the one-sentence detail. A **Markdown report** link opens `GET /api/scans/{id}/report` in a new tab. This is the only page that renders active findings — for a confirmed one the URL column *is* the exact GET that proved it |
-| TLS / Nuclei pages | `GET /api/scans/{id}/tls` / `…/nuclei` | self-contained; severity filter on Nuclei re-requests the whole page |
+| Render action | `POST /api/scans/{id}/render` | the scan page's **Render DOM** button (shown only with in-scope alive hosts) confirms the browser traffic first and reports hosts/rows/warnings; bounded to 10 in-scope alive hosts. `{"canary":true}` is the API-only fragment feed (max 5 hosts, two extra renders each) storing `dom_flow` rows shown in Signals. A browser fetches at a rate the crawl's limiter never sees, so this never rides a scan |
+| TLS / Nuclei pages | TLS **tab**: shares the Hosts tab's cached `/hosts` fetch (`rowsCache`, §3.106 — the shell no longer carries `tls_info`); the standalone TLS **route** (`#/scan/{id}/tls`) still loads `GET /api/scans/{id}/tls`. Nuclei re-requests on severity filter | self-contained otherwise |
 | Agent page | `GET /api/agent/state` + `GET /api/agent/events?limit=250`, re-polled every 2 s while open | state is the live heartbeat (memory-only, 30 s stale window; derived armed countdown), events are the bounded local log. **Pause live** stops re-fetching (the timer keeps running but skips the requests), the kind `<select>` filters client-side, **Clear log** calls `DELETE /api/agent/events` after a confirm. No tool result bodies or secret values are in this payload; prompt/tool argument summaries are log lines only. The session may be the supervised headless process; the payload is the same |
 | Exports | `GET /api/scans/{id}/export?format=…` | a plain `window.location.href` (download), formats: json, names, alive, alive-all, excluded, urls, urls-all, js, routes, takeovers, cnames, params, params-wordlist, skeletons, openapi, postman, evidence, routes-verified, secrets, secrets-high — the dropdown (`#export-select`) + quick action links both hit the same endpoint |
 | Command palette | `GET /api/scans` | Ctrl/Cmd-K overlay lists scans; Enter navigates |
@@ -113,7 +130,7 @@ async function api(path, opts = {})   // fetch + JSON.parse; merges custom heade
 | Host exclusions | `POST/DELETE /api/scans/{id}/exclude` | `{text}` of hostnames/patterns |
 | URL exclusions | `POST/DELETE /api/scans/{id}/exclude-urls` | `{text}` pattern list |
 | Clear crawl | `DELETE /api/scans/{id}/crawl` | wipes URLs, secrets, params, URL exclusions |
-| Crawl mode buttons (URI page) | `POST /api/scans/{id}/crawl` | body `{mode: mild|intermediate|max, unlimited, ignore_robots, fetch_external_scripts, auth_diff, verify_secrets, probe_websockets, confirm_signals}` — each toggle is a `<button data-on>` wired by `wireCrawlToggle`; **Saved on the scan when you start a crawl** |
+| Crawl mode buttons (URI page) | `POST /api/scans/{id}/crawl` | body `{mode: mild|intermediate|max, unlimited, ignore_robots, fetch_external_scripts, auth_diff, verify_secrets, probe_websockets, confirm_signals}` — each toggle is a `<button data-on>` wired by `wireCrawlToggle`; **Saved on the scan when you start a crawl**. `confirm_signals` now also runs the Next.js `x-middleware-subrequest` probe (fingerprint-gated, 401/403 routes only, ≤10/run) and the status-page BAC classification |
 | Monitor editor (scan page) | `PATCH /api/scans/{id}/schedule` | `#schedule-apply` sets `{schedule_interval_min, schedule_paused: false, webhook_url}`; `#schedule-pause` flips `{schedule_paused}`; `#schedule-clear` sends `{schedule_interval_min: 0}`. Works on terminal scans — findings and history are preserved, only the recurrence changes. The response is the updated scan, which is painted immediately |
 | **Harness policy draft** (Authorization tab) | `GET /api/policy/proposal?domain=` then `POST /api/policy/approve` | **Draft policy for &lt;domain&gt;** renders an editable textarea with per-entry provenance and calls the proposal endpoint (which writes nothing). **Approve & write** confirms, posts `{domain, text}`, and reports the written path, byte count, sha256 prefix and any `.prev` backup. This is the operator's pen: the agent has no path to it, and a GUI auto-draft (server-side at live probing) never needs the browser. `/jsscan-policy` remains the gate-open step — the dashboard supervisor performs it automatically when `--pi-auto-policy` is on |
 | Agent log (Agent page) | `DELETE /api/agent/events` (or `?session_id=` for a scoped clear) | **Clear log** removes every recorded prompt, tool call, gate block, policy event, arm and scan start; scans are untouched. The button is deliberately destructive-confirmed, and there is no UI path that posts a heartbeat or event — those are the Pi extension's fire-and-forget telemetry |
@@ -277,30 +294,33 @@ values where noted. Nothing here required an `app.js` change.
   value(s)`); the existing warnings panel shows that line.
 - **History / scan pages** — `progress_at` and the `· no progress Nm` indicator are
   unchanged (earlier latency batch).
+- **TLS tab** — shows `JA4S (wire)`, `Client config hash (not JA3)`, `ServerHello hash`
+  and `ECH: advertised / not advertised`; rows written before the honest rename are folded
+  on read, so an old scan still displays its values under the new labels.
 
 ### Available in the API, not yet surfaced
 
-- `GET /api/scans/{id}/params?all=1` now returns `bound`, `value_kind`, `occurrences` and
-  `content_type` per row. The Parameters table still renders name/type/method/endpoint/
-  skeleton only; a follow-up could add a Bound/Unbound chip, a value-kind chip, an
-  occurrence count and a content-type column. The data is already in the payload — this is
-  presentation work, not a new endpoint.
-- `scan_source_names` (a source map's original identifiers) has **no read endpoint and no
-  view**. If it is surfaced, the natural home is a Source-maps section on the scan page or
-  the Evidence tab, fed by a per-scan or per-map read; do not add a table to the global
-  nav.
-- Source-map names do not feed the triage UI yet. That waits on **Wave 3.9**
-  (export→import→use binding), which is the consumer that makes them actionable.
+- ~~`bound`/`value_kind`/`occurrences` in the Parameters table~~ — **surfaced**: the
+  Parameters tab carries Bound/Unbound chips (`data-pbound`), value-kind chips
+  (`data-pkind`) and a Places column (`occurrences`), all client-side over
+  `/params?all=1`; §3 documents them. `content_type` rides the skeleton string.
+- ~~Source-map names and module bindings~~ — **surfaced** (§3.105): the scan page's
+  **Modules** tab lazy-loads `/source-names` (identifiers grouped by map) and
+  `/module-exports` (symbol → defined in → module → imported by) through the §3.66
+  `rowsCache` pattern. Still unsurfaced: neither feeds the triage UI yet — the
+  bindings are the data the triage pipeline can consume next.
 
 ### Remaining UI work from the plan
 
 - **Wave 4** will need views for framework-conditional config-probe results, archived
-  bundles, JA4/TLS details (the TLS tab's current “JA3” label is knowingly wrong — the
-  stored value is SHA-256 over our own config, not a real fingerprint), GraphQL/APQ,
-  agentic well-known files, DOM-XSS candidates and GitHub code-search results.
+  bundles, GraphQL/APQ, agentic well-known files, DOM-XSS candidates and GitHub
+  code-search results. The TLS tab now shows JA4S and honestly named hashes (§3.81), so
+  the old “JA3” label note no longer applies.
 - **Wave 5** may need a verifier-status column in the Secrets tab for the table-driven
-  verifier batch.
-- **Wave 6** (WAL readers) is backend-only; no UI change is planned.
+  verifier batch. The verdict pill is unchanged: `verify_detail` is shown verbatim,
+  including “inconclusive (failure body unpinned)”, and is never rendered as dead.
+- **Wave 6** (WAL readers) shipped in §3.94; it is backend-only and changes no UI
+  behaviour.
 - **Wave 7** is operator-only; if the anonymous BAC sweep or a second identity is exposed
   in the UI, it belongs in the scan page's Authorization/Replay area, not the Agent page.
 

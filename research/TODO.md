@@ -171,6 +171,13 @@ close ✓.
 - What the estate's 1,492 unnamed values *actually are* ✓ — 463 distinct
   strings ✓ (`07-…` ✓), never read ✓. The AST pass would name them ✓; until
   then they are a number, not a finding ✓ ✓.
+- ~~Whether base64-shaped stored values hide credentials (the obfuscation
+  hypothesis)~~ — **settled 2026-10-24, rejected**: `harness/tools/obfuscation-yield.py`
+  decoded all 27,083 distinct values on a store copy (1 and 2 levels) — 285
+  printable decodes, zero credential-shaped, nested level empty; the only
+  credential-looking decodes were SAML XML and WordPress config. Re-test on the
+  next estate with the same one-liner; do not ship a nested-base64 tier on
+  assumption (changelog §3.108).
 
 ## Not to be researched — decisions already taken
 

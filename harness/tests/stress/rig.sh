@@ -8,9 +8,9 @@
 # a real target must not be scanned by a test.
 set -euo pipefail
 
-HERE="/mnt/d/JS_SCANNER/harness/tests/stress"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RIG="/tmp/stress"
-REPO="/mnt/d/JS_SCANNER"
+REPO="$(cd "$HERE/../../.." && pwd)"
 PORT_STRESS=8081
 SCAN_ID="stress0000000000000000000000000000"
 DOMAIN="fixture.test"

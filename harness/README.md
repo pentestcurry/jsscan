@@ -243,7 +243,7 @@ cp harness/policy/jsscan.policy.example.md harness/policy/jsscan.policy.md
 $EDITOR harness/policy/jsscan.policy.md
 
 # 4. (optional) start the interactive TUI — the supervisor already runs headless
-cd /mnt/d/JS_SCANNER && pi
+cd /mnt/d/JS_SCANNER/JS_SCANNER && pi
 #   → grant project trust (first run)
 #   → /jsscan-policy      (load policy; gate opens read-only)
 #   → /jsscan-status      (health + hash + scan-start state)
@@ -317,6 +317,20 @@ therefore runs on the operator's **Windows ollama v0.40.5** through WSL2's NAT:
   The card also says whether the provider is local: ollama keeps everything on the
   machine, and OpenRouter or the Command Code Provider API would carry the tool results
   — the verbatim credentials — off it.
+- `harness/tools/field-precision.py` measures what the self-bench cannot: per-type
+  **field** precision against real stored findings. `sample` pulls a stratified
+  per-type set from the loopback API into a JSONL with empty labels (values
+  verbatim — the file holds real credentials and stays on this machine); label
+  each row true/false/skip; `summary` prints per-type precision with small-sample
+  flags and points noise rows at `triage record`. A supervised Pi session with the
+  triage skill can do the labelling.
+
+  ```bash
+  python3 harness/tools/field-precision.py sample --per-type 5 --out /tmp/fp.jsonl
+  # … label …
+  python3 harness/tools/field-precision.py summary --labels /tmp/fp.jsonl
+  ```
+
 - `harness/tools/model-battery.py` is the battery the old notes kept asking for: the
   real tool schemas from the extension, the real subjects from the estate, scored.
   Run it before changing the default:

@@ -23,7 +23,7 @@ prerequisite, and it is not part of any phase.
 **No CI exists in this repo.** The plan mentions a CI job; there is none to extend. Gates run
 locally via `scripts/parity.sh` plus the four cargo commands below.
 
-## Current status (2026-10-30)
+## Current status (2026-10-31)
 
 Measured on the tree, not against the plan. The wave log below is the history; this section is
 the state.
@@ -32,10 +32,11 @@ the state.
 |---|---|
 | Go production lines | **44,977** (`cmd/` + `internal/`, tests excluded) |
 | Go test lines | 25,248 |
-| Rust lines | **57,029** across 25 crates (tests inline) |
-| Rust tests | **791** `#[test]`s |
-| API routes | **60 of 60 registered**. One mutation missing (`POST /api/scans/{id}/replay`); one route deferred on purpose (`/api/debug/goroutines`) |
-| Route gate | **33/34 value-identical, 0 differing**, 1 deferred. The "missing" line is export/report, which time out identically on both servers for the estate's largest scan |
+| Rust lines | **62,860** across 25 crates (tests inline) |
+| Rust tests | **846** `#[test]`s |
+| API routes | **61 of 61 registered** (`POST /api/scans/{id}/replay` landed in wave 46). One route deferred on purpose (`/api/debug/goroutines`, a Go runtime dump) |
+| Route gate | 33/34 value-identical, 0 differing, 1 deferred (`/api/debug/goroutines`). `/export` measured in release: **Rust 3.3s, Go 7.4s** on the largest scan — the gate's `missing` line is its own short timeout |
+| Stress suite | **115/115** API checks and the dashboard smoke green against the Rust server; the browser clicker **214/214** — on both servers, after the instrument repairs recorded in wave 46 |
 | Mutation gate | **15 requests, all value-identical** |
 | Sweep | `cargo fmt`, `clippy -D warnings`, `cargo test --workspace` all pass |
 
@@ -46,11 +47,15 @@ the state.
 - **Read**: secrets (full engine), passive signals (headers, cookies, WAF, leaks, OpenAPI,
   JWT), routes from JavaScript and Next.js manifests, bound query/body/path/GraphQL
   parameters, one-hop module bindings, source-map original code and symbol names.
-- **Resolve and check**: enumeration over six passive sources, liveness with a resolver
-  parameter, auth-diff replay with placeholders, secret verification.
-- **Server**: the full read surface with value parity, the mutation surface except replay,
-  evidence collect/verify, render, the LAN module (reads and start), tools, exports, policy,
-  agent state, SSE and stream.
+- **Resolve and check**: enumeration over six passive sources, the full liveness probe
+  pipeline (DoH resolution, TLS analysis, the port sweep, takeover, ECH), auth-diff replay
+  with placeholders, secret verification.
+- **Authorise**: the VDP lookup end to end — security.txt (clearsigned bodies unwrapped), the
+  five platform scope dumps with their match relations, policy documents with markdown twins,
+  the bounded own-site probe, and the verdict that never confuses `unknown` with `none`.
+- **Server**: the full read surface with value parity, the complete mutation surface including
+  the replay through a loopback proxy, evidence collect/verify, render, the LAN module (reads
+  and start), tools, exports, policy, agent state, SSE and stream.
 
 ### What remains
 
@@ -58,40 +63,39 @@ Ordered by what a Rust-only deployment would miss first. Line counts are Go prod
 
 | Area | Go lines | Missing |
 |---|---|---|
-| `live::Check` | ~1,281 | DNS, TLS and pinned-HTTP probe pipeline; takeover and wildcard verdicts are currently fed by simpler checks |
-| VDP live half | ~1,421 | dataset loader, lookup, path probe, security.txt, policy checks |
 | Crawl extras | ~250 | cross-host external-script pass; GraphQL introspection probe and its schema parameters |
 | Auth login | ~190 | form login, CSRF round-trip, token refresh (cookies and CSRF extraction are ported) |
-| Replay route | ~250 | handler + loopback-validated proxy client |
 | CLIs | 929 | `cmd/enum` (436), `cmd/triage` (493) |
 | Enum extras | ~570 | fabrication rules and the remaining source registry wiring |
 | Pi model listing | ~160 | provider model listing and ollama discovery |
 | Store differential | ~3,550 | platform functions no gate exercises yet; every read/write the gates touch matches |
 | Cutover | — | launch scripts still point at the Go binary; the Go tree is still the oracle |
 
-Verification debt, separate from code: replay, evidence verify/collect, render and the LAN
-start have **no value gate** (they need live targets), and SSE has never been compared.
+Verification debt, separate from code: evidence verify/collect, render and the LAN start
+have **no value gate** (they need live targets), and SSE has never been compared. The live
+probe pipeline and the replay have run end to end (the example.com scan; the stress suite's
+replay flow) but still have no byte-level value gate against Go for a real target.
 
 ### Crate inventory
 
 | Crate | Lines | Tests | Covers |
 |---|---|---|---|
 | `jsscan-core` | 1,090 | 14 | models, timeutil, test-temp |
-| `jsscan-store` | 7,118 | 82 | schema, migrations, reads/writes, batch writer, vdp/netvapt/agent tables |
+| `jsscan-store` | 7,134 | 56 | schema, migrations, reads/writes, batch writer, vdp/netvapt/agent tables |
 | `jsscan-secrets` | 6,394 | 37 | catalogue, engine, typed extraction, verification, discipline |
-| `jsscan-crawl` | 8,446 | 194 | HTTP/1.1 client, engine, discovery, source maps, chunks, config probe, WASM, module bindings, auth-diff |
+| `jsscan-crawl` | 9,316 | 202 | HTTP/1.1 client, engine, discovery, source maps, chunks, config probe, WASM, module bindings, auth-diff, TLS analyzer |
 | `jsscan-jsparse` | 1,578 | 10 | AST walk, routes, parameters (query/body/path/GraphQL) |
-| `jsscan-net` | 1,598 | 42 | client profiles, DNS/DoH/ECH, netguard, JA4S, rate limit |
+| `jsscan-net` | 1,838 | 39 | client profiles, DNS/DoH/ECH with named records, netguard, JA4S, rate limit |
 | `jsscan-enum` | 2,655 | 68 | six sources, compare, discover, resolve, wildcard, tool registry |
 | `jsscan-evidence` | 1,733 | 45 | OpenAPI, host lists, wayback, Common Crawl, archived bodies |
 | `jsscan-nuclei` | 1,902 | 36 | result shape, targeting, driver, process spawn |
-| `jsscan-runner` | 5,932 | 69 | pipeline stages, queue, hub, liveness, auth-diff, verification |
-| `jsscan-server` | 7,568 | 83 | routes, handlers, SSE, stream, evidence, render, netvapt |
+| `jsscan-runner` | 6,507 | 71 | pipeline stages, queue, hub, the live probe stage, auth-diff, verification |
+| `jsscan-server` | 8,268 | 87 | routes, handlers, replay, SSE, stream, evidence, render, netvapt |
 | `jsscan-signals` | 1,361 | 13 | passive rules |
-| `jsscan-live` | 957 | 11 | classification, takeover signatures (no probe pipeline) |
-| `jsscan-vdp` | 1,295 | 14 | model and scope (no live probes) |
+| `jsscan-live` | 2,458 | 29 | classification, takeover signatures, the full Check orchestration, tech hints |
+| `jsscan-vdp` | 2,733 | 27 | model, scope, and the live lookup (security.txt, datasets, probe) |
 | `jsscan-auth` | 529 | 11 | cookie jar, CSRF, bearer plumbing (no login flow) |
-| `jsscan-policy` | 532 | 0 | policy core; **no in-crate tests — a gate gap** |
+| `jsscan-policy` | 532 | 4 | policy core; the Go suite transcribed (`go_suite.rs`) |
 | `jsscan-harnesspolicy` | 1,003 | 12 | scope derivation |
 | `jsscan-netvapt` | 929 | 13 | CIDR, decoding, interfaces, helper probe |
 | `jsscan-pimodel` | 453 | 7 | model files and env |
@@ -1996,6 +2000,243 @@ The gate kills the `cargo run` child, not only cargo: a server that outlives its
 the port and makes the next run lie. `JSSCAN_PARITY_KEEP=1` keeps the work directory for a
 post-mortem, and `JSSCAN_ADDR` lets the server listen somewhere other than 8080 so the gate
 can run beside the operator's dashboard.
+
+## Wave 45 — the live probe pipeline (2026-10-30)
+
+`live::Check` is the last big stage in the pipeline, and it is now the same orchestration Go
+runs. `jsscan-live` gained `check()` — `Check`, `probeOne`, `resolveHost`, `finalise` and the
+tech-hint extractor, over injected transports — and the runner wires it twice:
+
+- **Production** (`jsscan_runner::live::enable_live_full_check(true)`, armed by the server
+  binary, the same process-level switch the nuclei stage uses): DNS answered over the two DoH
+  endpoints with the system resolver as the outage fallback; one guarded socket per probe with
+  the `Live` profile (no redirect followed, HTTP/1.1 only, `Connection: close`, the body capped
+  at the wildcard's 4 KiB window); TLS validity decided from the chain the probe already holds,
+  against the webpki roots; the full TLS analyzer (version, cipher, ALPN, certificate chain,
+  `client_config_sha256`, `server_hello_sha256`, JA4S from the recorded server flight) on alive
+  hosts and open TLS ports; the alternative-port sweep with its budget; takeover opinions with
+  the DoH quorum; the ECH pass, capped at 100 alive hosts, eight at a time.
+- **Adapted** (tests and library callers): the caller's `resolve` and `fetch` closures answer
+  for DNS and HTTP, the optional halves are absent, and the rows carry no `tls_info`, `cname`,
+  `dns_records`, `open_ports` or takeover fields. An absent field, never a guessed one. Both
+  paths run the same `check` orchestration — the tests exercise the code production runs.
+
+With it came the pieces the pipeline needed: `jsscan-net` answers CNAME, MX, TXT and NS over
+DoH (`parse_named_records` keeps owner names and reads compressed rdata against the whole
+message, because a CNAME target is usually a pointer); `jsscan-crawl` exposes the peer
+certificate chain through the session (`probe_with_certs`) and gained `tls_analyze` — the
+`AnalyzeTLS` port, including Go's `pkix.Name.String()` rendering, over `x509-parser` (the
+workspace's first DER reader; Go uses its stdlib). The store gained `warnings()` so the
+stage can merge its warnings into the scan row, and the runner emits `host_live` JSONL frames
+and per-host probing progress the way Go's runner does.
+
+Four divergences, all recorded where the code can see them: **resolution is DoH-first** (Go
+resolves through the system resolver; a DoH NXDOMAIN is a classified answer, and the fallback
+covers a resolver outage — the price is that `/etc/hosts` is not consulted on the primary
+path); **the takeover quorum needs no second lookup** (both DoH endpoints must already agree
+on NXDOMAIN, which is exactly the quorum Go wires separately); **rustls cannot handshake below
+TLS 1.2**, so a host serving only TLS 1.0 records a handshake error where Go's analyzer reads
+its certificate; and **`client_config_sha256` hashes this client's offer** (protocol range,
+cipher list, ALPN) — the same constant-self-identifier semantics, a different constant. The
+analyzer offers no ALPN, so the server's own choice is what the row records.
+
+Measured: the sweep is green — `cargo fmt`, `clippy -D warnings`, `cargo test --workspace`,
+822 tests. What the tests do not prove: the production probe path has no value gate, because
+it needs live targets. The first real scan from the Rust server is the gate for the DoH
+resolver, the TLS analyzer and the sweep — record its host rows against a Go scan of the same
+estate when one exists.
+
+## Wave 46 — every button on the dashboard (2026-10-31)
+
+The audit ran the operator's own instruments against the Rust server: the stress API suite
+(the rig's every route, happy and error path, on the rig's synthetic store), the dashboard
+smoke (the real served app.js in a DOM), and the CDP clicker (a real browser walking every
+view and clicking every control). The first stress run measured **110/115**; five failures,
+each real, each fixed:
+
+- **Header names went on the wire lower-cased.** Go canonicalises (`Cache-Control`), and a
+  client that dict-looks-up the canonical name saw nothing. The writer now emits canonical
+  MIME names, and **HEAD is answered by the GET handler with the body suppressed** — Go's
+  mux behaviour, which this router refused with a 405.
+- **A finished scan could be resumed.** Go's runner only resumes `stopped`/`cancelled` and
+  refuses work for a scan that is already running; the queue now carries the same gates
+  (409, the reason in words).
+- **The server did not read `--policy`** — the policy pen wrote to the default path no
+  matter what the launcher passed. The Go flags (`--policy`, `--addr`, `--data` positional)
+  are honoured now, so one launcher works against either binary.
+- **`POST /api/scans/{id}/replay` did not exist.** Ported with its transport: the replay
+  sends the scan's verified routes and replayable parameter rows through a **loopback
+  proxy** (`jsscan-crawl::proxy` — absolute-URI requests for http targets, CONNECT tunnels
+  for https), 200 requests capped, skips explained in words, the scan's own credentials
+  riding along. `only_verified` accepted and ignored, the contract unchanged.
+- **`GET /api/vdp/{domain}` answered 501 for any domain without a stored record** — the
+  Authorization tab's first click on a new domain failed. The VDP live half is ported
+  (`jsscan-vdp::live`): security.txt with clearsigned bodies unwrapped, the five platform
+  scope dumps with relation matching and per-dump health, policy documents with markdown
+  twins, the bounded own-site probe with its robots.txt respect, and the record verdict.
+  The lookup runs on a miss or `refresh=1`, stores, and answers — the tab works against a
+  domain nobody has scanned before.
+
+After the fixes: **115/115** API checks, the smoke's every view renders, and the clicker's
+browser run sits at parity with the oracle — the same three timing-sensitive flows fail
+identically against the Go server in this WSL+chromium environment (194/197 Rust, 193/196
+Go; the recorded full pass, 171/171, was the operator's Windows+Edge rig). Those three are
+the clicker instrument's fixed sleeps racing an async render, not server behaviour, and
+they fail for the oracle exactly as they fail for the port.
+
+With the replay and VDP live rows closed, what remains from the port's own table: the crawl
+extras (cross-host external scripts, GraphQL introspection probe), form login with token
+refresh, the two CLIs, the enum fabrication rules, Pi model listing, the unexercised store
+differential, and the cutover.
+
+### Wave 45 verified end to end (2026-10-31)
+
+The verification battery, and what it found:
+
+- **The value gate the wave said it still needed ran.** A bounded scan of `example.com`
+  (25-request cap, nuclei off) through the Rust server queue produced a complete host row:
+  `alive`, HTTP 200, `tls_valid: true` against the webpki roots, both A records and the AAAA
+  from the DoH resolver, the response hash over the probe's own bytes, and the `cloudflare`
+  tech hint from the live response. The sweep, the takeover opinion, the TLS analyzer and the
+  ECH pass all ran inside a real scan for the first time.
+- **The first live run found a defect the tests could not**: `tls_valid_for` built its
+  verifier through `WebPkiServerVerifier::builder`, which reads the process-default crypto
+  provider — and the workspace compiles two (`ring` and `aws-lc-rs`), so the first probe
+  thread panicked and the scan hung at `probing`. The production prober was the only caller,
+  so no unit test ever executed it. The fix names the provider, the same decision
+  `client_config` already makes, and the regression test would have caught the panic.
+- **The /export value comparison against the Go oracle found three drifts on the estate's
+  largest scan, all fixed**: the export's URL rows now carry the `markUnscannedURLs` verdict
+  (168,955 rows now byte-identical); the full-scan `url_scope` computes over the marked rows
+  the way Go's `urlScopeStats` does — including its quirk that `route_candidate_rows` is
+  never filled on this path (the shell read keeps the honest SQL summary); and the row
+  serializers honour Go's `omitempty` for `body_shape`/`endpoint`/`http_method` and print a
+  whole float the way Go does (`entropy: 6`, not `6.0`). After the fixes: URLs, params,
+  hosts, names, both scope objects value-identical; the only remaining export difference is
+  the 17 secret contexts carrying the invalid-UTF-8 sequences Phase 1 recorded as a
+  deliberate non-goal (Go keeps the raw bytes, the lossy read replaces them with U+FFFD).
+  Rust's export is ~2× slower on the largest scan (14s vs 7s); measured, not chased.
+- **The Go oracle caveat**: the working tree carries ~800 lines of uncommitted Go work in
+  the live area, and the Go binary built from it wrote **zero host rows** for the same
+  example.com scan twice (status `done`, no warnings, 0 names with a quiet source, and a
+  35k-name anubis flood with the default sources). Go's own tests pass, so the read surface
+  the gates compare is sound; the live-row comparison needs a Go-side answer before it can
+  be the parity instrument the ledger wants.
+
+The network scanner verified separately: the `netprobe` helper builds and answers
+`--interfaces`; `/api/m/netvapt/interfaces` measures through it; the run refusals hold
+(`/22../32`, RFC1918-only, `iface is required`); and a /32 run of this machine's own address
+walks the whole lifecycle to a typed permission error (`CAP_NET_RAW` — the documented
+`setcap` setup step, which needs the operator's sudo). The raw-socket send itself is the
+one thing this environment cannot grant.
+
+### Wave 46 follow-up 2: the LAN module made whole (2026-10-31)
+
+The operator's live use of the Network Recon page surfaced four defects and two UX gaps,
+all fixed and verified in a real browser against the real estate:
+
+- **The helper resolver hid the deployed binary.** `./bin/netprobe` was sent through a
+  PATH-directory walk, which joins it under every PATH directory and never checks the
+  working directory — the LAN module's interface list came back empty with the helper
+  sitting in `bin/`. Path-carrying candidates are now checked directly (CWD/repo-relative),
+  the repo build output (`netprobe/target/release/netprobe`) is a real candidate, and the
+  deployment location is `bin/netprobe`.
+- **Deleting a run that was still probing removed the rows but left the probe alive and
+  the per-network in-flight slot claimed** — the next Start on that network was refused.
+  The probe takes an operator cancellation switch (watchdog polls at 100 ms, kills the
+  helper, the run is stamped `cancelled · stopped by operator`), DELETE sets it, waits for
+  the worker to unwind, then removes the rows — so the slot is released before the delete
+  answers. Verified live: delete mid-run, immediate re-POST on the same network succeeds.
+- **Batch deletion** in the runs list: per-row checkboxes, select-all, a live count, and
+  Delete selected (sequential kills, per-run failures named in a toast). Verified in the
+  browser: 8 runs → 6.
+- **os_hint was never derived in routed mode.** The decode merge dropped the TTL every SYN
+  reply carries. It now takes the first reply's TTL per host through the existing TTL
+  ladder — verified on a real routed scan of the operator's LAN: 17 of 17 devices
+  classified (Linux/Unix at TTL 63, Windows at 127). MAC, vendor and mDNS/NBNS names are
+  honestly empty in routed mode (ARP and link-local multicast do not cross a router) — the
+  run view now says so when it applies. Reverse DNS measured: NXDOMAIN on this resolver for
+  the LAN's own gateway — recorded, not built.
+- **Navigation wiring**: "Scan again" on the run detail (re-POSTs the same target, interface
+  and mode, opens the new run), a "← Network Recon" back link above it, the header
+  tool-switcher now tracking the module whose page is open (including the first-boot sync
+  after the registry answers — the smoke caught the minimal-DOM throw), and the header's
+  Network Recon link hiding on the Tools landing where the tool cards are the navigation.
+
+Also improved: the helper's permission error names the binary that actually ran (a setcap
+on the wrong candidate path was a silent no-op), and its deployment + capability grant
+(`sudo setcap cap_net_raw,cap_net_admin=eip bin/netprobe`) is the one operator step for
+real discoveries.
+
+### Wave 46 follow-up 3: routed runs now fill MAC and vendor (2026-10-31)
+
+The routed run's empty MAC and vendor columns had one untried source: the Windows host on
+the far side of the WSL tunnel **ARPs every target during the SYN sweep** — its own ARP
+cache holds the real addresses the run cannot see. The netvapt run worker now enriches the
+outcome through WSL interop: `arp.exe -a` parsed locale-independently (an IPv4 followed by a
+17-character hex-dash token; interface headers and multicast group memberships — the low bit
+of the first MAC octet — filtered), the MAC filled with source `win-arp`, and the vendor
+resolved through `data/oui.txt` (40,426 IEEE entries, the csv reduced to the two-field form
+the helper's own `--oui-file` reads). Verified on a real routed scan of the operator's LAN:
+**18 of 19 MACs and 17 of 19 vendors** (TP-Link switches, Intel laptops, Foxconn boards) —
+the one empty row never entered the Windows cache, and stays honest. On a plain Linux
+deployment the interop gate makes this a no-op and the columns stay empty. The status note
+in the run view was corrected to match: it now speaks only of the MAC/vendor emptiness, the
+OS hint being TTL-derived.
+
+### Wave 46 retested, and the improvements it left behind (2026-10-31)
+
+The full battery re-ran after the wave: **844 workspace tests**, clippy and fmt clean, the
+mutation gate identical, the route gate 33/34 with 0 differing (the `missing` line is the
+gate's own export timeout — measured below), the stress API suite **115/115**, the
+dashboard smoke green, the CDP clicker **214/214**, the example.com end-to-end scan healthy
+(alive, TLS valid, both address families, the cloudflare hint), and the netvapt battery
+green to the CAP_NET_RAW boundary.
+
+Two measurement corrections and one instrument repair came out of it:
+
+- **The export "slowness" was the debug build.** Release Rust serves the largest scan's
+  113 MB export in **3.3 s; Go takes 7.4 s**. The port is more than twice as fast where it
+  was reported twice as slow — the earlier number compared a debug binary against an
+  optimised Go build.
+- **`jsscan-policy`'s test gap is closed.** The Go suite transcribed (`go_suite.rs`): the
+  tier-0 noise families and their immunities, tier-A public-by-design, and the pairing rule
+  that keeps an unpaired GA4-lookalike classified. The transcription passing unchanged is
+  parity evidence of its own.
+- **The clicker instrument was broken three ways, and now runs green on both servers.**
+  Its flows predated the multi-module shell (`#/` is the Tools landing; the launch form
+  lives at `#/scan`); three flows raced async renders with fixed sleeps; and the walk
+  clicked the scan page's **Crawl (unlimited)** button, queuing a real re-run whose live
+  stage marks every seeded host dead (fixture.test does not resolve) — which is why the
+  URI-search flow afterwards found an empty in-scope list. The instrument now waits for
+  controls instead of sleeping, targets the current routes, and skips the destructive
+  lifecycle controls the flows exercise deliberately. Both servers pass identically; the
+  same clicker still fails the same three flows against Go without these fixes, which is
+  how the drift was traced to the instrument rather than the port.
+
+### Wave 46 follow-up: the LAN module's empty fields, fixed and explained (2026-10-31)
+
+The operator's first real routed discovery came back with mostly-empty device rows, and the
+investigation split the emptiness into what is fixable and what is physics:
+
+- **OS hint was a real bug — fixed.** The decode merge dropped the TTL that every SYN reply
+  carries, so `os_hint` was never derived. It now takes the first reply's TTL per host and
+  fills the hint through the existing TTL ladder. Verified on a real routed scan of the
+  operator's LAN: **17 of 17 devices** classified (Linux/Unix at TTL 63, Windows at 127).
+- **Routed mode cannot see MAC, vendor or broadcast-discovered names** — ARP and
+  mDNS/NBNS are link-local, and a routed probe's only L2 peer is the gateway. The run view
+  now says so when it applies (routed run, no MACs recorded), instead of leaving empty
+  columns unexplained. Reverse DNS was measured and has no yield on this resolver
+  (NXDOMAIN for the LAN's own gateway) — recorded, not built.
+- **Vendor lookup needs an OUI file** (`--oui-file` on the helper; the server does not yet
+  pass one) — and it only applies to on-link runs, where ARP sees real MACs. Recorded as a
+  roadmap item with that scope.
+
+Also fixed while wiring the same view: the "Scan again" button, the "← Network Recon" back
+link, the header tool-switcher now tracking the open module (with the first-boot sync and
+the minimal-DOM guard the smoke caught), and delete-while-running (probe cancellation +
+kill-and-delete with the in-flight slot released before the delete answers) with batch
+deletion in the runs list.
 
 ## Wave 44 — the archived-bundle pass (2026-10-29)
 

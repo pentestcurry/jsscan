@@ -16,10 +16,40 @@ is the one page that holds all three answers in one place.
 | What was measured, and what did it cost? | `research/01`–`research/19` |
 | What is the build sequence? | `research/19-the-build-plan.md` |
 | What is true *now*? | this file |
+| What is true in the **Rust port**, wave by wave? | `docs/RUST_PORT.md` |
 
 Every claim below was checked against the code at the commit named at the bottom. Where a
 number appears, it is a measurement from the research notes, not an estimate — and where
 the research gives no number, this file says so.
+
+---
+
+## The Rust port (2026-10-31)
+
+The scanner is being converted to Rust crate-by-crate; **`docs/RUST_PORT.md` is the ledger**
+and reads as the port's history, one wave per commit. The state as of this section:
+
+- **62,656 lines of Rust across 25 crates, 844 tests** against 44,977 lines of Go. Every Go
+  package has a Rust crate; 61 of 61 API routes are registered (one deliberate deferral:
+  `/api/debug/goroutines`, a Go runtime dump).
+- **Every operator instrument passes against the Rust server**: the stress API suite 115/115
+  (every route, happy and error path), the dashboard smoke, the CDP clicker 214/214 — the
+  same clicker, the same rig, also green against Go — the route and mutation parity gates,
+  the store round-trip, and an end-to-end scan through the server's own queue.
+- **Measured**: the largest scan's 113 MB export serves in 3.3 s on release Rust against
+  Go's 7.4 s; the secrets engine reproduces Go's 191-row self-bench exactly; the store's
+  schema and rows match byte-for-byte on the 897 MB estate copy.
+- **Still Go-only**: the crawl extras (GraphQL introspection probe, cross-host external
+  scripts), form login/token refresh, the two CLIs (`cmd/enum`, `cmd/triage`), the enum
+  fabrication rules, Pi model listing, the unexercised store differential, and the cutover
+  itself — the launch scripts still start the Go binary, and Go remains the oracle until
+  the parity gates say otherwise.
+- **The Network Recon module is fully usable from Rust**: helper deployed at `bin/netprobe`
+  (discovery needs `sudo setcap cap_net_raw,cap_net_admin=eip bin/netprobe` — re-apply after
+  every helper rebuild), interfaces/runs/batch-delete/scan-again wired, routed scans fill
+  the OS hint from SYN-reply TTLs (MAC/vendor/names are link-local only and honestly empty
+  in routed mode). An improvement roadmap with the remaining priorities is
+  `docs/IMPROVEMENT-ROADMAP.md`.
 
 ---
 

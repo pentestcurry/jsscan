@@ -25,6 +25,10 @@
 __pycache__/
 *.pyc
 
+# Port scratch patch/verify scripts (per-run, not tooling)
+/scripts/_*.py
+/scripts/_*.sh
+
 # Root scratch scripts from the dashboard test loops (per-run harness, not tooling)
 /_*.py
 /_*.sh

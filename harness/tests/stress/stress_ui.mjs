@@ -152,8 +152,23 @@ async function goto(hash) {
 await send("Page.navigate", { url: BASE + "/#/history" });
 await sleep(2500);
 
+// Controls the walk must not click: on a seeded scan they queue real work that
+// rewrites the fixture (a re-run of a scan whose domain does not resolve marks
+// every seeded host dead), or they need an operator decision the walk cannot
+// make. The flows exercise each of these deliberately where it is safe.
+const WALK_SKIP_IDS = new Set([
+	"rescan-btn", "stop-btn", "resume-btn", "replay-btn", "render-btn",
+	"clear-crawl-btn", "verify-secrets", "crawl-start",
+]);
+const WALK_SKIP_TEXT = /scan again|clear crawl|proxy replay|verify secrets|render dom/i;
+const walkSkips = (c) => WALK_SKIP_IDS.has(c.id) || WALK_SKIP_TEXT.test(c.text);
+
 async function listControls() {
+	const skipIds = JSON.stringify([...WALK_SKIP_IDS]);
+	const skipText = String(WALK_SKIP_TEXT);
 	const r = await evaluate(`(() => {
+		const skipIds = ${skipIds};
+		const skipText = ${skipText};
 		const out = [];
 		const nodes = document.querySelectorAll("button, a.btn, .filters button, .chips button, [data-tab], select, input[type=checkbox]");
 		let i = 0;
@@ -163,7 +178,7 @@ async function listControls() {
 			const visible = rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
 			if (!visible) continue;
 			if (el.disabled) continue;
-			out.push({
+			const summary = {
 				i: i++,
 				tag: el.tagName.toLowerCase(),
 				id: el.id || "",
@@ -172,7 +187,9 @@ async function listControls() {
 				name: el.name || "",
 				href: el.getAttribute("href") || "",
 				cls: el.className && typeof el.className === "string" ? el.className.slice(0, 40) : "",
-			});
+			};
+			if (skipIds.includes(summary.id) || skipText.test(summary.text)) continue;
+			out.push(summary);
 		}
 		return JSON.stringify(out);
 	})()`);
@@ -186,7 +203,9 @@ async function clickControl(c) {
 			.filter(el => {
 				const rect = el.getBoundingClientRect();
 				const style = getComputedStyle(el);
-				return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none" && !el.disabled;
+				if (!(rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none" && !el.disabled)) return false;
+				if (${JSON.stringify([...WALK_SKIP_IDS])}.includes(el.id) || ${String(WALK_SKIP_TEXT)}.test((el.textContent || "").trim())) return false;
+				return true;
 			});
 		const el = nodes[${c.i}];
 		if (!el) return "gone";
@@ -207,7 +226,7 @@ async function closeModal() {
 }
 
 const VIEWS = [
-	{ hash: "#/", name: "launch" },
+	{ hash: "#/scan", name: "launch" },
 	{ hash: "#/history", name: "history" },
 	{ hash: "#/agent", name: "agent" },
 	{ hash: `#/scan/${SCAN}`, name: "scan" },
@@ -305,6 +324,18 @@ async function setValue(selector, value) {
 	return r.value ?? r.error ?? "unknown";
 }
 
+// Wait for a selector to exist, retrying past the fixed sleeps: a view's data
+// fetches decide when its controls appear, and a slow machine (WSL chromium)
+// blows past any constant. Returns true once the element is present.
+async function waitFor(selector, attempts = 24, pauseMs = 250) {
+	for (let attempt = 0; attempt < attempts; attempt++) {
+		const present = await value(`!!document.querySelector(${JSON.stringify(selector)})`);
+		if (present === true) return true;
+		await sleep(pauseMs);
+	}
+	return false;
+}
+
 async function clickSelector(selector) {
 	const r = await evaluate(`(() => {
 		const el = document.querySelector(${JSON.stringify(selector)});
@@ -325,12 +356,22 @@ async function toasts() {
 	try { return JSON.parse(r.value); } catch { return []; }
 }
 
-// 1. The start form: fill the domain and start a scan.
-await goto("#/");
+// 1. The start form: fill the domain and start a scan. The launch view lives at
+// #/scan — #/ is the platform's Tools landing since the module shell landed.
+await goto("#/scan");
+if (!(await waitFor("input[name=domain]"))) {
+	console.error("start form never rendered");
+}
 await setValue("input[name=domain]", "not a domain");
 await clickSelector("#start-form button[type=submit]");
-await sleep(1800);
-const afterStart = (await value("location.hash")) || "";
+// The navigation happens when the POST returns; wait for the hash to move
+// instead of guessing how long that takes.
+let afterStart = "";
+for (let attempt = 0; attempt < 24; attempt++) {
+	afterStart = (await value("location.hash")) || "";
+	if (/^#\/scan\//.test(afterStart)) break;
+	await sleep(500);
+}
 check("the start form creates a scan and opens it", /^#\/scan\//.test(afterStart), afterStart);
 const startedID = afterStart.split("/").pop();
 if (startedID) {
@@ -380,7 +421,9 @@ await sleep(900);
 
 // 4. The URI search.
 await goto(`#/scan/${SCAN}/urls`);
-await sleep(800);
+if (!(await waitFor("#url-search-form input[name=q]"))) {
+	console.error("the URI search box never rendered");
+}
 await setValue("#url-search-form input[name=q]", "app.js");
 await clickSelector("#url-search-form button[type=submit]");
 await sleep(1400);
@@ -443,6 +486,9 @@ if (paletteUp) {
 // seeded scan would be gone after the first run and the second would find
 // nothing to delete.
 await goto(`#/scan/${startedID}`);
+if (!(await waitFor("#delete-btn"))) {
+	console.error("the delete button never rendered on", startedID);
+}
 const deleteState = (await value(`JSON.stringify({
 	hash: location.hash,
 	button: !!document.getElementById("delete-btn"),

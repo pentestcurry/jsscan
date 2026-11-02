@@ -14,6 +14,33 @@ Local-first subdomain enumeration, JavaScript harvesting, and live-host probing 
 
 ---
 
+## Rust port (2026-10-31)
+
+The toolkit is being converted to Rust, crate per subsystem, under `crates/` — **25 crates,
+62,656 lines, 844 tests**. Every Go package has a Rust counterpart; **61 of 61 API routes**
+are registered, and every operator instrument passes against the Rust server: the stress API
+suite (115/115), the dashboard smoke, the CDP clicker (214/214 — also green against Go), the
+route and mutation parity gates, and an end-to-end scan through the server's own queue.
+
+Build and run:
+
+```bash
+cargo build --release -p jsscan-server
+JSSCAN_ADDR=127.0.0.1:8080 ./target/release/jsscan-server data/scans.db --policy harness/policy/jsscan.policy.md
+```
+
+The Rust server mirrors the Go flags (`--policy`, `--addr`, the positional store path), serves
+the same embedded UI, and reads the same store — including the Network Recon module (deploy
+the helper with `scripts/build-netprobe.sh` or `cargo build --release` in `netprobe/`, install
+it at `bin/netprobe`, and grant real discoveries with
+`sudo setcap cap_net_raw,cap_net_admin=eip bin/netprobe`). The live probe pipeline and the nuclei stage
+arm via process-level switches the server binary sets. **`docs/RUST_PORT.md` is the ledger** —
+one wave per commit, every divergence recorded, every gate in `scripts/` (`parity-routes.sh`,
+`parity-mutations.sh`, `rust-gate.sh`). Still Go-only: the two CLIs, form login/token refresh,
+the GraphQL introspection probe, enum fabrication rules, and the cutover itself.
+
+---
+
 ## Implementation status (2026-10-23)
 
 The implementation plan (`~/.commandcode/plans/jsscan-full-implementation-plan.md`) is being
@@ -29,6 +56,22 @@ executed in dependency order. Everything in **Shipped** is tested and deployed; 
 | Routes | `EXPR` kept as `{}`; write-free verification (GET/HEAD/OPTIONS) with the `Allow` harvest; worker scripts become candidates; a JS body fetched as a route is analysed; `.wasm` string table | §3.73–§3.75 |
 | Parameters | key includes `endpoint`; request `Content-Type` carried; `bound`, `value_kind`, `occurrences`; the context-less `?name=` pass is a fallback; the AST binder ignores non-request calls | §3.74, §3.76, §3.77 |
 | Source maps | `names[]` persisted in `scan_source_names`; webpack/vite originals attempted at their rooted path; embedded content is not re-fetched | §3.78 |
+| Module binding | one-hop export→import rows in `scan_module_exports` (importer `ref_url` in the key), same-host resolution with extension candidates | §3.79 |
+| Config probe | 47-path base (39 config + 2 GraphQL + 6 agentic) at seed time + fingerprint-selected git/spring/frontend/devserver/GraphQL sets after the root response; 64/host, 600/run | §3.80, §3.82 |
+| TLS | honest `client_config_sha256`/`server_hello_sha256`, wire-derived JA4S, SAN-aware CT query basis; JA4X deferred | §3.81 |
+| GraphQL + agentic files | GET-first `{__typename}`, one-request APQ, bounded suggestions, exact path set; six agentic well-known files added to the probe base | §3.82 |
+| DOM sinks + nuclei default | jQuery/attribute/navigation sink classes with the same runtime demotion; the measured six-tag nuclei default re-verified | §3.83 |
+| DNS takeover signal | two-resolver DoH NXDOMAIN quorum (unknown is never dangling); swappable, revisioned signature set | §3.84 |
+| ECH presence | HTTPS RR (type 65, SvcParam 5) over GET-only DoH, alive hosts only, ≤100/run; persisted as `ech_adserved` | §3.85 |
+| Verifier table | one `Check` + runner; 43 of 53 verifiers migrated, including 403-success, basic-auth, query-param, URL-carried, allowlisted, decisive-failure and context-bound shapes; decisive failure bodies are fixture-pinned with doc URLs | §3.86–§3.99 |
+| WAL reader pool | separate `mode=ro` reader handle (4 connections) for the heavy read paths; the writer stays single; TRUNCATE fallback uses the writer | §3.94 |
+| Params tab chips | Bound/Unbound and value-kind filters plus Bound/Kind/Places columns, all client-side over the loaded rows | §3.96 |
+| Middleware bypass probe | CVE-2025-29927 GET header differential on Next.js-fingerprinted hosts, 401/403 → 2xx, capped 10/run | §3.97 |
+| DOM flow canary | operator-flag fragment feed on `POST /render`; two tokens in the same DOM context, baseline collision check, `dom_flow` rows, no payloads | §3.103 |
+| Render DOM button | scan page control for the operator render action; confirms the browser traffic, reports hosts/rows/warnings; never part of a scan | §3.104 |
+| Body-cap warnings | a response cut at the 1 MiB / 8 MiB window or by the aggregate budget is named per URL (first 10) plus a count | §3.104 |
+| Archived bundles | CDX JS/JSON captures + replay bodies via a dedicated archive client; each body goes through the crawl's own analyzer (routes, params, secrets, findings), off by default (`archived_bundles`) | §3.100–§3.101 |
+| GitHub code search | selectable `github-code` source: PAT from `JSSCAN_GITHUB_TOKEN`, no-op without it, names under the domain only | §3.97 |
 
 The live store was migrated in place: 216,975 parameter rows preserved, `endpoint` added to
 the primary key, and `content_type`/`bound`/`value_kind`/`occurrences` added as columns. A
@@ -36,20 +79,25 @@ pre-migration snapshot is at `data/backups/scans-pre-paramspk-20261023.db`.
 
 ### Remaining
 
-- **Wave 3.9** — export→import→use binding (the one-hop webpack module-map walk). The
-  `scan_module_exports` table exists but has no writer yet; `scan_source_names` is the
-  input it needs.
-- **Wave 4** — framework-conditional config probe, archived bundles, honest JA3/JA4 (the
-  stored “JA3” today is SHA-256 over our own config, not a real fingerprint), GraphQL/APQ,
-  agentic well-known files, DOM-XSS over `render`, GitHub code search.
-- **Wave 5** — table-driven verifier (`[]Check`), context-key facet, next provider batch.
-- **Wave 6** — WAL concurrent readers (the single connection is still the structural
-  ceiling; it changes the concurrency contract and needs a live-crawl validation in WSL).
+- **Wave 4** — archived bundles are complete and off by default (§3.100–§3.101).
+  The DOM-XSS render feed's fragment-canary phase ships as an operator API flag
+  (§3.103); the query-string feed, stored-state feeds and DOM Invader-class
+  instrumentation remain. JA4X certificate provenance (the honest JA4S rename shipped
+  in §3.81) remains. (The NXDOMAIN quorum, revisioned signature set, ECH presence and
+  GitHub code-search seam shipped in §3.84–§3.85 and §3.97.)
+- **Wave 5** — the table-driven migration covers 43 of 53 verifiers (§3.86–§3.99); the
+  remaining ten are the deliberate special shapes. The provider batch's remainder —
+  Auth0, Firebase and Docker Hub — needs pinned token shapes/context before it can be
+  written (they also need introspection POSTs, which the read-only `Check` contract
+  forbids).
 - **Wave 7** — operator-only actions: anonymous BAC sweep, a second identity, archive
   scope, keyed passive DNS.
-- **Housekeeping** — no git commits have been made for this batch; only the scoped suites
-  and the cgo AST tests have run (the full `-tags integration` WSL suite has not). The
-  dashboard has no UI for `bound`/`value_kind`/`occurrences` or source-map names yet — see
+- **Housekeeping** — no git commits have been made for this batch. The full Windows and
+  WSL suites are green, `go vet ./...` is clean, the dashboard smoke passes, and the store
+  snapshot + corpus metrics baseline is recorded in `docs/STATE-OF-PLAY.md`. The
+  `-tags integration` suite has not been run. The Parameters tab surfaces
+  `bound`/`value_kind`/`occurrences` (chips + Places column); source-map names and module
+  bindings are persisted with store readers but still have no HTTP endpoint or view — see
   `README_UI.md` §9.
 
 ---
@@ -73,14 +121,14 @@ pre-migration snapshot is at `data/backups/scans-pre-paramspk-20261023.db`.
 - **`alive_restricted` (401/403) preservation**: Hosts returning 401/403 are marked `alive_restricted` and retained for authenticated crawl and Nuclei targeting.
 - **Downstream `wildcard_clone` filtering**: Live results cross-referenced with wildcard profiles to suppress false positives.
 - **CNAME chain resolution**: Full CNAME chain captured per host.
-- **Subdomain takeover detection** (`internal/live/takeover.go`): 30+ cloud provider signatures (AWS, Azure, GCP, Heroku, GitHub Pages, Shopify, etc.). A record is reported as a takeover only when the CNAME target no longer resolves **and** the provider hostname is one a third party can register. Edge providers such as CloudFront cannot be claimed by anyone, so they are recorded as informational: status `dangling`, `takeover_provider` set, `takeover_claimable: false`, and no warning.
+- **Subdomain takeover detection** (`internal/live/takeover.go`): 30+ cloud provider signatures (AWS, Azure, GCP, Heroku, GitHub Pages, Shopify, etc.). A record is reported as a takeover only when the CNAME target no longer resolves **and** the provider hostname is one a third party can register. A system-resolver NXDOMAIN is confirmed against two independent DoH resolvers (Cloudflare and Google, GET-only): both must agree, one NOERROR means the name exists, and a transport failure is unknown — never a dangling record. The signature set is swappable with a revision stamp. Edge providers such as CloudFront cannot be claimed by anyone, so they are recorded as informational: status `dangling`, `takeover_provider` set, `takeover_claimable: false`, and no warning.
 - **Tech hints**: Server headers, Wappalyzer-style fingerprints, response hashes, content lengths.
-- **TLS/JA3/JA3S fingerprinting** (`internal/tls`): Full certificate chain, JA3/JA3S client/server hello fingerprints, ALPN, OCSP stapling, CT log lookup, expiry alerts.
+- **TLS inventory** (`internal/tls`): full certificate chain; a wire-derived **JA4S** (version, extension count/order, chosen ALPN, cipher) from a recording `net.Conn`; honest `client_config_sha256` and `server_hello_sha256` (the old `ja3`/`ja3s` keys are read-only legacy); **ECH presence** from the host's HTTPS RR (one GET-only DoH query, ≤100 per run); ALPN, OCSP stapling, CT lookup on the SAN that covers the host, expiry alerts.
 
 ### Stage 3: Deep JS Crawl (`internal/crawl`, `internal/secrets`, `internal/auth`)
 - **Priority-queue crawler**: one mode — unlimited, with every feature gate open (source maps, GraphQL introspection, webpack/vite and Next.js chunk discovery). Host-scoped concurrency, robots.txt respected by default (`ignore_robots` opts out).
 - **Pre-enqueue scope/exclusion guards**: `InScope()` check, static asset filtering (images, fonts, CSS, media), seed URL deduplication before queue insertion.
-- **Config-path probe**: ~40 undocumented config/secret paths (`/.env`, `/config.json`, `/runtime-config.js`, `/appsettings.json`, `/service-account.json`, …) requested once per host, because nothing links to them. Only 2xx responses are recorded — a miss costs one request and leaves no row — and the results appear in the URL listing with source `config-probe`. Responses whose body hash equals the host's root page are suppressed: a catch-all router (a SPA, typically) answers every unknown path with the same 200-and-index.html, and those are not config endpoints.
+- **Config-path probe**: 47 base paths — 39 config/secret files (`/.env`, `/config.json`, `/runtime-config.js`, `/appsettings.json`, `/service-account.json`, …), `/graphql`/`/graphiql`, and the six agentic well-known files (`.well-known/ai-catalog.json`, `mcp/server-cards.json`, `agent-card.json`, `oauth-protected-resource`, `llms.txt`, `.well-known/ai-plugin.json`) — requested once per host, because nothing links to them; fingerprint-selected git/Spring/frontend/devserver/GraphQL sets are added after the root response. Only 2xx responses are recorded — a miss costs one request and leaves no row — and the results appear in the URL listing with source `config-probe`. Responses whose body hash equals the host's root page are suppressed: a catch-all router (a SPA, typically) answers every unknown path with the same 200-and-index.html, and those are not config endpoints.
 - **Third-party script pass** (opt-in): cross-host `<script src>` URLs are recorded as candidates during discovery but never fetched, because a page-controlled URL must not send the crawler to a host of the page's choosing. With `fetch_external_scripts` on, a bounded follow-up pass runs after the crawl has drained and fetches and analyses up to `maxExternalScripts` of them (cap lifted under `unlimited`), narrowed by `allowed_external_hosts` when that list is non-empty. Those hosts show as out of scope in the listing.
 - **Base64 unwrapping**: a blob that decodes to text is scanned as the text it really is, one level deep — so config shipped base64-encoded and unpacked with `atob()` at load time is reachable. Decoded findings are labelled `(base64-decoded)` and capped at `medium` severity, because unwrapping obfuscation is not the same as finding a key in the clear.
 - **Constant propagation** (`internal/crawl/const_prop.go`): one pass per script collects endpoint-shaped module constants (top-level `const/let/var` strings, `window.CONFIG.x = "…"`, object-literal string properties) and substitutes them into `${…}` template literals on the extraction copy, so `fetch(\`${API_BASE}/v1/users\`)` yields `/v1/users` or the resolved absolute URL for routes, params, verification and Nuclei. Secrets keep the original bytes; prose-shaped constants never substitute.
@@ -93,8 +141,8 @@ pre-migration snapshot is at `data/backups/scans-pre-paramspk-20261023.db`.
 - **Route templates, worker scripts and JS route bodies**: a jsluice concatenation operand is kept as a `{}` placeholder the verifier hydrates (`/api/v1/EXPR/orders` → `/api/v1/{}/orders`); `serviceWorker.register`, `importScripts`, `new Worker`/`SharedWorker` become route candidates; and a route whose response body is JavaScript (a service worker such as `/sw.js`) goes through the full JS analysis rather than the opaque-text scan.
 - **Active route verification** (`internal/crawl/verify_routes.go`): GET/HEAD/OPTIONS only, enforced structurally. A source-typed write verb is fingerprinted with OPTIONS (never sent) and keeps its verb on the record; an unknown verb is named from `Allow`/`Access-Control-Allow-Methods`. Per-host soft-404 baseline rejects "not found" shells. Capped per host and globally. Results marked `verified`/`unverified`.
 - **Request content type**: the call's own `Content-Type` is stored with each parameter and shown in its skeleton; the auth-diff replay builds a form body for `x-www-form-urlencoded` and refuses multipart, so a JSON object is never sent under a form type.
-- **Parameter facts**: each row records whether the name is bound to a request target, the placeholder kind its name implies, and how many call sites share it. The context-less whole-bundle `?name=` pass is a fallback — it runs only when a file has no bound query, and one-character minified names are never parameters.
-- **GraphQL detection & introspection** (`internal/graphql.go`): `IsGraphQLEndpoint`, `ProbeGraphQL`, `IntrospectGraphQL` — extracts query/mutation fields as parameters.
+- **Parameter facts**: each row records whether the name is bound to a request target, the placeholder kind its name implies, and how many call sites share it. The context-less whole-bundle `?name=` pass is a fallback — it runs only when a file has no bound query; a one-character name with a concatenated value (`"?r="+e`) is dropped, while a literal `?q=dsf` is kept.
+- **GraphQL detection & introspection** (`internal/crawl/graphql.go`): GET-first detection (`?query={__typename}`), a one-request APQ probe, bounded typo suggestions, then the full `__schema` introspection POST only after the endpoint is fingerprinted; extracts query/mutation fields as parameters.
 - **WebAssembly string table**: a module's printable runs are extracted (bounded at 2,000) and scanned with the typed detectors; endpoint-shaped strings are enqueued as routes. The binary is never handed to the text scanner.
 - **Memory-safe secret scanning** (`internal/secrets`): 120 detector types (API keys, tokens, private keys, JWTs, cloud credentials) run against JS files, inline `<script>` blocks, source-map `sourcesContent`, and other text responses. 4096-char line splitting at token boundaries. False-positive filters (data URIs, SVG paths, source-map mappings, UUIDs) match the candidate value only. Shannon entropy scores confidence per finding. An opt-in active pass then runs read-only provider checks against what was found (see *Active secret verification*).
 - **Browser-shaped request profile** (`internal/signals/browser.go`): every target-facing client — live probe, crawl, route verification, differential replay — carries the headers a browser sends (per-host browser User-Agent, `Accept` inferred from the path, `Accept-Language`, `Sec-Fetch-*`, `Upgrade-Insecure-Requests`) through `signals.BrowserTransport`. It is a single static profile, not rotation or WAF evasion, and only fills headers that are absent — an `auth_config` header or explicit User-Agent overrides it. Third-party sources (VDP/security.txt, Wayback, evidence) keep the honest `jsscan-*` agent.
@@ -122,13 +170,14 @@ JS_SCANNER/
 │   ├── enum/          # Enumeration engine: passive sources, external tool registry, wildcard fingerprinting, merge logic
 │   ├── harnesspolicy/ # Harness policy draft/validate/atomic write (dashboard pen + GUI auto-draft)
 │   ├── live/          # HTTP/HTTPS probing, tech hints, takeover detection (30+ providers), response hashing
+│   ├── module/        # Platform tool registry: Descriptor/Module/Registry; default module owns the root paths, others mount at /api/m/<id>
 │   ├── netguard/      # DNS pinning, per-host rate limiter, connection pooling
 │   ├── nuclei/        # Nuclei v3 integration: tech-matched templates, structural deduplication, targeted execution
 │   ├── platform/      # Scan runner (state machine, published-scope exclusions, policy auto-draft), SQLite store (BatchWriter), event hub (SSE + JSONL), migrations, request-skeleton rendering
 │   ├── ratelimit/     # Token-bucket rate limiter + per-host penalty backoff (429 / 403 / WAF)
 │   ├── secrets/       # 120 secret detector types, context tier (env-fallback/signing-call/in-URL), entropy/confidence scoring, line splitting, FP filters, opt-in read-only provider verification
 │   ├── signals/       # Leaf package (stdlib only): passive findings — headers, cookies, JWT, DOM sinks, leaks, API specs, WAF, blast radius, deltas — plus the opt-in GET-only canary confirmers
-│   ├── tls/           # TLS fingerprinting: cert chain, JA3/JA3S, ALPN, OCSP, CT logs, expiry
+│   ├── tls/           # TLS inventory: cert chain, wire JA4S, honest client/server hashes, ALPN, OCSP, CT, expiry
 │   └── vdp/           # Authorization lookup: security.txt, platform scope dumps + disclose.io, own-site policy probe; host-scope derivation
 ├── data/              # SQLite database (scans.db) + exports (created on first run)
 ├── wordlists/         # Default subdomain wordlist (subdomains.txt)
@@ -141,6 +190,21 @@ JS_SCANNER/
 
 ---
 
+## Platform layer (the dashboard hosts tools)
+
+The dashboard is a **host**, not one product: `internal/module` holds a `Registry`
+of tools, and the JS scanner is the first one registered. The default module owns
+the root `/api/...` paths; every other module mounts at `/api/m/<id>/` and prefixes
+its own patterns with the `base` the host hands it. `GET /api/modules` is what the
+browser shell reads to build its tool picker and header switcher, and `--brand`
+names the platform (default `Attack Surface Platform`). Adding a tool is one
+`Add` call in `cmd/serve/modules.go` plus the tool's own `Register` method — no
+edit to `routes`, no new site. The full contract, the data-ownership rules and the
+step-by-step recipe are in **`docs/PLATFORM.md`**; the plan that landed it (with
+its deviations) is `docs/PLATFORM_MODULES_PLAN.md`.
+
+---
+
 ## REST API & Export Reference (`cmd/serve`)
 
 ### Core Endpoints
@@ -148,16 +212,26 @@ JS_SCANNER/
 | Method | Path | Purpose |
 |--------|------|---------|
 | GET | `/api/health` | Liveness probe |
+| GET | `/api/modules` | The platform's tool registry: `{brand, modules: [{id, name, summary, category, default, home_href}]}`. The shell renders the tool picker (`#/`, grouped by category) and the header switcher from this one payload |
+| GET | `/api/m/netvapt/interfaces` | Interfaces, the address that carries each one, and the networks it can be scanned as. The run rule is `/22`..`/32`; a coarser interface prefix (`/16`, `/20` are normal for container networks) yields the `/24` containing the address. These are suggestions for the form, not a whitelist — the field is editable. A network is not offered unless this host is attached to it |
+| POST | `/api/m/netvapt/runs` | Start a LAN discovery run (`cidr`, `iface`, `routed`, `passive_ms`, `rate_pps`, `ports`). 400 unless the CIDR is private and `/22`–`/32`; a CIDR not configured on the interface is refused unless `routed: true`, which sends SYNs via the default gateway (ARP cannot cross a router, so those hosts have no MAC). A `/32` scans exactly one device and a `/31` its pair. 409 if a run for the same network is already in flight |
+| GET | `/api/m/netvapt/runs` | Recent discovery runs, newest first. Each row carries `duration_ms` — the helper's own probe time, not `created_at`→`finished_at` (that difference is queue time plus reverse DNS) |
+| GET | `/api/m/netvapt/runs/{id}` | One run with its devices and their ports, plus `duration_ms` |
+| DELETE | `/api/m/netvapt/runs/{id}` | Delete a run and every device it recorded |
 | GET | `/api/debug/goroutines` | Loopback-only goroutine stacks (`pprof` debug=2) for diagnosing a wedged run. A stop cannot interrupt a goroutine stuck in a non-cooperative call; this is the dump SIGQUIT would print, without exiting the server |
 | GET | `/api/build` | Build stamp of the embedded UI. The shell carries the same stamp (`<meta name="jsscan-build">`, plus a `build <stamp>` in the footer); the page compares the two and warns when they differ — i.e. the dashboard was rebuilt under an open tab and its numbers may be stale |
 | GET | `/api/tools` | Tool availability (registry, kali, nuclei), the recommended default source set, and each source's observed failure rate over the last 20 scans |
 | GET | `/api/scans` | List all scans (compact history rows; each row carries `progress` — stage/pct/message — so the history page renders live status for a running scan). `?domain=` narrows it to one target's runs, which is what the scan page's compare picker asks for instead of filtering the whole estate client-side |
 | POST | `/api/scans` | Create scan (`domain`, `live`, `sources`, `tools`, `brute`, `auth_config`, `nuclei`, `dns_resolvers`, `probe_ports`, `deep`, `auto_crawl`, `unlimited`, `ignore_robots`, `fetch_external_scripts`, `allowed_external_hosts`, `auth_diff`, `probe_websockets`, `verify_secrets`, `confirm_signals`, `policy_url`). The dashboard's start form also sends `X-JSSCAN-Auto-Policy: 1`; the handler ignores any `auto_policy` field in the JSON body, so only the operator UI can trigger the harness-policy auto-draft |
 | POST | `/api/scans/delete` | Bulk delete (`ids[]`) → `{deleted[], skipped{id:reason}}`; running scans are skipped, not fatal |
-| GET | `/api/scans/{id}` | Full scan detail (names, hosts, urls, secrets, params, nuclei, scope, progress) |
+| GET | `/api/scans/{id}` | Scan detail shell (§3.66/§3.106): summary, scope + `host_summary` counts, `name_count`, enum/live/crawl/nuclei summaries, secret rollup, progress — **no row arrays** (secrets/params/hosts/names/urls each load from their own endpoint) |
+| GET | `/api/scans/{id}/hosts` | Full host rows (TLS info, tech hints, takeover), exclusions applied (§3.106) — the Hosts and TLS tabs fetch once per scan visit |
+| GET | `/api/scans/{id}/names` | Enumerated names with sources, `q`/`offset`/`limit` (default 1000, max 5000), honest `total` (§3.106) |
 | GET | `/api/scans/{id}/urls` | Paginated URL list, paged in **subdomains** by default (`offset`, `limit`, `filter`, `q`, `sort`, and `group=url` to page rows instead). `sort` is `count_asc` \| `count_desc` (rank subdomains by how many URLs they have); without one the subdomains come back in name order |
 | **GET** | **`/api/scans/{id}/params`** | **Paginated params list (`offset`, `limit`, `host`, `type` filters). Rows carry `http_method`, `endpoint`, `body_shape` and a computed `skeleton` (see Request Skeletons)** |
 | GET | `/api/scans/{id}/tls` | TLS analysis per host |
+| GET | `/api/scans/{id}/source-names` | Source-map original identifiers (§3.78), grouped by map: `{maps: [{host, source_url, count, names}], total}` — the Modules tab's first half |
+| GET | `/api/scans/{id}/module-exports` | One-hop export→import bindings (§3.79): `{rows: [{host, source_url, module_id, exported_symbol, ref_url}], total}` (`?limit=`, default 1000, max 5000) |
 | GET | `/api/scans/{id}/nuclei` | Nuclei findings |
 | GET | `/api/scans/{id}/authdiff` | Differential replay rows (`confirmed_idor` / `potential_bac` / `auth_walls` / no verdict) |
 | GET | `/api/scans/{id}/findings` | Signals findings, strongest first (`kind`, `severity`, `score`, `host`, `url`, `param`, `evidence`, `detail`), plus `rollup`: one entry per `(kind, evidence)` pattern seen on ≥ 3 hosts, with its host list and distinct-URL count |
@@ -277,7 +351,7 @@ The verdict is stored in `scan_urls.ws_status`: `connected` (101 Switching Proto
 | `header` | Missing CSP, missing HSTS (https only), missing `X-Content-Type-Options`, or `X-Frame-Options` absent with no `frame-ancestors` in the CSP |
 | `cookie` | Session-looking cookies (`session`, `sid`, `auth`, `token`, `jwt`) missing `Secure`/`HttpOnly` (medium) or `SameSite` (low) |
 | `jwt` | Decoded without verifying anything: `alg: none` or an empty signature (high), no `exp` or an `exp` more than 30 days out (medium), sensitive-looking claims. The signing secret is never cracked |
-| `dom_sink` | `innerHTML`, `outerHTML`, `document.write`, `eval(`, `new Function`, `dangerouslySetInnerHTML`, `insertAdjacentHTML` (capped at 30 per body); a hit in webpack runtime/HMR plumbing is demoted to info with a "(webpack runtime/HMR context — demoted)" note |
+| `dom_sink` | `innerHTML`, `outerHTML`, `document.write`, `eval(`, `new Function`, `dangerouslySetInnerHTML`, `insertAdjacentHTML` (capped at 30 per body), plus jQuery markup inserters (`.html/.append/.prepend/.after/.before/.replaceWith/.wrap`), attribute writers (`setAttribute`/`setAttributeNS`/`.attr`) and navigation sinks (`location.href/assign/replace`, `window.location`, `window.open`, `srcdoc`) at 10 each; a hit in webpack runtime/HMR plumbing is demoted to info with a "(webpack runtime/HMR context — demoted)" note |
 | `postmessage` | A `message` listener with no origin check in the following 400 bytes; demoted to low in webpack runtime/HMR context |
 | `proto` | A `merge`/`extend`/`defaults`/`assign` call near a `__proto__` or `constructor` walk; demoted to info in webpack runtime/HMR context |
 | `leak` | A fetched `/.env`, `/.git/HEAD`, `/.git/config`, `/.DS_Store`, `/server-status`, or a `.map` shipping `sourcesContent`. Only URLs the crawl already stored are classified — no new probe path |
@@ -673,7 +747,7 @@ A seeded target, and any `rescan`, start the crawl stage on their own (root-doma
 A standalone diagnostic binary in the repo root that opens `data/scans.db` directly and prints scan metadata (domain, ID, status, nuclei finding count). Useful for quick inspection outside the dashboard:
 
 ```bash
-cd /mnt/d/JS_SCANNER
+cd /mnt/d/JS_SCANNER/JS_SCANNER
 go run query_scans.go
 ```
 
@@ -779,7 +853,7 @@ The `internal/brute` package provides:
 
 ## WSL Quick Start
 
-All commands run inside WSL (`/mnt/d/JS_SCANNER`).
+All commands run inside WSL (`/mnt/d/JS_SCANNER/JS_SCANNER`).
 
 ### Build & Test
 
@@ -819,13 +893,13 @@ go run ./cmd/enum tools
 
 ```bash
 # From WSL shell
-cd /mnt/d/JS_SCANNER/cmd/serve && go run .
+cd /mnt/d/JS_SCANNER/JS_SCANNER/cmd/serve && go run .
 
 # Or from Windows PowerShell
-wsl -e bash -c "cd /mnt/d/JS_SCANNER/cmd/serve && go run ."
+wsl -e bash -c "cd /mnt/d/JS_SCANNER/JS_SCANNER/cmd/serve && go run ."
 
 # Or use helper script
-wsl -e bash -c "bash /mnt/d/JS_SCANNER/_start_serve.sh"
+wsl -e bash -c "bash /mnt/d/JS_SCANNER/JS_SCANNER/_start_serve.sh"
 ```
 
 Then open **http://127.0.0.1:8080**
@@ -861,7 +935,7 @@ Then open **http://127.0.0.1:8080**
 #!/bin/bash
 set -euo pipefail
 export PATH="$HOME/go/bin:$PATH"
-cd /mnt/d/JS_SCANNER
+cd /mnt/d/JS_SCANNER/JS_SCANNER
 mkdir -p ./data
 go build -o /tmp/jsscan-serve ./cmd/serve
 echo "JS Scanner dashboard → http://127.0.0.1:8080"
@@ -906,7 +980,9 @@ Live scan records: cert expiry, issuer (e.g., Let's Encrypt, DigiCert), SAN coun
 
 ## Secrets Detection
 
-The `internal/secrets` package scans JavaScript (files, inline `<script>` blocks, and source-map `sourcesContent`) and other text responses — 120 unique detector types, 43 of them with a read-only verifier — for:
+The 2026-10-23 batches add the provider families and their read-only checks: PagerDuty REST tokens (20 characters, keyword-anchored), PostHog personal API keys (`phx_` prefix, verified against the cloud region the bundle names), CircleCI personal tokens (40 hex, keyword-anchored), Grafana service-account tokens (`glsa_`, verified only against a stack host the bundle names), DeepSeek and Vercel tokens (keyword-anchored, verified at their own balance/user endpoints), Cohere and Mistral keys (keyword-anchored, no pinned endpoint), the Hugging Face organization token (`api_org_`, sharing the whoami check), Okta API tokens (`00` + 40, verified only against the org domain the bundle names), and Netlify access tokens (keyword-shaped, 200-only verdict because the error body is unpinned). Each non-success verdict requires the provider's own error marker — or an explicit "unpinned" note — before it is called "rejected".
+
+The `internal/secrets` package scans JavaScript (files, inline `<script>` blocks, and source-map `sourcesContent`) and other text responses — 131 unique detector types, 53 of them with a read-only verifier — for:
 
 | Pattern | Examples |
 |---------|----------|

@@ -207,18 +207,41 @@ async function route(hash, marker, label) {
 	ok(`${label} rendered (${html.length} chars)`);
 }
 
-await route("#/", "start-form", "launch page");
+await route("#/", "tool-picker", "tool picker");
+await route("#/scan", "start-form", "launch page");
 await route("#/history", "select-all-scans", "run history");
 await route("#/agent", "agent", "agent page");
 
-// The scan page needs a real scan id.
+// The scan page needs a real scan id. Pick a scan the smoke's minimal DOM can
+// hold: the newest scan on a large estate can carry tens of thousands of
+// parameter rows, and rendering them all here exhausts Node's heap before any
+// UI bug would be seen. A browser handles that page; this harness needs a
+// smaller one. Fall back to the newest scan if no fingerprint is readable.
 let scanID = "";
 try {
 	const list = await (await fetch(`${BASE}/api/scans`)).json();
-	scanID = list?.[0]?.id || "";
+	for (const item of (list || []).slice(0, 10)) {
+		try {
+			const fp = await (await fetch(`${BASE}/api/scans/${encodeURIComponent(item.id)}/fingerprint`)).json();
+			if ((fp?.params || 0) <= 3000 && (fp?.secrets || 0) <= 5000) {
+				scanID = item.id;
+				break;
+			}
+		} catch { /* try the next scan */ }
+	}
+	if (!scanID) scanID = list?.[0]?.id || "";
 } catch { /* the route check below will report it */ }
 if (scanID) {
 	await route(`#/scan/${scanID}`, "scan-tabs", "scan page");
+
+	// The render action is a UI control, not just an endpoint. Assert the button
+	// exists and never click it: a click starts a browser against the live
+	// estate, which a smoke run must not do.
+	if ((appEl?.innerHTML || "").includes('id="render-btn"')) {
+		ok("scan page wired the render action");
+	} else {
+		fail("scan page has no render button");
+	}
 
 	// Every tab, not just the default one. The scan page renders each tab's data from the
 	// payload, so a tab nobody drives is a payload shape nobody checks: the TLS tab died on
@@ -228,13 +251,14 @@ if (scanID) {
 	// rest, so one call per tab is enough.
 	const tabHandlers = document.getElementById("scan-tabs")._h?.click || [];
 	const tabHandler = tabHandlers[tabHandlers.length - 1];
-	// Only the tabs that paint straight from the scan payload. Since §3.66 the
-	// params and secrets tabs fetch their rows over HTTP and paint a loading
-	// line first — driving them checks that loading path, which is the one a
-	// payload-shape mistake can crash. The evidence and authorization tabs load
-	// whole panels over HTTP, so driving them here would leave a pending fetch
-	// and hold the process open; their own endpoints are checked separately.
-	for (const tab of ["tls", "nuclei", "params", "secrets"]) {
+		// Only the tabs that paint straight from the scan payload. Since §3.66 the
+		// params and secrets tabs fetch their rows over HTTP and paint a loading
+		// line first — driving them checks that loading path, which is the one a
+		// payload-shape mistake can crash. The modules tab (§3.105) rides the same
+		// rowsCache path with two fetches. The evidence and authorization tabs load
+		// whole panels over HTTP, so driving them here would leave a pending fetch
+		// and hold the process open; their own endpoints are checked separately.
+		for (const tab of ["tls", "nuclei", "params", "secrets", "modules"]) {
 		if (!tabHandler) { fail("the scan page wired no tab handler"); break; }
 		const ev = {
 			target: {
@@ -294,6 +318,41 @@ if (scanID) {
 		}
 	} else {
 		ok("no secrets severity chips to drive (fewer than 2 severity buckets)");
+	}
+
+	// The Params tab's Binding chips must narrow the table. The rows are cached
+	// after the first visit, so re-driving the tab paints synchronously.
+	try {
+		const body = await (await fetch(`${BASE}/api/scans/${scanID}/params?all=1`)).json();
+		const rows = body?.params || [];
+		const hasBound = rows.some((p) => p.bound);
+		const hasUnbound = rows.some((p) => !p.bound);
+		if (hasBound && hasUnbound) {
+			tabHandler({ target: { closest: (sel) => (sel === "button[data-tab]" ? { getAttribute: () => "params" } : null) } });
+			await new Promise((r) => setTimeout(r, 500));
+			const before = ((appEl?.innerHTML || "").match(/<tr>/g) || []).length;
+			const contentHandlers = document.getElementById("tab-content")?._h?.click || [];
+			for (const h of contentHandlers) {
+				try {
+					const r = h({
+						target: {
+							closest: (sel) => (sel === "button[data-pbound]" ? { getAttribute: () => "bound" } : null),
+						},
+					});
+					if (r && typeof r.then === "function") r.catch(() => {});
+				} catch (e) {
+					fail(`params bound chip threw: ${e?.message || e}`);
+					break;
+				}
+			}
+			const after = ((appEl?.innerHTML || "").match(/<tr>/g) || []).length;
+			if (before > 1 && after >= before) fail(`params bound chip did not filter the table (${before} → ${after} rows)`);
+			else ok(`params bound chip filters the table (${before} → ${after} rows)`);
+		} else {
+			ok("no mixed bound/unbound params to drive the binding chip");
+		}
+	} catch (e) {
+		fail(`params binding chip check failed: ${e?.message || e}`);
 	}
 } else {
 	fail("no scan to render — the estate is empty");
