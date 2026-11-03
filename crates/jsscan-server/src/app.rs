@@ -199,7 +199,10 @@ impl App {
             }
             "/api/m/netvapt/engagements/{}/assess" => {
                 if method == "POST" {
-                    crate::vapt_assistant::assess(self.store.as_ref(), &params[0])
+                    let deep = request.query.iter().any(|(name, value)| {
+                        name == "deep" && (value == "1" || value == "true")
+                    });
+                    crate::vapt_assistant::assess(self.store.as_ref(), &params[0], deep)
                 } else {
                     Response::json(405, json!({ "error": "method not allowed" }))
                 }

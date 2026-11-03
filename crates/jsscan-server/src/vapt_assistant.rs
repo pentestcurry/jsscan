@@ -3086,6 +3086,20 @@ fn interpret(check_id: &str, _port: i32, output: &str) -> CheckOutcome {
                 unclear(output)
             }
         }
+        "deep-service" => {
+            let relevant = output.rsplit("Nmap scan report").next().unwrap_or(output);
+            if lower.contains("open") {
+                positive(
+                    "deep-service",
+                    "Deep-discovered endpoint identified",
+                    "A port found by full TCP discovery answered a version probe.",
+                    "info",
+                    relevant,
+                )
+            } else {
+                unclear(output)
+            }
+        }
         "dynamic-service" => {
             let relevant = output.rsplit("Nmap scan report").next().unwrap_or(output);
             if lower.contains("open") {
@@ -3096,6 +3110,41 @@ fn interpret(check_id: &str, _port: i32, output: &str) -> CheckOutcome {
                     "info",
                     relevant,
                 )
+            } else {
+                unclear(output)
+            }
+        }
+        "deep-discovery" => {
+            let ports = parse_deep_ports(output);
+            if ports.is_empty() {
+                negative(output, "Deep discovery found no additional open ports.")
+            } else {
+                let mut outcome = positive(
+                    "deep-discovery",
+                    "Deep discovery found open endpoints",
+                    &format!(
+                        "Full TCP and top-100 UDP discovery found {} open endpoint(s).",
+                        ports.len()
+                    ),
+                    "info",
+                    output,
+                );
+                outcome.details = json!({ "open_ports": ports });
+                outcome
+            }
+        }
+        "udp-service" => {
+            let relevant = output.rsplit("Nmap scan report").next().unwrap_or(output);
+            if lower.contains("open") {
+                positive(
+                    "udp-service",
+                    "UDP endpoint identified",
+                    "The UDP endpoint answered a version probe.",
+                    "info",
+                    relevant,
+                )
+            } else if lower.contains("closed") {
+                negative(output, "The UDP endpoint did not answer.")
             } else {
                 unclear(output)
             }
@@ -3187,6 +3236,23 @@ fn run_command(program: &str, args: &[String], timeout: Duration) -> Result<Stri
         combined.push_str(&errors);
     }
     Ok(combined)
+}
+
+fn udp_version(host: &str, port: i32) -> Result<(String, String), String> {
+    let args = vec![
+        "-Pn".to_string(),
+        "-n".to_string(),
+        "-sU".to_string(),
+        format!("-p{port}"),
+        "-sV".to_string(),
+        "--version-light".to_string(),
+        "--max-retries".to_string(),
+        "1".to_string(),
+        host.to_string(),
+    ];
+    let command = format!("nmap -Pn -n -sU -p{port} -sV --version-light --max-retries 1 {host}");
+    let output = run_command("nmap", &args, Duration::from_secs(60))?;
+    Ok((command, output))
 }
 
 fn nmap_version(host: &str, port: i32) -> Result<(String, String), String> {
@@ -3453,6 +3519,9 @@ fn run_action(check_id: &str, host: &str, port: i32) -> Result<(String, String),
         "service-exposed" => nmap_safe(host, port),
         "service-connect" => tcp_probe(host, port, None),
         "dynamic-service" => nmap_version(host, port),
+        "deep-service" => nmap_version(host, port),
+        "deep-discovery" => deep_discovery(host),
+        "udp-service" => udp_version(host, port),
         _ => Err(format!("no catalog tools registered for {check_id}")),
     }
 }
@@ -3688,6 +3757,240 @@ pub fn run_check(store: Option<&Store>, engagement_id: &str, hypothesis_id: &str
 /// gate to every hypothesis, then run every safe, unchecked check and record
 /// the confirmations as findings. Manual and version rows are left untouched
 /// unless the evidence no longer supports them.
+fn deep_discovery(host: &str) -> Result<(String, String), String> {
+    let tcp_args = vec![
+        "-Pn".to_string(),
+        "-n".to_string(),
+        "-p-".to_string(),
+        "-sV".to_string(),
+        "--version-light".to_string(),
+        "--max-retries".to_string(),
+        "1".to_string(),
+        "--max-rate".to_string(),
+        "1000".to_string(),
+        "-oG".to_string(),
+        "-".to_string(),
+        host.to_string(),
+    ];
+    let tcp_command = format!(
+        "nmap -Pn -n -p- -sV --version-light --max-retries 1 --max-rate 1000 -oG - {host}"
+    );
+    let tcp_output = run_command("nmap", &tcp_args, Duration::from_secs(300))?;
+    let udp_args = vec![
+        "-Pn".to_string(),
+        "-n".to_string(),
+        "-sU".to_string(),
+        "--top-ports".to_string(),
+        "100".to_string(),
+        "-sV".to_string(),
+        "--version-light".to_string(),
+        "--max-retries".to_string(),
+        "1".to_string(),
+        "--max-rate".to_string(),
+        "300".to_string(),
+        "--host-timeout".to_string(),
+        "120s".to_string(),
+        "-oG".to_string(),
+        "-".to_string(),
+        host.to_string(),
+    ];
+    let udp_command = format!(
+        "nmap -Pn -n -sU --top-ports 100 -sV --version-light --max-retries 1 --max-rate 300 --host-timeout 120s -oG - {host}"
+    );
+    let udp_output = run_command("nmap", &udp_args, Duration::from_secs(180)).unwrap_or_default();
+    Ok((
+        format!("{tcp_command}; {udp_command}"),
+        format!("{tcp_output}\n[udp]\n{udp_output}"),
+    ))
+}
+
+fn parse_deep_ports(output: &str) -> Vec<Value> {
+    let mut seen = BTreeSet::new();
+    let mut ports = Vec::new();
+    for line in output.lines() {
+        let Some(field) = line.split("Ports:").nth(1) else {
+            continue;
+        };
+        let field = field.split('\t').next().unwrap_or(field);
+        for entry in field.split(',') {
+            let fields: Vec<&str> = entry.trim().split('/').collect();
+            if fields.len() < 3 || !matches!(fields[1], "open" | "open|filtered") {
+                continue;
+            }
+            let Ok(port) = fields[0].parse::<u16>() else {
+                continue;
+            };
+            let proto = fields[2];
+            if proto != "tcp" && proto != "udp" {
+                continue;
+            }
+            if !seen.insert((port, proto.to_string())) {
+                continue;
+            }
+            let service = fields.get(4).copied().unwrap_or("").trim();
+            ports.push(json!({
+                "port": port,
+                "proto": proto,
+                "state": fields[1],
+                "service": service,
+            }));
+        }
+    }
+    ports
+}
+
+fn add_deep_hypotheses(
+    store: &Store,
+    engagement: &Engagement,
+    host: &str,
+    details: &Value,
+) -> Result<(), String> {
+    let Some(ports) = details["open_ports"].as_array() else {
+        return Ok(());
+    };
+    let existing = store
+        .hypotheses(&engagement.id)
+        .map_err(|error| error.to_string())?;
+    for value in ports.iter().take(128) {
+        let Some(port) = value["port"].as_u64() else {
+            continue;
+        };
+        if !(1..=65535).contains(&port) {
+            continue;
+        }
+        let port = port as i64;
+        let proto = value["proto"].as_str().unwrap_or("tcp");
+        let service = value["service"].as_str().unwrap_or("").trim();
+        let state = value["state"].as_str().unwrap_or("open");
+        let check_id = if proto == "udp" {
+            "udp-service"
+        } else {
+            "deep-service"
+        };
+        if existing.iter().any(|row| {
+            row.host == host && row.port == port && row.check_id == check_id
+        }) {
+            continue;
+        }
+        let service_label = format!(
+            "{}/{}",
+            proto,
+            if service.is_empty() { "unknown" } else { service }
+        );
+        let check_action = if proto == "udp" {
+            format!("nmap -Pn -n -sU -p{port} -sV --version-light {host}")
+        } else {
+            format!("nmap -Pn -p{port} -sV --version-light {host}")
+        };
+        let fp = fingerprint(port as i32, check_id, &service_label, "");
+        let stamp = now_rfc3339_nano();
+        let filtered = state != "open";
+        let check_result = if filtered {
+            json!({
+                "verdict": "inconclusive",
+                "summary": format!("{proto} endpoint is {state}; no response to distinguish open from filtered."),
+                "evidence": "",
+            })
+            .to_string()
+        } else {
+            String::new()
+        };
+        let hypothesis = Hypothesis {
+            id: new_id("hyp"),
+            engagement_id: engagement.id.clone(),
+            host: host.to_string(),
+            claim: format!("{proto} {service} on {host}:{port} needs validation"),
+            rationale: "A deep discovery sweep found this endpoint; validate it with a read-only probe.".to_string(),
+            confidence: "medium".to_string(),
+            severity: "info".to_string(),
+            status: "proposed".to_string(),
+            fingerprint: fp.clone(),
+            check_action: check_action.clone(),
+            created_at: stamp.clone(),
+            updated_at: stamp,
+            port,
+            service: service_label.clone(),
+            check_id: check_id.to_string(),
+            check_class: "safe".to_string(),
+            check_status: if filtered { "done".to_string() } else { "none".to_string() },
+            check_result,
+        };
+        store
+            .add_hypothesis(&hypothesis)
+            .map_err(|error| error.to_string())?;
+        store
+            .refresh_hypothesis_meta(
+                &engagement.id,
+                host,
+                &fp,
+                port,
+                &service_label,
+                check_id,
+                "safe",
+                &check_action,
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn seed_deep_discovery(
+    store: &Store,
+    engagement: &Engagement,
+    host: &str,
+) -> Result<(), String> {
+    let existing = store
+        .hypotheses(&engagement.id)
+        .map_err(|error| error.to_string())?;
+    if existing
+        .iter()
+        .any(|row| row.host == host && row.check_id == "deep-discovery")
+    {
+        return Ok(());
+    }
+    let fp = fingerprint(0, "deep-discovery", "host", "");
+    let stamp = now_rfc3339_nano();
+    let check_action = format!(
+        "nmap -Pn -n -p- -sV --version-light --max-retries 1 --max-rate 1000 -oG - {host}; nmap -Pn -n -sU --top-ports 100 -sV --version-light --max-retries 1 --max-rate 300 --host-timeout 120s -oG - {host}"
+    );
+    let hypothesis = Hypothesis {
+        id: new_id("hyp"),
+        engagement_id: engagement.id.clone(),
+        host: host.to_string(),
+        claim: format!("Deep TCP/UDP discovery needed on {host}"),
+        rationale: "The engagement should enumerate all TCP ports and the top UDP services before deeper validation.".to_string(),
+        confidence: "medium".to_string(),
+        severity: "info".to_string(),
+        status: "proposed".to_string(),
+        fingerprint: fp.clone(),
+        check_action: check_action.clone(),
+        created_at: stamp.clone(),
+        updated_at: stamp,
+        port: 0,
+        service: "host".to_string(),
+        check_id: "deep-discovery".to_string(),
+        check_class: "safe".to_string(),
+        check_status: "none".to_string(),
+        check_result: String::new(),
+    };
+    store
+        .add_hypothesis(&hypothesis)
+        .map_err(|error| error.to_string())?;
+    store
+        .refresh_hypothesis_meta(
+            &engagement.id,
+            host,
+            &fp,
+            0,
+            "host",
+            "deep-discovery",
+            "safe",
+            &check_action,
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 fn add_dynamic_hypotheses(
     store: &Store,
     engagement: &Engagement,
@@ -3841,6 +4144,9 @@ fn chain_score(hypothesis: &Hypothesis) -> i32 {
         _ => 0,
     };
     let mut score = confidence + severity;
+    if hypothesis.check_id == "deep-discovery" {
+        score += 5;
+    }
     if let Some(row) = method_row(&hypothesis.check_id) {
         let reliability = match row.reliability.as_str() {
             "high" => 3,
@@ -3859,7 +4165,7 @@ fn chain_score(hypothesis: &Hypothesis) -> i32 {
     score
 }
 
-pub fn assess(store: Option<&Store>, engagement_id: &str) -> Response {
+pub fn assess(store: Option<&Store>, engagement_id: &str, deep: bool) -> Response {
     let Some(store) = store else {
         return Response::json(500, json!({ "error": "no store configured" }));
     };
@@ -3916,6 +4222,22 @@ pub fn assess(store: Option<&Store>, engagement_id: &str) -> Response {
         }
     }
 
+    if deep {
+        for host in &hosts {
+            if !host.excluded {
+                let _ = seed_deep_discovery(store, &engagement, &host.ip);
+            }
+        }
+    }
+    for hypothesis in &hypotheses {
+        if hypothesis.check_id == "deep-discovery" && hypothesis.check_status == "done" {
+            if let Ok(result) = serde_json::from_str::<Value>(&hypothesis.check_result) {
+                if let Some(details) = result.get("details") {
+                    let _ = add_deep_hypotheses(store, &engagement, &hypothesis.host, details);
+                }
+            }
+        }
+    }
     // Seed follow-ups already advertised by a completed rpcdump, then run a
     // best-first chain: after every check, reload the hypotheses so newly
     // unlocked methods compete on the next iteration.
@@ -3972,6 +4294,16 @@ pub fn assess(store: Option<&Store>, engagement_id: &str) -> Response {
                 {
                     if let Some(details) = result.get("details") {
                         let _ = add_dynamic_hypotheses(store, &engagement, &host, details);
+                    }
+                }
+            }
+            if check_id == "deep-discovery" {
+                if let Some(result) = parsed["hypothesis"]["check_result"]
+                    .as_str()
+                    .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                {
+                    if let Some(details) = result.get("details") {
+                        let _ = add_deep_hypotheses(store, &engagement, &host, details);
                     }
                 }
             }

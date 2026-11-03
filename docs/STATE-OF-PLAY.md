@@ -102,8 +102,14 @@ to coverage and findings. Implemented rows now carry `requires`, `produces`, `un
 reliability/cost. SMB MS17-010 and VMware TLS are now 40 runnable methods; both are gated by
 `checked:smb-readonly` / `checked:vmware-auth-exposed` facts. On this host they ran and were
 inconclusive (the NSE/TLS probes returned no decisive output), which is recorded rather than
-upgraded. Full TCP 1–65535 is available as the `full` profile; UDP discovery is not yet
-automatic.
+upgraded.
+
+**Deep assess.** The engagement page has a **Deep assess** action that runs full TCP
+1–65535 (`nmap -p- -sV`) plus the top 100 UDP services, then feeds every discovered
+endpoint into the chain. Live on `192.168.1.3`: 20 endpoints found; TCP added 5040, 22551,
+58651 and the six dynamic RPC ports; six UDP services were `open|filtered` and recorded as
+opaque, not clean. The protocol is carried as `tcp/...` / `udp/...` in the service label and
+coverage; a dedicated DB protocol column is the next schema change.
 
 ---
 

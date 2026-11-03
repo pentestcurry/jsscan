@@ -1554,6 +1554,7 @@
         <div class="actions">
           <button type="button" class="btn" id="eng-refresh" title="Recompile hypotheses from the linked runs. This does not scan the network or execute checks.">Recompile hypotheses</button>
           <button type="button" class="btn secondary" id="eng-assess" title="Dismiss hypotheses the evidence no longer supports, then run every safe unchecked check and record confirmations as findings.">Assess automatically</button>
+          <button type="button" class="btn ghost small" id="eng-deep-assess" title="Full TCP 1–65535 plus top-100 UDP discovery, then the safe chain. Slower; rate-limited.">Deep assess</button>
           <span class="muted" id="eng-queue-status">Preparing safe checks…</span>
           <button type="button" class="btn ghost small" id="eng-queue-stop" hidden>Stop after current</button>
           <a class="btn secondary" href="/api/m/netvapt/engagements/${encodeURIComponent(id)}/report?mode=findings" title="Scope, identified ports and confirmed findings only">Report: findings</a>
@@ -1704,6 +1705,26 @@
       } catch (err) {
         btn.disabled = false;
         btn.textContent = "Recompiling…";
+        showToast(err.message || String(err), "error");
+      }
+    });
+
+    document.getElementById("eng-deep-assess")?.addEventListener("click", async (event) => {
+      const btn = event.currentTarget;
+      btn.disabled = true;
+      btn.textContent = "Deep scanning…";
+      try {
+        const result = await api(`/api/m/netvapt/engagements/${encodeURIComponent(id)}/assess?deep=1`, {
+          method: "POST",
+        });
+        showToast(
+          `Deep: false positives ${result.false_positives} · tested ${result.tested} · findings ${result.findings} · manual ${result.manual}`,
+          "ok",
+        );
+        renderEngagement(id, { preserveScroll: true });
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = "Deep assess";
         showToast(err.message || String(err), "error");
       }
     });
