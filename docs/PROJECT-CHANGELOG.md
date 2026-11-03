@@ -5846,4 +5846,11 @@ The compiled catalog now has 44 implemented/runnable methods (was 40), 1,580 man
 unchanged; the four protocol-specific UDP ports (123 NTP, 161 SNMP) still need UDP parsers,
 not a TCP baseline.
 
+### 3.204 Knowledge routes were missing from the router (2026-11-03)
+
+`/api/m/netvapt/knowledge`, `/coverage`, `/gaps` and `/methods` had match arms but were absent
+from `ROUTES`, so they returned 404. They are registered now; live health reports
+`valid: true`, `runnable: 44`, `manual: 1580`, `methods: 169` and
+`knowledge_version=netvapt-20261103-97349d9210e7`.
+
 

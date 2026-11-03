@@ -128,6 +128,7 @@ and the next action (owner confirmation or a credentialed probe). A completed ch
 which found five missing security headers (low) on `58651`. The catalog now has 44
 implemented/runnable methods after adding generic baselines for 25 SMTP, 53 DNS, 111 rpcbind
 and 389 LDAP; the 1,580 manual scenario rows remain manual because none had tools/interpreter.
+The knowledge routes are registered and report `valid: true`, 44 runnable.
 
 ---
 
