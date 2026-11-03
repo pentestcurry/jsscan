@@ -113,7 +113,9 @@ opaque, not clean. `net_ports` and `engagement_hypotheses` now carry a real `pro
 same port cannot merge. Existing `udp/...` hypotheses were backfilled during the migration;
 the live table shows six UDP rows and fourteen TCP rows. Unnamed deep TCP ports now get a
 safe NSE baseline (`deep-vuln`), and deep-derived checks are exempt from the host-service
-false-positive lookup; 57621, 5040 and 58651 ran, 22551 failed and is retryable.
+false-positive lookup; 57621, 5040 and 58651 ran, 22551 timed out and is recorded opaque.
+The six `open|filtered` UDP ports now each have `udp-vuln` recorded as opaque; no UDP port is
+called clean.
 
 ---
 

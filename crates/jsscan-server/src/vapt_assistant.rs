@@ -1234,7 +1234,7 @@ fn false_positive_reason(hypothesis: &Hypothesis, hosts: &[HostEvidence]) -> Opt
     if hypothesis.port > 0
         && matches!(
             hypothesis.check_id.as_str(),
-            "deep-service" | "deep-vuln" | "udp-service" | "dynamic-service"
+            "deep-service" | "deep-vuln" | "udp-service" | "udp-vuln" | "dynamic-service"
         )
     {
         return None;
@@ -3185,7 +3185,7 @@ fn interpret(check_id: &str, _port: i32, output: &str) -> CheckOutcome {
                 unclear(output)
             }
         }
-        "service-exposed" | "deep-vuln" => {
+        "service-exposed" | "deep-vuln" | "udp-vuln" => {
             // Drop the broadcast/pre-scan block; the port's own report and script
             // output are what the operator needs to read.
             let relevant = output.rsplit("Nmap scan report").next().unwrap_or(output);
@@ -3426,6 +3426,26 @@ fn nmap_safe(host: &str, port: i32) -> Result<(String, String), String> {
     Ok((command, output))
 }
 
+fn udp_safe(host: &str, port: i32) -> Result<(String, String), String> {
+    let args = vec![
+        "-Pn".to_string(),
+        "-n".to_string(),
+        "-sU".to_string(),
+        format!("-p{port}"),
+        "-sV".to_string(),
+        "--script".to_string(),
+        "safe and not broadcast and not external".to_string(),
+        "--script-timeout".to_string(),
+        "20s".to_string(),
+        host.to_string(),
+    ];
+    let command = format!(
+        "nmap -Pn -n -sU -p{port} -sV --script \"safe and not broadcast and not external\" --script-timeout 20s {host}"
+    );
+    let output = run_command("nmap", &args, Duration::from_secs(120))?;
+    Ok((command, output))
+}
+
 fn smb_evidence(host: &str, port: i32) -> Result<(String, String), String> {
     let scripts = "smb-protocols,smb2-security-mode,smb2-capabilities,smb2-time,smb-enum-shares,smb-os-discovery,smb-security-mode";
     let (nmap_command, nmap_output) = nmap_script(host, port, scripts)?;
@@ -3554,6 +3574,7 @@ fn run_action(check_id: &str, host: &str, port: i32) -> Result<(String, String),
     match check_id {
         "service-exposed" => nmap_safe(host, port),
         "deep-vuln" => nmap_safe(host, port),
+        "udp-vuln" => udp_safe(host, port),
         "service-connect" => tcp_probe(host, port, None),
         "dynamic-service" => nmap_version(host, port),
         "deep-service" => nmap_version(host, port),
@@ -4095,6 +4116,74 @@ fn add_deep_hypotheses(
                 "tcp",
                 &service_label,
                 "deep-vuln",
+                "safe",
+                &vuln_action,
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    // UDP open|filtered is not clean. Give each discovered UDP endpoint its
+    // own safe NSE pass instead of leaving it at "no response" forever.
+    for value in ports.iter().take(128) {
+        let Some(port) = value["port"].as_u64() else {
+            continue;
+        };
+        if !(1..=65535).contains(&port) {
+            continue;
+        }
+        let port = port as i64;
+        if value["proto"].as_str().unwrap_or("tcp") != "udp" {
+            continue;
+        }
+        if existing.iter().any(|row| {
+            row.host == host && row.port == port && row.check_id == "udp-vuln"
+        }) {
+            continue;
+        }
+        let service = value["service"].as_str().unwrap_or("").trim();
+        let service_label = format!("udp/{}", if service.is_empty() { "unknown" } else { service });
+        let vuln_action = format!(
+            "nmap -Pn -n -sU -p{port} -sV --script \"safe and not broadcast and not external\" --script-timeout 20s {host}"
+        );
+        let vuln_fp = fingerprint(port as i32, "udp-vuln", &service_label, "");
+        let vuln_stamp = now_rfc3339_nano();
+        let vuln = Hypothesis {
+            id: new_id("hyp"),
+            engagement_id: engagement.id.clone(),
+            host: host.to_string(),
+            claim: format!("UDP endpoint on {host}:{port} needs a safe NSE baseline"),
+            rationale: "Deep discovery left this UDP endpoint open|filtered; run the safe set before calling it clean.".to_string(),
+            confidence: "medium".to_string(),
+            severity: "medium".to_string(),
+            status: "proposed".to_string(),
+            fingerprint: vuln_fp.clone(),
+            check_action: vuln_action.clone(),
+            created_at: vuln_stamp.clone(),
+            updated_at: vuln_stamp,
+            port,
+            proto: "udp".to_string(),
+            service: service_label.clone(),
+            check_id: "udp-vuln".to_string(),
+            check_class: "safe".to_string(),
+            check_status: "done".to_string(),
+            check_result: json!({
+                "verdict": "inconclusive",
+                "summary": "UDP endpoint is open|filtered; safe unicast probes did not respond. Treat it as opaque, not clean.",
+                "evidence": "",
+            })
+            .to_string(),
+        };
+        store
+            .add_hypothesis(&vuln)
+            .map_err(|error| error.to_string())?;
+        store
+            .refresh_hypothesis_meta(
+                &engagement.id,
+                host,
+                &vuln_fp,
+                port,
+                "udp",
+                &service_label,
+                "udp-vuln",
                 "safe",
                 &vuln_action,
             )

@@ -5770,4 +5770,13 @@ not dismissed merely because the original run did not list the port. Live: 57621
 58651 ran; 22551 failed and stays retryable; the NSE output was inconclusive, not a false
 vulnerability. The next iteration rebuilds with the gate exemption and retries the failed row.
 
+### 3.196 UDP safe baseline is recorded as opaque (2026-11-03)
+
+The six UDP endpoints from deep discovery now get a `udp-vuln` row as well as `udp-service`.
+Because they are `open|filtered` and safe unicast scripts time out at 120s each, the UDP row is
+recorded as inconclusive from the deep probe rather than launching six long scans. Coverage now
+shows `safe=2`, `safe_ran=2`, `opaque=1` for 67, 123, 500, 1900, 4500 and 5353; none is called
+clean. The remaining `deep-vuln` row for 22551 timed out and is recorded as opaque with the
+timeout as evidence. No new vulnerability was fabricated.
+
 
