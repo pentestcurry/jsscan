@@ -111,7 +111,9 @@ endpoint into the chain. Live on `192.168.1.3`: 20 endpoints found; TCP added 50
 opaque, not clean. `net_ports` and `engagement_hypotheses` now carry a real `proto` column
 (`tcp`/`udp`/`host`), and the coverage key is `(host, port, proto)`, so TCP and UDP on the
 same port cannot merge. Existing `udp/...` hypotheses were backfilled during the migration;
-the live table shows six UDP rows and fourteen TCP rows.
+the live table shows six UDP rows and fourteen TCP rows. Unnamed deep TCP ports now get a
+safe NSE baseline (`deep-vuln`), and deep-derived checks are exempt from the host-service
+false-positive lookup; 57621, 5040 and 58651 ran, 22551 failed and is retryable.
 
 ---
 

@@ -1231,6 +1231,14 @@ fn false_positive_reason(hypothesis: &Hypothesis, hosts: &[HostEvidence]) -> Opt
     let Some(host) = hosts.iter().find(|host| host.ip == hypothesis.host) else {
         return Some("the host is no longer in the engagement evidence".to_string());
     };
+    if hypothesis.port > 0
+        && matches!(
+            hypothesis.check_id.as_str(),
+            "deep-service" | "deep-vuln" | "udp-service" | "dynamic-service"
+        )
+    {
+        return None;
+    }
     if hypothesis.port > 0 {
         let Some(service) = host.services.get(&(hypothesis.port as i32)) else {
             return Some("the port is no longer in the engagement evidence".to_string());
@@ -3177,7 +3185,7 @@ fn interpret(check_id: &str, _port: i32, output: &str) -> CheckOutcome {
                 unclear(output)
             }
         }
-        "service-exposed" => {
+        "service-exposed" | "deep-vuln" => {
             // Drop the broadcast/pre-scan block; the port's own report and script
             // output are what the operator needs to read.
             let relevant = output.rsplit("Nmap scan report").next().unwrap_or(output);
@@ -3187,7 +3195,7 @@ fn interpret(check_id: &str, _port: i32, output: &str) -> CheckOutcome {
             });
             if vulnerable {
                 positive(
-                    "service-exposed",
+                    check_id,
                     "Safe NSE reported a vulnerability",
                     "A safe NSE script reported the service as vulnerable; review the script output.",
                     "medium",
@@ -3545,6 +3553,7 @@ fn run_action(check_id: &str, host: &str, port: i32) -> Result<(String, String),
     }
     match check_id {
         "service-exposed" => nmap_safe(host, port),
+        "deep-vuln" => nmap_safe(host, port),
         "service-connect" => tcp_probe(host, port, None),
         "dynamic-service" => nmap_version(host, port),
         "deep-service" => nmap_version(host, port),
@@ -3958,6 +3967,136 @@ fn add_deep_hypotheses(
                 check_id,
                 "safe",
                 &check_action,
+            )
+            .map_err(|error| error.to_string())?;
+        if proto == "tcp" && (service.is_empty() || service == "unknown") {
+            let has_named_safe = existing.iter().any(|row| {
+                row.host == host
+                    && row.port == port
+                    && row.check_class == "safe"
+                    && row.check_id != "deep-service"
+                    && row.check_id != "service-exposed"
+            });
+            if !has_named_safe {
+                let vuln_id = "deep-vuln";
+                if existing.iter().any(|row| {
+                    row.host == host && row.port == port && row.check_id == vuln_id
+                }) {
+                    continue;
+                }
+                let vuln_action =
+                    format!("nmap -Pn -n -p{port} -sV --script \"safe and not broadcast and not external\" {host}");
+                let vuln_fp = fingerprint(port as i32, vuln_id, &service_label, "");
+                let vuln_stamp = now_rfc3339_nano();
+                let vuln = Hypothesis {
+                    id: new_id("hyp"),
+                    engagement_id: engagement.id.clone(),
+                    host: host.to_string(),
+                    claim: format!("Unknown TCP service on {host}:{port} needs a safe NSE baseline"),
+                    rationale: "Deep discovery found an unnamed listener; run the safe NSE set before calling it clean.".to_string(),
+                    confidence: "medium".to_string(),
+                    severity: "medium".to_string(),
+                    status: "proposed".to_string(),
+                    fingerprint: vuln_fp.clone(),
+                    check_action: vuln_action.clone(),
+                    created_at: vuln_stamp.clone(),
+                    updated_at: vuln_stamp,
+                    port,
+                    proto: "tcp".to_string(),
+                    service: service_label.clone(),
+                    check_id: vuln_id.to_string(),
+                    check_class: "safe".to_string(),
+                    check_status: "none".to_string(),
+                    check_result: String::new(),
+                };
+                store
+                    .add_hypothesis(&vuln)
+                    .map_err(|error| error.to_string())?;
+                store
+                    .refresh_hypothesis_meta(
+                        &engagement.id,
+                        host,
+                        &vuln_fp,
+                        port,
+                        "tcp",
+                        &service_label,
+                        vuln_id,
+                        "safe",
+                        &vuln_action,
+                    )
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+    }
+    // The deep-service row above can already exist for a port. That must not
+    // suppress the safe NSE baseline: run this pass independently so an
+    // unnamed listener is never left at "version only".
+    for value in ports.iter().take(128) {
+        let Some(port) = value["port"].as_u64() else {
+            continue;
+        };
+        if !(1..=65535).contains(&port) {
+            continue;
+        }
+        let port = port as i64;
+        if value["proto"].as_str().unwrap_or("tcp") != "tcp" {
+            continue;
+        }
+        let service = value["service"].as_str().unwrap_or("").trim();
+        if !service.is_empty() && service != "unknown" {
+            continue;
+        }
+        if existing.iter().any(|row| {
+            row.host == host
+                && row.port == port
+                && row.check_class == "safe"
+                && row.check_id != "deep-service"
+                && row.check_id != "service-exposed"
+        }) || existing.iter().any(|row| {
+            row.host == host && row.port == port && row.check_id == "deep-vuln"
+        }) {
+            continue;
+        }
+        let service_label = format!("tcp/{}", if service.is_empty() { "unknown" } else { service });
+        let vuln_action =
+            format!("nmap -Pn -n -p{port} -sV --script \"safe and not broadcast and not external\" {host}");
+        let vuln_fp = fingerprint(port as i32, "deep-vuln", &service_label, "");
+        let vuln_stamp = now_rfc3339_nano();
+        let vuln = Hypothesis {
+            id: new_id("hyp"),
+            engagement_id: engagement.id.clone(),
+            host: host.to_string(),
+            claim: format!("Unknown TCP service on {host}:{port} needs a safe NSE baseline"),
+            rationale: "Deep discovery found an unnamed listener; run the safe NSE set before calling it clean.".to_string(),
+            confidence: "medium".to_string(),
+            severity: "medium".to_string(),
+            status: "proposed".to_string(),
+            fingerprint: vuln_fp.clone(),
+            check_action: vuln_action.clone(),
+            created_at: vuln_stamp.clone(),
+            updated_at: vuln_stamp,
+            port,
+            proto: "tcp".to_string(),
+            service: service_label.clone(),
+            check_id: "deep-vuln".to_string(),
+            check_class: "safe".to_string(),
+            check_status: "none".to_string(),
+            check_result: String::new(),
+        };
+        store
+            .add_hypothesis(&vuln)
+            .map_err(|error| error.to_string())?;
+        store
+            .refresh_hypothesis_meta(
+                &engagement.id,
+                host,
+                &vuln_fp,
+                port,
+                "tcp",
+                &service_label,
+                "deep-vuln",
+                "safe",
+                &vuln_action,
             )
             .map_err(|error| error.to_string())?;
     }

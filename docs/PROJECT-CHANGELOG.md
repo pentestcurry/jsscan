@@ -5760,4 +5760,14 @@ Live migration on `data/scans.db`: six UDP and fourteen TCP coverage rows; the s
 `open|filtered` endpoints remain opaque. New decoder test covers TCP and UDP on port 53;
 netvapt and store test suites pass, clippy clean.
 
+### 3.195 Safe NSE baseline for unnamed deep ports (2026-11-03)
+
+Deep-discovered TCP ports with no service name now get a second safe check (`deep-vuln`) that
+runs the non-broadcast, non-external NSE set, even when the `deep-service` version row already
+exists. The false-positive gate exempts `deep-service`, `deep-vuln`, `udp-service` and
+`dynamic-service` from the host-service lookup: deep discovery is their evidence, so they are
+not dismissed merely because the original run did not list the port. Live: 57621, 5040 and
+58651 ran; 22551 failed and stays retryable; the NSE output was inconclusive, not a false
+vulnerability. The next iteration rebuilds with the gate exemption and retries the failed row.
+
 
