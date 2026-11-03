@@ -5737,4 +5737,16 @@ confirmed. This is the intended behavior: a method that cannot prove anything st
 inconclusive instead of becoming a finding. Next: full TCP/UDP discovery and more
 metadata-driven unlocks.
 
+### 3.193 Deep assess: full TCP + top-100 UDP (2026-11-03)
+
+`POST /api/m/netvapt/engagements/{id}/assess?deep=1` (the **Deep assess** button) runs
+`nmap -p- -sV` and `nmap -sU --top-ports 100 -sV` against each host, parses TCP and UDP
+endpoints with protocol, and feeds them into the chain. TCP endpoints get a visible
+`deep-service` version check; UDP `open|filtered` endpoints are recorded as opaque instead of
+probed repeatedly. Live on `192.168.1.3`: 20 endpoints; new TCP 5040, 22551, 58651 plus the
+six dynamic RPC ports; six UDP services (67, 123, 500, 1900, 4500, 5353) recorded opaque.
+Coverage now has 20 rows, including `tcp/...` and `udp/...` service labels. 142 server tests
+pass; clippy clean. The next schema step is a real `proto` column on `net_ports` and
+`engagement_hypotheses`, so TCP and UDP can never share a coverage key.
+
 
