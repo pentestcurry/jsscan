@@ -25,7 +25,7 @@ SCHEMA_VERSION = 1
 TOOL_KINDS = [
     "nmap-script", "nmap-service", "tcp-banner", "tcp-probe",
     "http-get", "openssl", "smbclient", "smb-evidence", "impacket-rpcdump",
-    "showmount",
+    "showmount", "udp-ntp", "udp-snmp",
 ]
 INTERPRETERS = [
     "smb-signing", "smbv1", "smb-discovery", "smb-readonly", "smb-ms17", "msrpc-exposed",
@@ -34,7 +34,7 @@ INTERPRETERS = [
     "telnet-exposed", "ftp-exposed", "redis-open", "mongo-open", "elastic-open",
     "memcached-open", "database-exposed", "tls-endpoint", "http-surface",
     "printer-exposed", "nfs-exposed", "vnc-exposed", "ssh-exposed",
-    "vmware-auth-exposed", "service-exposed", "version-lead",
+    "vmware-auth-exposed", "service-exposed", "ntp-info", "snmp-info", "version-lead",
 ]
 SAFETIES = {"passive", "safe", "state_changing"}
 STATUSES = {"implemented", "queued", "manual", "out_of_scope", "retired"}
@@ -97,7 +97,7 @@ def parse_tools(text: str) -> list[dict]:
                 tool["script"] = detail
             elif kind == "http-get":
                 tool["path"] = detail
-            elif kind == "tcp-probe":
+            elif kind in {"tcp-probe", "udp-snmp"}:
                 tool["payload"] = detail
         tools.append(tool)
     return tools

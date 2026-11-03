@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -1240,6 +1240,8 @@ fn false_positive_reason(hypothesis: &Hypothesis, hosts: &[HostEvidence]) -> Opt
                 | "udp-vuln"
                 | "unidentified-probe"
                 | "http-headers"
+                | "ntp-info"
+                | "snmp-info"
                 | "dynamic-service"
         )
     {
@@ -3197,6 +3199,38 @@ fn interpret(check_id: &str, _port: i32, output: &str) -> CheckOutcome {
                 unclear(output)
             }
         }
+        "ntp-info" => {
+            let relevant = output.rsplit("Nmap scan report").next().unwrap_or(output);
+            if lower.contains("ntp v") {
+                let mut outcome = positive(
+                    "ntp-info",
+                    "NTP service identified",
+                    "The NTP client request received a server response.",
+                    "info",
+                    relevant,
+                );
+                outcome.details = json!({ "service_hint": "ntp" });
+                outcome
+            } else {
+                unclear(relevant)
+            }
+        }
+        "snmp-info" => {
+            let relevant = output.rsplit("Nmap scan report").next().unwrap_or(output);
+            if lower.contains("sysdescr") {
+                let mut outcome = positive(
+                    "snmp-info",
+                    "SNMP public community accepted",
+                    "A read-only SNMPv2c GET with community 'public' returned sysDescr.",
+                    "medium",
+                    relevant,
+                );
+                outcome.details = json!({ "service_hint": "snmp" });
+                outcome
+            } else {
+                unclear(relevant)
+            }
+        }
         "http-headers" => {
             let relevant = output.rsplit("Nmap scan report").next().unwrap_or(output);
             if !lower.contains("http/") {
@@ -3403,6 +3437,16 @@ fn run_tool(
                 Some(tool.payload.as_str())
             },
         ),
+        "udp-ntp" => udp_ntp(host, port),
+        "udp-snmp" => udp_snmp(
+            host,
+            port,
+            if tool.payload.is_empty() {
+                "public"
+            } else {
+                &tool.payload
+            },
+        ),
         "http-get" => {
             let scheme = if tool.scheme.is_empty() || tool.scheme == "auto" {
                 if [443, 5986, 8443, 9443, 10443].contains(&port) {
@@ -3550,6 +3594,120 @@ fn unidentified_probe(host: &str, port: i32) -> Result<(String, String), String>
         Err(error) => output.push_str(&format!("\n[tls] {error}\n")),
     }
     Ok((commands.join("; "), output))
+}
+
+fn udp_ntp(host: &str, port: i32) -> Result<(String, String), String> {
+    let ip: Ipv4Addr = host
+        .parse()
+        .map_err(|_| "target is not an IPv4 address".to_string())?;
+    if !(1..=65535).contains(&port) {
+        return Err("invalid port".to_string());
+    }
+    let socket = UdpSocket::bind("0.0.0.0:0").map_err(|error| error.to_string())?;
+    socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .map_err(|error| error.to_string())?;
+    socket
+        .connect(SocketAddr::from((ip, port as u16)))
+        .map_err(|error| error.to_string())?;
+    let mut request = [0u8; 48];
+    request[0] = 0x1b;
+    socket
+        .send(&request)
+        .map_err(|error| error.to_string())?;
+    let mut buffer = [0u8; 512];
+    let read = socket
+        .recv(&mut buffer)
+        .map_err(|error| format!("NTP {host}:{port} timed out or failed: {error}"))?;
+    if read < 48 {
+        return Err(format!("NTP {host}:{port}: short response ({read} bytes)"));
+    }
+    let version = (buffer[0] >> 3) & 0x07;
+    let mode = buffer[0] & 0x07;
+    let stratum = buffer[1];
+    let refid = &buffer[12..16];
+    let command = format!("udp ntp client {host}:{port}");
+    let output = format!(
+        "NTP v{version} mode={mode} stratum={stratum} refid={:02x?} bytes={read}",
+        refid
+    );
+    Ok((command, output))
+}
+
+fn udp_snmp(host: &str, port: i32, community: &str) -> Result<(String, String), String> {
+    let ip: Ipv4Addr = host
+        .parse()
+        .map_err(|_| "target is not an IPv4 address".to_string())?;
+    if !(1..=65535).contains(&port) {
+        return Err("invalid port".to_string());
+    }
+    let community = if community.is_empty() {
+        "public"
+    } else {
+        community
+    };
+    if community.len() > 120 {
+        return Err("SNMP community is too long".to_string());
+    }
+    let oid: [u8; 8] = [0x2b, 0x06, 0x01, 0x02, 0x01, 0x01, 0x01, 0x00];
+    let mut oid_tlv = vec![0x06, oid.len() as u8];
+    oid_tlv.extend_from_slice(&oid);
+    let mut varbind_inner = oid_tlv;
+    varbind_inner.extend_from_slice(&[0x05, 0x00]);
+    let mut varbind = vec![0x30, varbind_inner.len() as u8];
+    varbind.extend(varbind_inner);
+    let mut varbind_list = vec![0x30, varbind.len() as u8];
+    varbind_list.extend(varbind);
+    let mut pdu_inner = vec![
+        0x02, 0x04, 0x01, 0x02, 0x03, 0x04, // request-id
+        0x02, 0x01, 0x00, // error-status
+        0x02, 0x01, 0x00, // error-index
+    ];
+    pdu_inner.extend(varbind_list);
+    let mut pdu = vec![0xa0, pdu_inner.len() as u8];
+    pdu.extend(pdu_inner);
+    let mut message_inner = vec![0x02, 0x01, 0x01];
+    message_inner.extend_from_slice(&[0x04, community.len() as u8]);
+    message_inner.extend_from_slice(community.as_bytes());
+    message_inner.extend(pdu);
+    let mut message = vec![0x30, message_inner.len() as u8];
+    message.extend(message_inner);
+
+    let socket = UdpSocket::bind("0.0.0.0:0").map_err(|error| error.to_string())?;
+    socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .map_err(|error| error.to_string())?;
+    socket
+        .connect(SocketAddr::from((ip, port as u16)))
+        .map_err(|error| error.to_string())?;
+    socket
+        .send(&message)
+        .map_err(|error| error.to_string())?;
+    let mut buffer = [0u8; 2048];
+    let read = socket
+        .recv(&mut buffer)
+        .map_err(|error| format!("SNMP {host}:{port} timed out or failed: {error}"))?;
+    let needle = [0x06, 0x08, 0x2b, 0x06, 0x01, 0x02, 0x01, 0x01, 0x01, 0x00];
+    let mut sys_descr = String::new();
+    if let Some(at) = buffer[..read]
+        .windows(needle.len())
+        .position(|window| window == needle)
+    {
+        let mut index = at + needle.len();
+        if index + 2 <= read && buffer[index] == 0x04 {
+            let length = buffer[index + 1] as usize;
+            index += 2;
+            if index + length <= read {
+                sys_descr = String::from_utf8_lossy(&buffer[index..index + length]).to_string();
+            }
+        }
+    }
+    let command =
+        format!("udp snmpget v2c community={community} {host}:{port} 1.3.6.1.2.1.1.1.0");
+    let output = format!(
+        "SNMP v2c response bytes={read} sysDescr={sys_descr:?}"
+    );
+    Ok((command, output))
 }
 
 fn udp_safe(host: &str, port: i32) -> Result<(String, String), String> {
@@ -3703,6 +3861,8 @@ fn run_action(check_id: &str, host: &str, port: i32) -> Result<(String, String),
         "unidentified-probe" => unidentified_probe(host, port),
         "http-headers" => http_get(host, port, "http", "/"),
         "udp-vuln" => udp_safe(host, port),
+        "ntp-info" => udp_ntp(host, port),
+        "snmp-info" => udp_snmp(host, port, "public"),
         "service-connect" => tcp_probe(host, port, None),
         "dynamic-service" => nmap_version(host, port),
         "deep-service" => nmap_version(host, port),
@@ -4429,6 +4589,77 @@ fn add_deep_hypotheses(
                 "udp-vuln",
                 "safe",
                 &vuln_action,
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    // Protocol-specific UDP methods: a one-packet NTP client request and a
+    // read-only SNMPv2c GET with the conventional public community.
+    for value in ports.iter().take(128) {
+        let Some(port) = value["port"].as_u64() else {
+            continue;
+        };
+        if !(123..=161).contains(&port) {
+            continue;
+        }
+        if value["proto"].as_str().unwrap_or("tcp") != "udp" {
+            continue;
+        }
+        let service = value["service"].as_str().unwrap_or("").trim();
+        let (check_id, action, severity) = match service {
+            "ntp" => (
+                "ntp-info",
+                format!("udp ntp client {host}:{port}"),
+                "info",
+            ),
+            "snmp" => (
+                "snmp-info",
+                format!("udp snmpget v2c -c public {host}:{port} 1.3.6.1.2.1.1.1.0"),
+                "medium",
+            ),
+            _ => continue,
+        };
+        if existing.iter().any(|row| {
+            row.host == host && row.port == port as i64 && row.check_id == check_id
+        }) {
+            continue;
+        }
+        let fp = fingerprint(port as i32, check_id, service, "");
+        let stamp = now_rfc3339_nano();
+        let hypothesis = Hypothesis {
+            id: new_id("hyp"),
+            engagement_id: engagement.id.clone(),
+            host: host.to_string(),
+            claim: format!("UDP {service} on {host}:{port} needs a safe protocol check"),
+            rationale: "Deep discovery identified this UDP service; use its read-only protocol probe.".to_string(),
+            confidence: "medium".to_string(),
+            severity: severity.to_string(),
+            status: "proposed".to_string(),
+            fingerprint: fp.clone(),
+            check_action: action.clone(),
+            created_at: stamp.clone(),
+            updated_at: stamp,
+            port: port as i64,
+            proto: "udp".to_string(),
+            service: service.to_string(),
+            check_id: check_id.to_string(),
+            check_class: "safe".to_string(),
+            check_status: "none".to_string(),
+            check_result: String::new(),
+        };
+        store
+            .add_hypothesis(&hypothesis)
+            .map_err(|error| error.to_string())?;
+        store
+            .refresh_hypothesis_meta(
+                &engagement.id,
+                host,
+                &fp,
+                port as i64,
+                "udp",
+                service,
+                check_id,
+                "safe",
+                &action,
             )
             .map_err(|error| error.to_string())?;
     }

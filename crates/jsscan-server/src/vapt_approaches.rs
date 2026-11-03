@@ -151,6 +151,8 @@ const TOOL_KINDS: &[&str] = &[
     "smb-evidence",
     "impacket-rpcdump",
     "showmount",
+    "udp-ntp",
+    "udp-snmp",
 ];
 
 fn unknown_tool_kind(approaches: &[Approach]) -> Option<&str> {

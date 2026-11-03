@@ -5853,4 +5853,12 @@ from `ROUTES`, so they returned 404. They are registered now; live health report
 `valid: true`, `runnable: 44`, `manual: 1580`, `methods: 169` and
 `knowledge_version=netvapt-20261103-97349d9210e7`.
 
+### 3.205 UDP NTP and SNMP checks (2026-11-03)
+
+Add read-only UDP probes and two catalog methods: `ntp-info` sends a single NTPv3 client
+request and parses version/stratum/refid; `snmp-public` sends an SNMPv2c GET for `sysDescr.0`
+with community `public`. Both are `safe`, reviewed, and use the new `udp-ntp`/`udp-snmp` tool
+kinds. Catalog: 46 implemented/runnable, 1,580 manual. Live: `123/udp` was open|filtered, the
+NTP probe timed out and is recorded inconclusive/opaque; `161/udp` is not open on this host.
+
 
