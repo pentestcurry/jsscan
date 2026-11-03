@@ -1225,6 +1225,10 @@
         <a class="btn ghost" href="#/m/netvapt">All runs</a></section>`;
       return;
     }
+    const local = await api("/api/m/netvapt/local-attribution").catch(() => ({
+      available: false,
+      listeners: [],
+    }));
     const eng = data.engagement || {};
     const hosts = arr(data.hosts);
     const hypotheses = arr(data.hypotheses);
@@ -1552,6 +1556,56 @@
       57621: "Spotify Connect (unconfirmed)",
       22551: "Dynamic RPC range (unconfirmed)",
     };
+    const localByPort = new Map();
+    for (const listener of arr(local.listeners)) {
+      const port = Number(listener.port);
+      const bucket = localByPort.get(port) || [];
+      bucket.push(listener);
+      localByPort.set(port, bucket);
+    }
+    const localRisk = (port, process) => {
+      const name = String(process || "").toLowerCase();
+      if (name.includes("action1")) {
+        return "Remote management agent exposed — restrict to the management network and verify the installed version.";
+      }
+      if (name.includes("vmware-authd")) {
+        return "VMware management plane exposed — restrict 902/912 to administrators.";
+      }
+      if (name.includes("spotify")) {
+        return "Local app listener — low risk unless the LAN is untrusted.";
+      }
+      if (port === 5040) {
+        return "CDPSvc nearby sharing — disable it if the host does not use cross-device features.";
+      }
+      if (port === 445) {
+        return "SMB — see the SMB findings; restrict 445 to the file-sharing subnet.";
+      }
+      if (port === 135) {
+        return "Windows RPC endpoint mapper — expected, but restrict it at the firewall.";
+      }
+      if (["lsass", "wininit", "spoolsv", "services", "svchost"].some((n) => name.includes(n))) {
+        return "Windows RPC/service endpoint — normal, but verify the firewall scope.";
+      }
+      return "Local listener — verify the owner and business need.";
+    };
+    const localAttributionRows = [...localByPort.keys()]
+      .filter((port) => portCoverage.some((row) => Number(row.port) === port))
+      .sort((a, b) => a - b)
+      .map((port) => {
+        const listeners = localByPort.get(port) || [];
+        const first = listeners[0] || {};
+        const addresses = [...new Set(listeners.map((listener) => listener.address).filter(Boolean))].join(", ");
+        return `<tr>
+          <td class="mono">${esc(String(port))}</td>
+          <td>${esc(first.process || "unknown")}</td>
+          <td class="mono">${esc(String(first.pid || ""))}</td>
+          <td class="mono">${esc(addresses)}</td>
+          <td>${esc(localRisk(port, first.process))}</td>
+          <td class="muted">${esc(first.path || "")}</td>
+        </tr>`;
+      })
+      .join("");
+
     const unidentifiedRows = unidentified.map((row) => {
       const endpoint = `${row.ip}:${row.port}/${row.proto || "tcp"}`;
       const probe = probeByEndpoint.get(endpoint) || {};
@@ -1680,6 +1734,15 @@
             <thead><tr><th>Endpoint</th><th>Service</th><th>Common use (unconfirmed)</th><th>Safe checks</th><th>Last probe</th><th>Next</th><th>State</th></tr></thead>
             <tbody>${unidentifiedRows || `<tr><td colspan="7" class="muted">Every discovered service has a name.</td></tr>`}</tbody>
           </table>
+
+          <h3 class="netvapt-sub">Local process attribution</h3>
+          <p class="muted">Read-only listener ownership on this Windows host. This explains local ports; it is context, not a remote finding.</p>
+          ${local.available === false
+            ? `<p class="muted">${esc(local.error || "Local attribution is unavailable.")}</p>`
+            : `<table class="table netvapt-table">
+                <thead><tr><th>Port</th><th>Process</th><th>PID</th><th>Address(es)</th><th>Exposure</th><th>Path</th></tr></thead>
+                <tbody>${localAttributionRows || `<tr><td colspan="6" class="muted">No local listeners match these ports.</td></tr>`}</tbody>
+              </table>`}
         </div>
 
         <div class="vapt-panel" id="vapt-panel-assessment" data-vapt-panel="assessment" role="tabpanel"${panelHidden("assessment")}>

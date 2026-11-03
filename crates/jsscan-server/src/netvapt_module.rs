@@ -4,6 +4,8 @@
 //! and nothing else — no scan rows, no netguard dialing — and a net run is not a scan: the
 //! tables are keyed by `run_id` and the scan delete cascade cannot reach them.
 
+use std::process::Command;
+
 use jsscan_store::netvapt::{NetPort, NetRun};
 use jsscan_store::Store;
 use serde_json::{json, Value};
@@ -26,6 +28,59 @@ pub fn interfaces() -> Response {
         })
         .collect();
     Response::json(200, json!({ "interfaces": views }))
+}
+
+/// `GET /api/m/netvapt/local-attribution` - read-only process ownership of
+/// listening TCP ports on the Windows host. This is optional local context:
+/// the assessment itself remains black-box; when the server runs inside WSL on
+/// the assessed host, this explains ports that network probes cannot name.
+pub fn local_attribution() -> Response {
+    let script = r#"$rows = @(); Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | ForEach-Object { $p = Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue; $rows += [pscustomobject]@{ port=$_.LocalPort; address=$_.LocalAddress; pid=$_.OwningProcess; process=$p.ProcessName; path=$p.Path } }; $rows | Sort-Object port | ConvertTo-Json -Compress"#;
+    let output = match Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) => {
+            return Response::json(
+                200,
+                json!({
+                    "available": false,
+                    "error": format!("local attribution requires Windows PowerShell: {error}"),
+                    "listeners": [],
+                }),
+            );
+        }
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let text = text.trim();
+    if text.is_empty() {
+        return Response::json(
+            200,
+            json!({
+                "available": false,
+                "error": String::from_utf8_lossy(&output.stderr).trim(),
+                "listeners": [],
+            }),
+        );
+    }
+    match serde_json::from_str::<Value>(text) {
+        Ok(Value::Array(listeners)) => {
+            Response::json(200, json!({ "available": true, "listeners": listeners }))
+        }
+        Ok(value) => Response::json(
+            200,
+            json!({ "available": true, "listeners": [value] }),
+        ),
+        Err(error) => Response::json(
+            200,
+            json!({
+                "available": false,
+                "error": error.to_string(),
+                "listeners": [],
+            }),
+        ),
+    }
 }
 
 fn limit(request: &Request) -> usize {

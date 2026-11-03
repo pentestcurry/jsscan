@@ -5880,4 +5880,14 @@ return `filtered` in a direct `-sT` scan, and the full deep scan times out at 30
 coverage/findings were **not** silently marked resolved; the next step is a stale-state marker
 plus a targeted freshness scan, so "target unreachable" is distinct from "vulnerability fixed".
 
+### 3.208 Local listener attribution (2026-11-03)
+
+Add `GET /api/m/netvapt/local-attribution`: a fixed read-only PowerShell query maps each
+listening TCP port to process, PID, addresses and path when the server runs in WSL on the
+assessed Windows host. The Findings tab renders it as local context with an exposure note.
+Live on `192.168.29.97`: `5040` → svchost/CDPSvc, `22551` → **action1_agent** (bound on every
+interface), `57621`/`58651` → Spotify, `902/912` → vmware-authd, RPC range → lsass/wininit/
+spoolsv/services. This is how the unresolved ports are explained without pretending the
+network probe identified them; Action1 exposure is highlighted for firewall/version review.
+
 

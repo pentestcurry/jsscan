@@ -169,6 +169,9 @@ impl App {
             "/api/m/netvapt/intel" => crate::vapt_intel::lookup(request),
             "/api/m/netvapt/interfaces" => crate::netvapt_module::interfaces(),
             "/api/m/netvapt/profiles" => crate::netvapt_module::profiles(),
+            "/api/m/netvapt/local-attribution" => {
+                crate::netvapt_module::local_attribution()
+            }
             "/api/m/netvapt/engagements" => {
                 if method == "POST" {
                     crate::vapt_assistant::create(self.store.as_ref(), request)
