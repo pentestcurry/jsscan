@@ -5749,4 +5749,15 @@ Coverage now has 20 rows, including `tcp/...` and `udp/...` service labels. 142 
 pass; clippy clean. The next schema step is a real `proto` column on `net_ports` and
 `engagement_hypotheses`, so TCP and UDP can never share a coverage key.
 
+### 3.194 Protocol-aware ports and coverage (2026-11-03)
+
+`net_ports` and `engagement_hypotheses` now carry a real `proto` column (`tcp`, `udp`, or
+`host`). The helper event decoder accepts `proto` (older TCP-only events default to `tcp`),
+the nmap/naabu parsers preserve UDP, and `NetPort` round-trips it through SQLite. The coverage
+map and report/UI table use `(host, port, proto)`, so TCP and UDP on the same port are separate
+rows. Existing deep rows whose service label starts `udp/` are backfilled to `proto='udp'`.
+Live migration on `data/scans.db`: six UDP and fourteen TCP coverage rows; the six UDP
+`open|filtered` endpoints remain opaque. New decoder test covers TCP and UDP on port 53;
+netvapt and store test suites pass, clippy clean.
+
 

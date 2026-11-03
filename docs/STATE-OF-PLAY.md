@@ -108,8 +108,10 @@ upgraded.
 1–65535 (`nmap -p- -sV`) plus the top 100 UDP services, then feeds every discovered
 endpoint into the chain. Live on `192.168.1.3`: 20 endpoints found; TCP added 5040, 22551,
 58651 and the six dynamic RPC ports; six UDP services were `open|filtered` and recorded as
-opaque, not clean. The protocol is carried as `tcp/...` / `udp/...` in the service label and
-coverage; a dedicated DB protocol column is the next schema change.
+opaque, not clean. `net_ports` and `engagement_hypotheses` now carry a real `proto` column
+(`tcp`/`udp`/`host`), and the coverage key is `(host, port, proto)`, so TCP and UDP on the
+same port cannot merge. Existing `udp/...` hypotheses were backfilled during the migration;
+the live table shows six UDP rows and fourteen TCP rows.
 
 ---
 

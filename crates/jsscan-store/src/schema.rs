@@ -244,6 +244,7 @@ CREATE TABLE IF NOT EXISTS net_ports (
   run_id TEXT NOT NULL,
   ip TEXT NOT NULL,
   port INTEGER NOT NULL,
+  proto TEXT NOT NULL DEFAULT 'tcp',
   state TEXT NOT NULL DEFAULT 'open',
   service TEXT NOT NULL DEFAULT '',
   product TEXT NOT NULL DEFAULT '',
@@ -287,6 +288,7 @@ CREATE TABLE IF NOT EXISTS engagement_hypotheses (
   fingerprint TEXT NOT NULL,
   check_action TEXT NOT NULL DEFAULT '',
   port INTEGER NOT NULL DEFAULT 0,
+  proto TEXT NOT NULL DEFAULT 'tcp',
   service TEXT NOT NULL DEFAULT '',
   check_id TEXT NOT NULL DEFAULT '',
   check_class TEXT NOT NULL DEFAULT 'safe',
@@ -447,6 +449,9 @@ pub const ADDED_COLUMNS: &[&str] = &[
     r#"ALTER TABLE net_runs ADD COLUMN profile TEXT NOT NULL DEFAULT 'probe'"#,
     // net_ports gained a service label when the nmap -sV pass landed.
     r#"ALTER TABLE net_ports ADD COLUMN service TEXT NOT NULL DEFAULT ''"#,
+    // The port model is protocol-aware: TCP and UDP on the same number are
+    // different endpoints. Older rows were all TCP.
+    r#"ALTER TABLE net_ports ADD COLUMN proto TEXT NOT NULL DEFAULT 'tcp'"#,
     // Structured service metadata from nmap XML: product, version, extra info,
     // CPE identifiers, tunnel and probe method. Kept beside the display label.
     r#"ALTER TABLE net_ports ADD COLUMN product TEXT NOT NULL DEFAULT ''"#,
@@ -463,6 +468,11 @@ pub const ADDED_COLUMNS: &[&str] = &[
     r#"ALTER TABLE net_runs ADD COLUMN engagement_id TEXT NOT NULL DEFAULT ''"#,
     // P1: hypotheses carry their target and the safe-check action.
     r#"ALTER TABLE engagement_hypotheses ADD COLUMN port INTEGER NOT NULL DEFAULT 0"#,
+    // Hypotheses inherit the protocol of the endpoint they describe.
+    r#"ALTER TABLE engagement_hypotheses ADD COLUMN proto TEXT NOT NULL DEFAULT 'tcp'"#,
+    // Deep discovery stored the protocol in the service label before the column
+    // existed. Keep the old rows correct across the migration.
+    r#"UPDATE engagement_hypotheses SET proto='udp' WHERE service LIKE 'udp/%'"#,
     r#"ALTER TABLE engagement_hypotheses ADD COLUMN service TEXT NOT NULL DEFAULT ''"#,
     r#"ALTER TABLE engagement_hypotheses ADD COLUMN check_id TEXT NOT NULL DEFAULT ''"#,
     r#"ALTER TABLE engagement_hypotheses ADD COLUMN check_class TEXT NOT NULL DEFAULT 'safe'"#,

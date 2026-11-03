@@ -55,6 +55,8 @@ pub struct Hypothesis {
     pub created_at: String,
     pub updated_at: String,
     pub port: i64,
+    /// `tcp` or `udp`; host-level hypotheses use `host`.
+    pub proto: String,
     pub service: String,
     pub check_id: String,
     pub check_class: String,
@@ -257,10 +259,10 @@ impl Store {
         let changed = self.db().execute(
             "INSERT OR IGNORE INTO engagement_hypotheses
                (id, engagement_id, host, claim, rationale, confidence, severity,
-                status, fingerprint, check_action, port, service, check_id,
+                status, fingerprint, check_action, port, proto, service, check_id,
                 check_class, check_status, check_result, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                     ?14, ?15, ?16, ?17, ?18)",
+                     ?14, ?15, ?16, ?17, ?18, ?19)",
             rusqlite::params![
                 hypothesis.id,
                 hypothesis.engagement_id,
@@ -273,6 +275,11 @@ impl Store {
                 hypothesis.fingerprint,
                 hypothesis.check_action,
                 hypothesis.port,
+                if hypothesis.proto.is_empty() {
+                    "tcp"
+                } else {
+                    hypothesis.proto.as_str()
+                },
                 hypothesis.service,
                 hypothesis.check_id,
                 hypothesis.check_class,
@@ -315,7 +322,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT id, engagement_id, host, claim, rationale, confidence, severity,
                     status, fingerprint, check_action, created_at, updated_at,
-                    port, service, check_id, check_class, check_status, check_result
+                    port, proto, service, check_id, check_class, check_status, check_result
              FROM engagement_hypotheses WHERE engagement_id=?1
              ORDER BY host, created_at",
         )?;
@@ -334,11 +341,12 @@ impl Store {
                 created_at: read_text(row, 10)?,
                 updated_at: read_text(row, 11)?,
                 port: row.get(12)?,
-                service: read_text(row, 13)?,
-                check_id: read_text(row, 14)?,
-                check_class: read_text(row, 15)?,
-                check_status: read_text(row, 16)?,
-                check_result: read_text(row, 17)?,
+                proto: read_text(row, 13)?,
+                service: read_text(row, 14)?,
+                check_id: read_text(row, 15)?,
+                check_class: read_text(row, 16)?,
+                check_status: read_text(row, 17)?,
+                check_result: read_text(row, 18)?,
             })
         })?;
         let mut out = Vec::new();
@@ -491,6 +499,7 @@ impl Store {
         host: &str,
         fingerprint: &str,
         port: i64,
+        proto: &str,
         service: &str,
         check_id: &str,
         check_class: &str,
@@ -498,11 +507,12 @@ impl Store {
     ) -> Result<()> {
         self.db().execute(
             "UPDATE engagement_hypotheses
-             SET port=?1, service=?2, check_id=?3, check_class=?4, check_action=?5,
-                 updated_at=?6
-             WHERE engagement_id=?7 AND host=?8 AND fingerprint=?9",
+             SET port=?1, proto=?2, service=?3, check_id=?4, check_class=?5, check_action=?6,
+                 updated_at=?7
+             WHERE engagement_id=?8 AND host=?9 AND fingerprint=?10",
             rusqlite::params![
                 port,
+                if proto.is_empty() { "tcp" } else { proto },
                 service,
                 check_id,
                 check_class,
@@ -773,6 +783,7 @@ mod tests {
             created_at: stamp.clone(),
             updated_at: stamp.clone(),
             port: 445,
+            proto: "tcp".into(),
             service: "microsoft-ds".into(),
             check_id: "smb2-security-mode".into(),
             check_class: "safe".into(),

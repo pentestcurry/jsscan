@@ -33,6 +33,7 @@ const MAX_CONTEXT_HOSTS: usize = 256;
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ServiceEvidence {
     pub(crate) port: i32,
+    pub(crate) proto: String,
     pub(crate) state: String,
     pub(crate) service: String,
     pub(crate) product: String,
@@ -317,6 +318,13 @@ fn collect_evidence(store: &Store, engagement: &Engagement) -> Result<Vec<HostEv
                             port: port.port as i32,
                             ..Default::default()
                         });
+                if service.proto.is_empty() {
+                    service.proto = if port.proto.is_empty() {
+                        "tcp".to_string()
+                    } else {
+                        port.proto.clone()
+                    };
+                }
                 if service.state.is_empty() {
                     service.state = port.state.clone();
                 }
@@ -955,6 +963,11 @@ fn host_view(host: &HostEvidence) -> Value {
         "services": open_services(host)
             .map(|service| json!({
                 "port": service.port,
+                "proto": if service.proto.is_empty() {
+                    "tcp".to_string()
+                } else {
+                    service.proto.clone()
+                },
                 "service": service.service,
                 "product": service.product,
                 "version": service.version,
@@ -1252,11 +1265,11 @@ struct PortCoverage {
 /// One row per open service, so the dashboard can show that every port had a
 /// safe check and what the anonymous evidence actually proved.
 fn port_coverage(hosts: &[HostEvidence], hypotheses: &[Hypothesis]) -> Vec<Value> {
-    let mut coverage: BTreeMap<(String, i32), PortCoverage> = BTreeMap::new();
+    let mut coverage: BTreeMap<(String, i32, String), PortCoverage> = BTreeMap::new();
     for host in hosts {
         for service in open_services(host) {
             coverage
-                .entry((host.ip.clone(), service.port))
+                .entry((host.ip.clone(), service.port, "tcp".to_string()))
                 .or_insert_with(|| PortCoverage {
                     service: service.service.clone(),
                     ..PortCoverage::default()
@@ -1267,8 +1280,13 @@ fn port_coverage(hosts: &[HostEvidence], hypotheses: &[Hypothesis]) -> Vec<Value
         if hypothesis.port <= 0 {
             continue;
         }
+        let proto = if hypothesis.proto.is_empty() {
+            "tcp".to_string()
+        } else {
+            hypothesis.proto.clone()
+        };
         let entry = coverage
-            .entry((hypothesis.host.clone(), hypothesis.port as i32))
+            .entry((hypothesis.host.clone(), hypothesis.port as i32, proto.clone()))
             .or_insert_with(|| PortCoverage {
                 service: hypothesis.service.clone(),
                 ..PortCoverage::default()
@@ -1297,7 +1315,7 @@ fn port_coverage(hosts: &[HostEvidence], hypotheses: &[Hypothesis]) -> Vec<Value
     }
     coverage
         .into_iter()
-        .map(|((ip, port), row)| {
+        .map(|((ip, port, proto), row)| {
             let status = if row.confirmed > 0 {
                 "confirmed"
             } else if row.safe_ran > 0 && row.opaque > 0 && row.negative == 0 {
@@ -1310,6 +1328,7 @@ fn port_coverage(hosts: &[HostEvidence], hypotheses: &[Hypothesis]) -> Vec<Value
             json!({
                 "ip": ip,
                 "port": port,
+                "proto": proto,
                 "service": row.service,
                 "safe": row.safe,
                 "safe_ran": row.safe_ran,
@@ -1339,6 +1358,7 @@ fn hypothesis_view(hypothesis: &Hypothesis) -> Value {
         "created_at": hypothesis.created_at,
         "updated_at": hypothesis.updated_at,
         "port": hypothesis.port,
+        "proto": hypothesis.proto,
         "service": hypothesis.service,
         "check_id": hypothesis.check_id,
         "check_class": hypothesis.check_class,
@@ -1448,6 +1468,7 @@ fn analyze_engagement(
                     created_at: stamp.clone(),
                     updated_at: stamp,
                     port: service.port as i64,
+                    proto: "tcp".to_string(),
                     service: service.service.clone(),
                     check_id: if rule.interpreter.is_empty() {
                         rule.legacy_id.clone()
@@ -1464,6 +1485,7 @@ fn analyze_engagement(
                         &host.ip,
                         &fp,
                         service.port as i64,
+                        "tcp",
                         &service.service,
                         if rule.interpreter.is_empty() {
                             &rule.legacy_id
@@ -1526,6 +1548,7 @@ fn analyze_engagement(
                     created_at: stamp.clone(),
                     updated_at: stamp,
                     port: service.port as i64,
+                    proto: "tcp".to_string(),
                     service: service.service.clone(),
                     check_id: generic_id.to_string(),
                     check_class: "safe".to_string(),
@@ -1538,6 +1561,7 @@ fn analyze_engagement(
                         &host.ip,
                         &fp,
                         service.port as i64,
+                        "tcp",
                         &service.service,
                         generic_id,
                         "safe",
@@ -1600,6 +1624,7 @@ fn analyze_engagement(
                     created_at: stamp.clone(),
                     updated_at: stamp,
                     port: service.port as i64,
+                    proto: "tcp".to_string(),
                     service: service.service.clone(),
                     check_id: String::new(),
                     check_class: "version".to_string(),
@@ -1612,6 +1637,7 @@ fn analyze_engagement(
                         &host.ip,
                         &fp,
                         service.port as i64,
+                        "tcp",
                         &service.service,
                         "",
                         "version",
@@ -1676,6 +1702,7 @@ fn analyze_engagement(
                 created_at: stamp.clone(),
                 updated_at: stamp,
                 port: 0,
+                proto: "host".to_string(),
                 service: String::new(),
                 check_id: String::new(),
                 check_class: "none".to_string(),
@@ -1688,6 +1715,7 @@ fn analyze_engagement(
                     &host.ip,
                     &fp,
                     0,
+                    "host",
                     "",
                     "",
                     "none",
@@ -3909,6 +3937,7 @@ fn add_deep_hypotheses(
             created_at: stamp.clone(),
             updated_at: stamp,
             port,
+            proto: proto.to_string(),
             service: service_label.clone(),
             check_id: check_id.to_string(),
             check_class: "safe".to_string(),
@@ -3924,6 +3953,7 @@ fn add_deep_hypotheses(
                 host,
                 &fp,
                 port,
+                proto,
                 &service_label,
                 check_id,
                 "safe",
@@ -3967,6 +3997,7 @@ fn seed_deep_discovery(
         created_at: stamp.clone(),
         updated_at: stamp,
         port: 0,
+        proto: "host".to_string(),
         service: "host".to_string(),
         check_id: "deep-discovery".to_string(),
         check_class: "safe".to_string(),
@@ -3982,6 +4013,7 @@ fn seed_deep_discovery(
             host,
             &fp,
             0,
+            "host",
             "host",
             "deep-discovery",
             "safe",
@@ -4034,6 +4066,7 @@ fn add_dynamic_hypotheses(
             created_at: stamp.clone(),
             updated_at: stamp,
             port,
+            proto: "tcp".to_string(),
             service: "dynamic-rpc".to_string(),
             check_id: "dynamic-service".to_string(),
             check_class: "safe".to_string(),
@@ -4049,6 +4082,7 @@ fn add_dynamic_hypotheses(
                 host,
                 &fp,
                 port,
+                "tcp",
                 "dynamic-rpc",
                 "dynamic-service",
                 "safe",
@@ -4743,13 +4777,14 @@ pub fn report(store: Option<&Store>, id: &str, request: &Request) -> Response {
     }
 
         md.push_str("\n## Per-port coverage\n\n");
-        md.push_str("| Host | Port | Service | Safe | Ran | Confirmed | Negative | Opaque | Manual | Status |\n");
-        md.push_str("|---|---:|---|---:|---:|---:|---:|---:|---:|---|\n");
+        md.push_str("| Host | Port | Proto | Service | Safe | Ran | Confirmed | Negative | Opaque | Manual | Status |\n");
+        md.push_str("|---|---:|---|---|---:|---:|---:|---:|---:|---:|---|\n");
         for row in &coverage {
             md.push_str(&format!(
-                "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
                 row["ip"].as_str().unwrap_or(""),
                 row["port"].as_i64().unwrap_or(0),
+                row["proto"].as_str().unwrap_or("tcp"),
                 row["service"].as_str().unwrap_or(""),
                 row["safe"].as_u64().unwrap_or(0),
                 row["safe_ran"].as_u64().unwrap_or(0),
@@ -5052,6 +5087,7 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
             port,
+            proto: "tcp".to_string(),
             service: "http".to_string(),
             check_id: "check".to_string(),
             check_class: "safe".to_string(),

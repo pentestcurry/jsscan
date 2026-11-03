@@ -1314,6 +1314,7 @@
       return `<tr>
         <td class="mono">${esc(row.ip)}</td>
         <td>${esc(String(row.port))}</td>
+        <td>${esc(row.proto || "tcp")}</td>
         <td>${esc(row.service || "—")}</td>
         <td>${esc(String(row.safe))}</td>
         <td>${esc(String(row.safe_ran))}</td>
@@ -1595,8 +1596,8 @@
           <h3 class="netvapt-sub">Per-port coverage</h3>
           <p class="muted">Every open port gets a safe check. <strong>Opaque</strong> means the service exists but the anonymous probe could not obtain evidence; <strong>untested</strong> means no safe check exists yet.</p>
           <table class="table netvapt-table">
-            <thead><tr><th>Host</th><th>Port</th><th>Service</th><th>Safe</th><th>Ran</th><th>Confirmed</th><th>Opaque</th><th>Manual</th><th>Status</th></tr></thead>
-            <tbody>${coverageRows || `<tr><td colspan="9" class="muted">No open services.</td></tr>`}</tbody>
+            <thead><tr><th>Host</th><th>Port</th><th>Proto</th><th>Service</th><th>Safe</th><th>Ran</th><th>Confirmed</th><th>Opaque</th><th>Manual</th><th>Status</th></tr></thead>
+            <tbody>${coverageRows || `<tr><td colspan="10" class="muted">No open services.</td></tr>`}</tbody>
           </table>
         </div>
 

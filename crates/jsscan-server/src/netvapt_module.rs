@@ -85,6 +85,7 @@ pub fn get_run(store: Option<&Store>, id: &str) -> Response {
                     .map(|port| {
                         json!({
                             "port": port.port,
+                            "proto": port.proto,
                             "state": port.state,
                             "service": port.service,
                             "product": port.product,
@@ -816,17 +817,24 @@ fn add_host_port(
     result: &mut jsscan_netvapt::ScanResult,
     ip: &str,
     port: i32,
+    proto: &str,
     state: &str,
     engine: &str,
 ) {
+    let proto = if proto.eq_ignore_ascii_case("udp") {
+        "udp"
+    } else {
+        "tcp"
+    };
     let index = add_host(result, ip, engine);
     if !result.hosts[index]
         .ports
         .iter()
-        .any(|known| known.port == port)
+        .any(|known| known.port == port && known.proto == proto)
     {
         result.hosts[index].ports.push(jsscan_netvapt::Port {
             port,
+            proto: proto.to_string(),
             state: state.to_string(),
             ..Default::default()
         });
@@ -876,7 +884,14 @@ fn parse_nmap(text: &str) -> jsscan_netvapt::ScanResult {
                 if !matches!(fields[1], "open" | "closed") {
                     continue;
                 }
-                add_host_port(&mut result, ip, port, fields[1], "nmap");
+                add_host_port(
+                    &mut result,
+                    ip,
+                    port,
+                    fields.get(2).copied().unwrap_or("tcp"),
+                    fields[1],
+                    "nmap",
+                );
             }
         }
         if line.contains("Ignored State: closed") {
@@ -903,7 +918,7 @@ fn parse_rustscan(text: &str) -> jsscan_netvapt::ScanResult {
                 continue;
             };
             if port > 0 {
-                add_host_port(&mut result, ip, port, "open", "rustscan");
+                add_host_port(&mut result, ip, port, "tcp", "open", "rustscan");
             }
         }
     }
@@ -937,7 +952,11 @@ fn parse_naabu(text: &str) -> jsscan_netvapt::ScanResult {
         if port <= 0 {
             continue;
         }
-        add_host_port(&mut result, ip, port, "open", "naabu");
+        let proto = row["protocol"]
+            .as_str()
+            .or_else(|| row["proto"].as_str())
+            .unwrap_or("tcp");
+        add_host_port(&mut result, ip, port, proto, "open", "naabu");
     }
     finish_result(result)
 }
@@ -1500,6 +1519,7 @@ fn run_probe(
                         run_id: run_id.to_string(),
                         ip: host.ip.clone(),
                         port: port.port as i64,
+                        proto: port.proto.clone(),
                         state: port.state.clone(),
                         service: port.service.clone(),
                         product: port.product.clone(),

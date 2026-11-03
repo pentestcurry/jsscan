@@ -30,6 +30,10 @@ pub const ERR_PERMISSION: &str =
     "netvapt: the probe helper needs raw-socket permission — see scripts/build-netprobe.sh";
 pub const ERR_NOT_PRIVATE: &str = "netvapt: target must be a private RFC1918 IPv4 network";
 
+fn default_proto() -> String {
+    "tcp".to_string()
+}
+
 /// One discovered device, merged from every event that mentioned it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Host {
@@ -49,6 +53,9 @@ pub struct Host {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Port {
     pub port: i32,
+    /// `tcp` or `udp`.
+    #[serde(default = "default_proto")]
+    pub proto: String,
     pub state: String,
     /// Canonical service name from the version pass (`nginx`, `microsoft-ds`).
     #[serde(default)]
@@ -157,6 +164,9 @@ struct Event {
     ttl: i32,
     #[serde(default)]
     port: i32,
+    /// Absent on older helpers and on TCP-only probes.
+    #[serde(default)]
+    proto: String,
     #[serde(default)]
     state: String,
     /// Application identification emitted by the app-probe phase. Older helpers
@@ -252,7 +262,16 @@ pub fn decode_events(reader: impl BufRead) -> Result<ScanResult, DecodeError> {
                 if event.ttl > 0 && host.ttl == 0 {
                     host.ttl = event.ttl;
                 }
-                if let Some(known) = host.ports.iter_mut().find(|known| known.port == event.port) {
+                let proto = if event.proto.is_empty() {
+                    "tcp".to_string()
+                } else {
+                    event.proto.to_ascii_lowercase()
+                };
+                if let Some(known) = host
+                    .ports
+                    .iter_mut()
+                    .find(|known| known.port == event.port && known.proto == proto)
+                {
                     // A second event for the same port carries the application
                     // identification; the original SYN answer keeps the state.
                     if !event.service.is_empty() {
@@ -273,6 +292,7 @@ pub fn decode_events(reader: impl BufRead) -> Result<ScanResult, DecodeError> {
                 } else {
                     host.ports.push(Port {
                         port: event.port,
+                        proto,
                         state: event.state,
                         service: event.service,
                         product: event.product,
@@ -697,6 +717,22 @@ mod tests {
         assert_eq!(port.extrainfo, "HTTP/1.1 200 OK");
         assert_eq!(port.method, "app-probe");
         assert_eq!(port.state, "open", "the SYN answer keeps the state");
+    }
+
+    #[test]
+    fn tcp_and_udp_on_the_same_port_stay_distinct() {
+        let input = concat!(
+            r#"{"v":1,"event":"port","ip":"192.168.1.10","port":53,"state":"open","ttl":64}"#,
+            "\n",
+            r#"{"v":1,"event":"port","ip":"192.168.1.10","port":53,"proto":"udp","state":"open","ttl":64}"#,
+            "\n",
+            r#"{"v":1,"event":"done","packets_sent":2,"duration_ms":10}"#,
+            "\n"
+        );
+        let result = decode(input).expect("decode");
+        assert_eq!(result.ports, 2, "protocol is part of the endpoint");
+        assert_eq!(result.hosts[0].ports[0].proto, "tcp");
+        assert_eq!(result.hosts[0].ports[1].proto, "udp");
     }
 
     #[test]

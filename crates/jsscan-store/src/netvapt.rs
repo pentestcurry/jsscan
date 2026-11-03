@@ -91,6 +91,8 @@ pub struct NetPort {
     pub run_id: String,
     pub ip: String,
     pub port: i64,
+    /// `tcp` or `udp`; older rows migrate to `tcp`.
+    pub proto: String,
     pub state: String,
     /// Canonical service name from the version pass (`nginx`, `microsoft-ds`).
     pub service: String,
@@ -311,10 +313,11 @@ impl Store {
         let conn = self.db();
         conn.execute(
             "INSERT INTO net_ports
-               (run_id, ip, port, state, service, product, version, extrainfo, cpe,
+               (run_id, ip, port, proto, state, service, product, version, extrainfo, cpe,
                 tunnel, method, tls_subject, tls_issuer, tls_not_after)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(run_id, ip, port) DO UPDATE SET
+               proto=excluded.proto,
                state=excluded.state, service=excluded.service,
                product=excluded.product, version=excluded.version,
                extrainfo=excluded.extrainfo, cpe=excluded.cpe,
@@ -325,6 +328,7 @@ impl Store {
                 port.run_id,
                 port.ip,
                 port.port,
+                if port.proto.is_empty() { "tcp" } else { port.proto.as_str() },
                 port.state,
                 port.service,
                 port.product,
@@ -374,7 +378,7 @@ impl Store {
     pub fn net_ports(&self, run_id: &str) -> Result<Vec<NetPort>> {
         let conn = self.read_db();
         let mut stmt = conn.prepare(
-            "SELECT run_id, ip, port, state, service, product, version, extrainfo, cpe,
+            "SELECT run_id, ip, port, proto, state, service, product, version, extrainfo, cpe,
                     tunnel, method, tls_subject, tls_issuer, tls_not_after
              FROM net_ports WHERE run_id=?1 ORDER BY ip, port",
         )?;
@@ -383,17 +387,18 @@ impl Store {
                 run_id: read_text(row, 0)?,
                 ip: read_text(row, 1)?,
                 port: row.get(2)?,
-                state: read_text(row, 3)?,
-                service: read_text(row, 4)?,
-                product: read_text(row, 5)?,
-                version: read_text(row, 6)?,
-                extrainfo: read_text(row, 7)?,
-                cpe: read_text(row, 8)?,
-                tunnel: read_text(row, 9)?,
-                method: read_text(row, 10)?,
-                tls_subject: read_text(row, 11)?,
-                tls_issuer: read_text(row, 12)?,
-                tls_not_after: read_text(row, 13)?,
+                proto: read_text(row, 3)?,
+                state: read_text(row, 4)?,
+                service: read_text(row, 5)?,
+                product: read_text(row, 6)?,
+                version: read_text(row, 7)?,
+                extrainfo: read_text(row, 8)?,
+                cpe: read_text(row, 9)?,
+                tunnel: read_text(row, 10)?,
+                method: read_text(row, 11)?,
+                tls_subject: read_text(row, 12)?,
+                tls_issuer: read_text(row, 13)?,
+                tls_not_after: read_text(row, 14)?,
             })
         })?;
 
@@ -532,6 +537,7 @@ mod tests {
         let ports = store.net_ports("r1").expect("ports");
         assert_eq!(ports.len(), 1);
         assert_eq!(ports[0].port, 443);
+        assert_eq!(ports[0].proto, "tcp");
         assert_eq!(ports[0].service, "nginx 1.24");
     }
 
