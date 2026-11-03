@@ -3705,6 +3705,48 @@ pub fn run_check(store: Option<&Store>, engagement_id: &str, hypothesis_id: &str
         Ok(result) => result,
         Err(error) => {
             let finished_at = now_rfc3339_nano();
+            if error.to_ascii_lowercase().contains("timed out") {
+                let result = json!({
+                    "verdict": "inconclusive",
+                    "title": String::new(),
+                    "summary": "The check timed out before returning evidence; treat the endpoint as opaque, not clean.",
+                    "severity": "info",
+                    "evidence": error,
+                    "remediation": String::new(),
+                    "details": Value::Null,
+                });
+                let result_text = result.to_string();
+                let check = EngagementCheck {
+                    id: new_id("chk"),
+                    engagement_id: engagement_id.to_string(),
+                    hypothesis_id: hypothesis.id.clone(),
+                    host: hypothesis.host.clone(),
+                    action: hypothesis.check_id.clone(),
+                    class: "safe".to_string(),
+                    status: "done".to_string(),
+                    command: hypothesis.check_action.clone(),
+                    output: String::new(),
+                    parsed: result_text.clone(),
+                    error: error.clone(),
+                    started_at,
+                    finished_at,
+                };
+                let _ = store.add_engagement_check(&check);
+                let _ = store.set_hypothesis_check(&hypothesis.id, "done", &result_text);
+                let _ = store.set_hypothesis_status(&hypothesis.id, "proposed");
+                let refreshed = store
+                    .hypotheses(engagement_id)
+                    .ok()
+                    .and_then(|rows| rows.into_iter().find(|row| row.id == hypothesis.id));
+                return Response::json(
+                    200,
+                    json!({
+                        "check": check_view(&check),
+                        "finding": Value::Null,
+                        "hypothesis": refreshed.as_ref().map(hypothesis_view),
+                    }),
+                );
+            }
             let parsed = json!({ "error": error }).to_string();
             let check = EngagementCheck {
                 id: new_id("chk"),

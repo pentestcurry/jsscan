@@ -5779,4 +5779,12 @@ shows `safe=2`, `safe_ran=2`, `opaque=1` for 67, 123, 500, 1900, 4500 and 5353; 
 clean. The remaining `deep-vuln` row for 22551 timed out and is recorded as opaque with the
 timeout as evidence. No new vulnerability was fabricated.
 
+### 3.197 Timeouts are inconclusive, not errors (2026-11-03)
+
+A safe check whose command exceeds its budget now records `check_status=done` with verdict
+`inconclusive`, the timeout as evidence and the hypothesis left proposed, instead of returning
+HTTP 502 and `check_status=error`. This makes the desired state explicit: no response is
+opaque, not a failed tool and not clean. Live retest: 22551 moved from `error` to `done` /
+`inconclusive`; assess reports `failed=0`.
+
 

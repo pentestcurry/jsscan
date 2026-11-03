@@ -115,7 +115,8 @@ the live table shows six UDP rows and fourteen TCP rows. Unnamed deep TCP ports 
 safe NSE baseline (`deep-vuln`), and deep-derived checks are exempt from the host-service
 false-positive lookup; 57621, 5040 and 58651 ran, 22551 timed out and is recorded opaque.
 The six `open|filtered` UDP ports now each have `udp-vuln` recorded as opaque; no UDP port is
-called clean.
+called clean. Command timeouts are now recorded as `done` / `inconclusive` with the timeout as
+evidence, so a silent service is opaque rather than an execution error.
 
 ---
 
