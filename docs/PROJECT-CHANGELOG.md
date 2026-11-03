@@ -5826,4 +5826,14 @@ summary and the next action ("Owner confirmation or a credentialed probe") along
 endpoint, service, safe-check count and unresolved state. Live: 3 unidentified services, 4
 actionable findings, 23 observations.
 
+### 3.202 Generic follow-up seeder: HTTP headers (2026-11-03)
+
+The engine now converts a completed check's `details.service_hint` into a follow-up hypothesis
+instead of relying on the single rpcdump → dynamic-service path. The first generic consumer is
+`http-headers`, which inspects the common security headers. Live: `unidentified-probe` named
+`58651` Spotify, which unlocked `http-headers`; the response was missing Strict-Transport-Security,
+Content-Security-Policy, X-Frame-Options, X-Content-Type-Options and Referrer-Policy, producing
+a low finding. Counts: 5 actionable findings, 23 observations, 3 unidentified services. The
+seeder also accepts an explicit `details.followups` array for future method-specific chains.
+
 

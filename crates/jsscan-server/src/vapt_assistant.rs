@@ -1239,6 +1239,7 @@ fn false_positive_reason(hypothesis: &Hypothesis, hosts: &[HostEvidence]) -> Opt
                 | "udp-service"
                 | "udp-vuln"
                 | "unidentified-probe"
+                | "http-headers"
                 | "dynamic-service"
         )
     {
@@ -3196,6 +3197,38 @@ fn interpret(check_id: &str, _port: i32, output: &str) -> CheckOutcome {
                 unclear(output)
             }
         }
+        "http-headers" => {
+            let relevant = output.rsplit("Nmap scan report").next().unwrap_or(output);
+            if !lower.contains("http/") {
+                let mut outcome = unclear(relevant);
+                outcome.summary =
+                    "No HTTP response was available to inspect security headers.".to_string();
+                outcome
+            } else {
+                let missing: Vec<&str> = [
+                    ("Strict-Transport-Security", "strict-transport-security"),
+                    ("Content-Security-Policy", "content-security-policy"),
+                    ("X-Frame-Options", "x-frame-options"),
+                    ("X-Content-Type-Options", "x-content-type-options"),
+                    ("Referrer-Policy", "referrer-policy"),
+                ]
+                .iter()
+                .filter(|(_, header)| !lower.contains(header))
+                .map(|(name, _)| *name)
+                .collect();
+                if missing.is_empty() {
+                    negative(relevant, "The HTTP response carried the common security headers.")
+                } else {
+                    positive(
+                        "http-headers",
+                        "HTTP security headers missing",
+                        &format!("Missing header(s): {}.", missing.join(", ")),
+                        "low",
+                        relevant,
+                    )
+                }
+            }
+        }
         "unidentified-probe" => {
             let relevant = output.rsplit("Nmap scan report").next().unwrap_or(output);
             let identified = lower.contains("http/")
@@ -3668,6 +3701,7 @@ fn run_action(check_id: &str, host: &str, port: i32) -> Result<(String, String),
         "service-exposed" => nmap_safe(host, port),
         "deep-vuln" => nmap_safe(host, port),
         "unidentified-probe" => unidentified_probe(host, port),
+        "http-headers" => http_get(host, port, "http", "/"),
         "udp-vuln" => udp_safe(host, port),
         "service-connect" => tcp_probe(host, port, None),
         "dynamic-service" => nmap_version(host, port),
@@ -4470,6 +4504,110 @@ fn add_deep_hypotheses(
     Ok(())
 }
 
+fn add_followup_hypotheses(
+    store: &Store,
+    engagement: &Engagement,
+    host: &str,
+    port: i64,
+    details: &Value,
+) -> Result<(), String> {
+    let existing = store
+        .hypotheses(&engagement.id)
+        .map_err(|error| error.to_string())?;
+    let mut followups: Vec<(String, i64, String, String, String)> = Vec::new();
+    if let Some(service_hint) = details["service_hint"].as_str() {
+        if matches!(service_hint, "http" | "spotify") && port > 0 {
+            followups.push((
+                "http-headers".to_string(),
+                port,
+                "tcp".to_string(),
+                service_hint.to_string(),
+                format!("curl -sS -D - -o - http://{host}:{port}/"),
+            ));
+        }
+    }
+    if let Some(items) = details["followups"].as_array() {
+        for item in items {
+            let Some(check_id) = item["check_id"].as_str() else {
+                continue;
+            };
+            let Some(port) = item["port"].as_u64() else {
+                continue;
+            };
+            if !(1..=65535).contains(&port) {
+                continue;
+            }
+            let service = item["service"].as_str().unwrap_or("").to_string();
+            let proto = item["proto"].as_str().unwrap_or("tcp").to_string();
+            let action = item["action"].as_str().unwrap_or("").to_string();
+            followups.push((check_id.to_string(), port as i64, proto, service, action));
+        }
+    }
+    for (check_id, port, proto, service, action) in followups {
+        if existing.iter().any(|row| {
+            row.host == host && row.port == port && row.check_id == check_id
+        }) {
+            continue;
+        }
+        let action = if action.is_empty() {
+            match check_id.as_str() {
+                "http-headers" => format!("curl -sS -D - -o - http://{host}:{port}/"),
+                _ => String::new(),
+            }
+        } else {
+            action
+        };
+        if action.is_empty() {
+            continue;
+        }
+        let service_label = if service.is_empty() {
+            "unknown".to_string()
+        } else {
+            service
+        };
+        let fp = fingerprint(port as i32, &check_id, &service_label, "");
+        let stamp = now_rfc3339_nano();
+        let hypothesis = Hypothesis {
+            id: new_id("hyp"),
+            engagement_id: engagement.id.clone(),
+            host: host.to_string(),
+            claim: format!("{check_id} follow-up on {host}:{port}"),
+            rationale: "A completed check produced enough protocol context to unlock this follow-up.".to_string(),
+            confidence: "medium".to_string(),
+            severity: "low".to_string(),
+            status: "proposed".to_string(),
+            fingerprint: fp.clone(),
+            check_action: action.clone(),
+            created_at: stamp.clone(),
+            updated_at: stamp,
+            port,
+            proto: proto.clone(),
+            service: service_label.clone(),
+            check_id: check_id.clone(),
+            check_class: "safe".to_string(),
+            check_status: "none".to_string(),
+            check_result: String::new(),
+        };
+        store
+            .add_hypothesis(&hypothesis)
+            .map_err(|error| error.to_string())?;
+        store
+            .refresh_hypothesis_meta(
+                &engagement.id,
+                host,
+                &fp,
+                port,
+                &proto,
+                &service_label,
+                &check_id,
+                "safe",
+                &action,
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 fn seed_deep_discovery(
     store: &Store,
     engagement: &Engagement,
@@ -4770,7 +4908,21 @@ pub fn assess(store: Option<&Store>, engagement_id: &str, deep: bool) -> Respons
         }
     }
     for hypothesis in &hypotheses {
-        if hypothesis.check_id == "deep-discovery" && hypothesis.check_status == "done" {
+        if hypothesis.check_status != "done" {
+            continue;
+        }
+        if let Ok(result) = serde_json::from_str::<Value>(&hypothesis.check_result) {
+            if let Some(details) = result.get("details") {
+                let _ = add_followup_hypotheses(
+                    store,
+                    &engagement,
+                    &hypothesis.host,
+                    hypothesis.port,
+                    details,
+                );
+            }
+        }
+        if hypothesis.check_id == "deep-discovery" {
             if let Ok(result) = serde_json::from_str::<Value>(&hypothesis.check_result) {
                 if let Some(details) = result.get("details") {
                     let _ = add_deep_hypotheses(store, &engagement, &hypothesis.host, details);
@@ -4816,6 +4968,7 @@ pub fn assess(store: Option<&Store>, engagement_id: &str, deep: bool) -> Respons
             let id = hypothesis.id.clone();
             let check_id = hypothesis.check_id.clone();
             let host = hypothesis.host.clone();
+            let port = hypothesis.port;
             let response = run_check(Some(store), engagement_id, &id);
             budget -= 1;
             if response.status != 200 {
@@ -4845,6 +4998,14 @@ pub fn assess(store: Option<&Store>, engagement_id: &str, deep: bool) -> Respons
                     if let Some(details) = result.get("details") {
                         let _ = add_deep_hypotheses(store, &engagement, &host, details);
                     }
+                }
+            }
+            if let Some(result) = parsed["hypothesis"]["check_result"]
+                .as_str()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+            {
+                if let Some(details) = result.get("details") {
+                    let _ = add_followup_hypotheses(store, &engagement, &host, port, details);
                 }
             }
         }

@@ -123,7 +123,9 @@ Finding rows now persist `kind`, port/proto/service, check id, confidence and su
 UI and all three report modes use the same 4-finding / 22-observation split. Unnamed TCP ports
 get a read-only banner/HTTP/HTTPS/TLS probe; `58651` is now identified as `spotify`, leaving
 `5040`, `22551` and `57621` unresolved. The unresolved table now shows the last probe result
-and the next action (owner confirmation or a credentialed probe).
+and the next action (owner confirmation or a credentialed probe). A completed check's
+`service_hint` now seeds its own follow-up: the Spotify identification unlocked `http-headers`,
+which found five missing security headers (low) on `58651`.
 
 ---
 
