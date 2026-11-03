@@ -122,7 +122,8 @@ services as unresolved; raw evidence is collapsed and each finding shows its end
 Finding rows now persist `kind`, port/proto/service, check id, confidence and summary; the API,
 UI and all three report modes use the same 4-finding / 22-observation split. Unnamed TCP ports
 get a read-only banner/HTTP/HTTPS/TLS probe; `58651` is now identified as `spotify`, leaving
-`5040`, `22551` and `57621` unresolved.
+`5040`, `22551` and `57621` unresolved. The unresolved table now shows the last probe result
+and the next action (owner confirmation or a credentialed probe).
 
 ---
 

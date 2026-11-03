@@ -5818,4 +5818,12 @@ unidentified list dropped from four to three (`5040`, `22551`, `57621`). The pro
 for ports that already have a `dynamic-service` row, avoiding seven redundant checks on the
 RPC range.
 
+### 3.201 Unresolved services show the probe and next action (2026-11-03)
+
+Version-all plus HTTP/TLS did not name `5040`, `22551` or `57621`: they reset, time out, or
+return an empty HTTP reply. The Findings tab's unidentified table now shows the last probe
+summary and the next action ("Owner confirmation or a credentialed probe") alongside the
+endpoint, service, safe-check count and unresolved state. Live: 3 unidentified services, 4
+actionable findings, 23 observations.
+
 

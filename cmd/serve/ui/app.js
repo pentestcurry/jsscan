@@ -1283,6 +1283,14 @@
     const unidentified = portCoverage.filter((row) =>
       /^(tcp|udp)\/unknown$/.test(String(row.service || "")) || !row.service,
     );
+    const probeByEndpoint = new Map();
+    for (const hypothesis of hypotheses) {
+      if (hypothesis.check_id !== "unidentified-probe" || !hypothesis.port) continue;
+      let parsed = {};
+      try { parsed = JSON.parse(hypothesis.check_result || "{}") || {}; } catch { parsed = {}; }
+      const key = `${hypothesis.host}:${hypothesis.port}/${hypothesis.proto || "tcp"}`;
+      probeByEndpoint.set(key, parsed);
+    }
     const assessmentRows = hosts.map((host) => {
       const hostHypotheses = hypotheses.filter((hypothesis) => hypothesis.host === host.ip);
       const high = hostHypotheses.filter((hypothesis) => hypothesis.severity === "critical" || hypothesis.severity === "high").length;
@@ -1539,12 +1547,22 @@
       </details>`;
     }).join("");
 
-    const unidentifiedRows = unidentified.map((row) => `<tr>
-      <td class="mono">${esc(row.ip)}:${esc(String(row.port))}/${esc(row.proto || "tcp")}</td>
-      <td>${esc(row.service || "unknown")}</td>
-      <td>${esc(String(row.safe_ran))}/${esc(String(row.safe))}</td>
-      <td><span class="badge warn">unresolved — not clean</span></td>
-    </tr>`).join("");
+    const unidentifiedRows = unidentified.map((row) => {
+      const endpoint = `${row.ip}:${row.port}/${row.proto || "tcp"}`;
+      const probe = probeByEndpoint.get(endpoint) || {};
+      const lastProbe = probe.summary || (row.safe_ran ? "Probe completed without a protocol response." : "Not probed yet.");
+      const nextAction = probe.verdict === "confirmed"
+        ? "Review the identified protocol."
+        : "Owner confirmation or a credentialed probe.";
+      return `<tr>
+        <td class="mono">${esc(endpoint)}</td>
+        <td>${esc(row.service || "unknown")}</td>
+        <td>${esc(String(row.safe_ran))}/${esc(String(row.safe))}</td>
+        <td>${esc(lastProbe)}</td>
+        <td>${esc(nextAction)}</td>
+        <td><span class="badge warn">unresolved — not clean</span></td>
+      </tr>`;
+    }).join("");
     const checkRows = checks.map((check) => `<tr>
       <td class="muted">${esc(fmtTime(check.started_at))}</td>
       <td><code>${esc(check.action)}</code></td>
@@ -1653,8 +1671,8 @@
           <h3 class="netvapt-sub">Unidentified services (${unidentified.length})</h3>
           <p class="muted">These ports answered but no service name is proven. They are unresolved, not clean.</p>
           <table class="table netvapt-table">
-            <thead><tr><th>Endpoint</th><th>Service</th><th>Safe checks</th><th>State</th></tr></thead>
-            <tbody>${unidentifiedRows || `<tr><td colspan="4" class="muted">Every discovered service has a name.</td></tr>`}</tbody>
+            <thead><tr><th>Endpoint</th><th>Service</th><th>Safe checks</th><th>Last probe</th><th>Next</th><th>State</th></tr></thead>
+            <tbody>${unidentifiedRows || `<tr><td colspan="6" class="muted">Every discovered service has a name.</td></tr>`}</tbody>
           </table>
         </div>
 
