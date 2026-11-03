@@ -5675,4 +5675,20 @@ were created by the first pass and resolved after the parser was restricted to r
 rows. The assess pass also dismissed 15 stale/unsupported hypotheses in the same engagement.
 138 server tests pass; clippy is clean.
 
+### 3.188 Anonymous MSRPC endpoint dump and per-port coverage (2026-11-03)
+
+`netvapt.135.msrpc-exposed` now uses `impacket-rpcdump` instead of the silent nmap
+`msrpc-enum` script. The `msrpc-rpcdump` interpreter counts endpoint UUIDs, extracts the host
+name from `ncacn_np:\\HOST[...]`, and detects coercion-relevant interface names
+(`spoolss`, `efsrpc`, `fsrvp`, `ms-rprn`). A live run against `192.168.1.3:135` returned 274
+UUIDs, host name `DAITO`, and coercion-relevant interfaces, creating a high finding. Port 912
+was added to the VMware rule.
+
+The engagement response now includes `port_coverage`: one row per open service with
+`safe`, `safe_ran`, `confirmed`, `negative`, `opaque`, `manual`, `version`, `state_changing`
+and a status of `confirmed`, `tested`, `opaque` or `untested`. The Assessment tab renders it,
+so every port shows what the anonymous probes proved instead of being silently untested.
+Live status: 135 confirmed, 445 confirmed, 902 opaque, 912 opaque. Open findings are
+anonymous SMB session and coercion-relevant MSRPC interfaces, both high.
+
 

@@ -67,7 +67,7 @@ The UI exposes this as **Assess automatically** on the engagement page. The acti
 replace the engagement authorization check.
 
 **SMB read-only batch.** Thirteen discovery/configuration rows for port 445 are now
-implemented (the netvapt pack has **37 runnable rows**, up from 24) with the `smb-readonly`
+implemented (the netvapt pack has **38 runnable rows**, up from 24) with the `smb-readonly`
 interpreter and the `smb-evidence` tool. One run collects `smb-protocols`,
 `smb2-security-mode`, `smb2-capabilities`, `smb2-time`, `smb-enum-shares`,
 `smb-os-discovery`, `smb-security-mode`, an anonymous `smbclient -L`, and an anonymous
@@ -80,6 +80,12 @@ signing; the nmap script returned no output). Three parser false positives — a
 anonymous share enumeration and share remarks — were created by the first pass and resolved
 after the share-row parser fix. The false-positive gate dismissed 15 rows in the same
 engagement.
+
+**MSRPC black-box check.** Port 135 now uses anonymous `impacket-rpcdump`; the live run
+returned **274 endpoint UUIDs**, host name **DAITO**, and coercion-relevant interfaces,
+producing a high finding. 912 joins the VMware check. The engagement now reports per-port
+coverage: **135 confirmed, 445 confirmed, 902 opaque, 912 opaque** — “opaque” means the
+service exists but the anonymous probe could not obtain evidence; it is not a clean result.
 
 ---
 
