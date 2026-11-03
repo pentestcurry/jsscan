@@ -132,6 +132,9 @@ The knowledge routes are registered and report `valid: true`, now 46 runnable af
 `ntp-info` and `snmp-public`. The NTP probe on `123/udp` timed out and is recorded opaque;
 SNMP is not open on this host. Unresolved ports show unconfirmed common-use hints (5040
 WDS/CDPSvc, 57621 Spotify Connect, 22551 dynamic RPC) without turning them into findings.
+Deep scans now reconcile absent ports only when the new result is non-empty; a timed-out scan
+does not erase evidence. Current caveat: `192.168.1.3` now filters all 14 TCP ports in a direct
+scan, and the full deep scan times out, so the existing coverage is stale rather than resolved.
 
 ---
 

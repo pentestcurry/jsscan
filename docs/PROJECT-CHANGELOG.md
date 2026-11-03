@@ -5868,4 +5868,16 @@ unresolved table now shows an explicitly unconfirmed common-use hint: `5040` Win
 Services/CDPSvc, `57621` Spotify Connect, `22551` dynamic RPC range. These are hints for the
 operator, not findings; the endpoints remain unresolved and not clean.
 
+### 3.207 Deep-result reconciliation and a target-state change (2026-11-03)
+
+Deep-derived hypotheses were exempt from the host-service gate, so a port that disappeared
+could stay "confirmed" forever. A new deep result now reconciles deep-only hypotheses against
+its non-empty `open_ports` set: absent ports are dismissed and their findings resolved. A
+timed-out or empty deep scan is explicitly ignored so a failed scan cannot erase evidence.
+
+Live state changed during this pass: all 14 previously open TCP ports on `192.168.1.3` now
+return `filtered` in a direct `-sT` scan, and the full deep scan times out at 300s. The stale
+coverage/findings were **not** silently marked resolved; the next step is a stale-state marker
+plus a targeted freshness scan, so "target unreachable" is distinct from "vulnerability fixed".
+
 

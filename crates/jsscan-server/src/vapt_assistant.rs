@@ -1293,7 +1293,7 @@ fn port_coverage(hosts: &[HostEvidence], hypotheses: &[Hypothesis]) -> Vec<Value
         }
     }
     for hypothesis in hypotheses {
-        if hypothesis.port <= 0 {
+        if hypothesis.port <= 0 || hypothesis.status == "dismissed" {
             continue;
         }
         let proto = if hypothesis.proto.is_empty() {
@@ -4828,13 +4828,70 @@ fn add_followup_hypotheses(
                 host,
                 &fp,
                 port,
-                &proto,
+                "tcp",
                 &service_label,
-                &check_id,
+                "unidentified-probe",
                 "safe",
                 &action,
             )
             .map_err(|error| error.to_string())?;
+    }
+    reconcile_deep_hypotheses(store, engagement, host, details)?;
+    Ok(())
+}
+
+fn reconcile_deep_hypotheses(
+    store: &Store,
+    engagement: &Engagement,
+    host: &str,
+    details: &Value,
+) -> Result<(), String> {
+    let Some(ports) = details["open_ports"].as_array() else {
+        return Ok(());
+    };
+    if ports.is_empty() {
+        return Ok(());
+    }
+    let current: BTreeSet<(i64, String)> = ports
+        .iter()
+        .filter_map(|value| {
+            let port = value["port"].as_u64()? as i64;
+            let proto = value["proto"].as_str().unwrap_or("tcp").to_string();
+            Some((port, proto))
+        })
+        .collect();
+    let rows = store
+        .hypotheses(&engagement.id)
+        .map_err(|error| error.to_string())?;
+    for row in rows {
+        if row.host != host || row.port <= 0 || row.status == "dismissed" {
+            continue;
+        }
+        if !matches!(
+            row.check_id.as_str(),
+            "deep-service"
+                | "deep-vuln"
+                | "udp-service"
+                | "udp-vuln"
+                | "unidentified-probe"
+                | "ntp-info"
+                | "snmp-info"
+        ) {
+            continue;
+        }
+        let proto = if row.proto.is_empty() {
+            "tcp".to_string()
+        } else {
+            row.proto.clone()
+        };
+        if !current.contains(&(row.port, proto)) {
+            let _ = store.set_hypothesis_status(&row.id, "dismissed");
+            let _ = store.resolve_findings_for_hypothesis(
+                &engagement.id,
+                &row.id,
+                "resolved",
+            );
+        }
     }
     Ok(())
 }
