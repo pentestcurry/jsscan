@@ -6,6 +6,8 @@
 > Generated 2026-10-31 from the tree plus the graphify knowledge graph
 > (full corpus: 781 files → `graphify-out/graph.json`: 8,459 nodes · 24,611 edges ·
 > 392 communities, from 654 code files + 126 docs + 1 paper).
+> The graph output is local build output and is not committed; the 2026-11-03 size
+> cleanup removed the 73 MB snapshot. Rebuild it before using §12.
 > This is a navigation aid, not a replacement for `docs/STATE-OF-PLAY.md`.
 
 ---
@@ -279,6 +281,9 @@ CI: `.github/workflows/rust.yml` runs fmt + clippy (`-D warnings`) + tests on ch
 | `docs/JS_SECRET_RESEARCH.md` | What the secret scanner misses, ranked |
 | `docs/PLATFORM_MODULES_PLAN.md`, `PLATFORM_NETVAPT_PLAN.md` | Module and LAN plans |
 | `docs/IMPROVEMENT-ROADMAP.md` | Forward roadmap |
+| `plan.md` | Current execution plan and status |
+| `research/knowledge/README.md` | Knowledge packs: authoring → compiled artifact → runtime |
+| `research/knowledge/schema.md`, `lifecycle.md` | Row contract and propose → retire lifecycle |
 | `harness/README.md` | Pi harness, tools, policy gate |
 | `AGENTS.md` | Standing rules for any agent working here |
 
@@ -286,7 +291,8 @@ CI: `.github/workflows/rust.yml` runs fmt + clippy (`-D warnings`) + tests on ch
 
 ## 12. Querying the map (graphify)
 
-The knowledge graph was built code-only and offline:
+The knowledge graph was built code-only and offline. `graphify-out/` is generated,
+not committed; rebuild it with `graphify update .` before running these queries:
 
 ```bash
 graphify query "how does secret verification work?"
