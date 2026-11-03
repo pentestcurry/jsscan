@@ -34,7 +34,7 @@ INTERPRETERS = [
     "telnet-exposed", "ftp-exposed", "redis-open", "mongo-open", "elastic-open",
     "memcached-open", "database-exposed", "tls-endpoint", "http-surface",
     "printer-exposed", "nfs-exposed", "vnc-exposed", "ssh-exposed",
-    "vmware-auth-exposed", "version-lead",
+    "vmware-auth-exposed", "service-exposed", "version-lead",
 ]
 SAFETIES = {"passive", "safe", "state_changing"}
 STATUSES = {"implemented", "queued", "manual", "out_of_scope", "retired"}

@@ -125,7 +125,9 @@ get a read-only banner/HTTP/HTTPS/TLS probe; `58651` is now identified as `spoti
 `5040`, `22551` and `57621` unresolved. The unresolved table now shows the last probe result
 and the next action (owner confirmation or a credentialed probe). A completed check's
 `service_hint` now seeds its own follow-up: the Spotify identification unlocked `http-headers`,
-which found five missing security headers (low) on `58651`.
+which found five missing security headers (low) on `58651`. The catalog now has 44
+implemented/runnable methods after adding generic baselines for 25 SMTP, 53 DNS, 111 rpcbind
+and 389 LDAP; the 1,580 manual scenario rows remain manual because none had tools/interpreter.
 
 ---
 

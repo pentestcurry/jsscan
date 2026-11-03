@@ -38,9 +38,10 @@
     "vnc-exposed",
     "ssh-exposed",
     "vmware-auth-exposed",
+    "service-exposed",
     "version-lead"
   ],
-  "knowledge_version": "netvapt-20261103-5c9b81c40c35",
+  "knowledge_version": "netvapt-20261103-97349d9210e7",
   "methods": [
     {
       "box": "Both",
@@ -10301,6 +10302,59 @@
       "versions": []
     },
     {
+      "check": "nmap -Pn -p{port} -sV --script safe-and-not-external {ip}",
+      "claim": "SMTP is exposed on {ip}:{port}",
+      "confidence": "medium",
+      "cost": "low",
+      "cpes": [],
+      "gain": "medium",
+      "id": "netvapt.25.smtp-exposed",
+      "interpreter": "service-exposed",
+      "kind": "rule",
+      "legacy_id": "smtp-exposed",
+      "origin": "rules/implemented.md",
+      "pack": "netvapt",
+      "port": 25,
+      "ports": [
+        25,
+        465,
+        587
+      ],
+      "produces": "smtp:exposed",
+      "products": [],
+      "proto": "",
+      "rationale": "Mail transfer is reachable; banner, relay and TLS posture need review.",
+      "reliability": "medium",
+      "requires": "",
+      "reviewed_at": "2026-11-03",
+      "rollback": "",
+      "row_hash": "7f8797fdc1cd6c673576ab763a0a52fcd90c60ae052f389ae95845bc8306550c",
+      "safety": "safe",
+      "service": "",
+      "services": [
+        "smtp",
+        "smtps",
+        "submission"
+      ],
+      "severity": "medium",
+      "signal": "SMTP banner and safe service metadata",
+      "source": "RFC 5321; NIST SP 800-123",
+      "source_retrieved_at": "2026-11-03",
+      "source_url": "https://www.rfc-editor.org/rfc/rfc5321",
+      "states": [],
+      "status": "implemented",
+      "tools": [
+        {
+          "kind": "nmap-service"
+        },
+        {
+          "kind": "tcp-banner"
+        }
+      ],
+      "unlocks": "",
+      "versions": []
+    },
+    {
       "check": "Identify SMTP listeners on 26/2525/1025 that bypass the gateway",
       "claim": "SMTP on a non-standard port",
       "confidence": "medium",
@@ -11348,6 +11402,56 @@
       "states": [],
       "status": "manual",
       "tools": [],
+      "versions": []
+    },
+    {
+      "check": "nmap -Pn -p{port} -sV --script safe-and-not-external {ip}",
+      "claim": "DNS is exposed on {ip}:{port}",
+      "confidence": "medium",
+      "cost": "low",
+      "cpes": [],
+      "gain": "medium",
+      "id": "netvapt.53.dns-exposed",
+      "interpreter": "service-exposed",
+      "kind": "rule",
+      "legacy_id": "dns-exposed",
+      "origin": "rules/implemented.md",
+      "pack": "netvapt",
+      "port": 53,
+      "ports": [
+        53
+      ],
+      "produces": "dns:exposed",
+      "products": [],
+      "proto": "",
+      "rationale": "Recursive DNS may be exposed; zone transfer and recursion need review.",
+      "reliability": "medium",
+      "requires": "",
+      "reviewed_at": "2026-11-03",
+      "rollback": "",
+      "row_hash": "eda1251c1c02fe27a9a2299695e3abf3331ca227757cbbfcf1474d885b4ebd4c",
+      "safety": "safe",
+      "service": "",
+      "services": [
+        "domain",
+        "dns"
+      ],
+      "severity": "medium",
+      "signal": "DNS service metadata",
+      "source": "RFC 1035; NIST SP 800-81",
+      "source_retrieved_at": "2026-11-03",
+      "source_url": "https://www.rfc-editor.org/rfc/rfc1035",
+      "states": [],
+      "status": "implemented",
+      "tools": [
+        {
+          "kind": "nmap-service"
+        },
+        {
+          "kind": "tcp-banner"
+        }
+      ],
+      "unlocks": "",
       "versions": []
     },
     {
@@ -16797,6 +16901,56 @@
       "states": [],
       "status": "manual",
       "tools": [],
+      "versions": []
+    },
+    {
+      "check": "nmap -Pn -p{port} -sV --script safe-and-not-external {ip}",
+      "claim": "rpcbind is exposed on {ip}:{port}",
+      "confidence": "medium",
+      "cost": "low",
+      "cpes": [],
+      "gain": "medium",
+      "id": "netvapt.111.rpcbind-exposed",
+      "interpreter": "service-exposed",
+      "kind": "rule",
+      "legacy_id": "rpcbind-exposed",
+      "origin": "rules/implemented.md",
+      "pack": "netvapt",
+      "port": 111,
+      "ports": [
+        111
+      ],
+      "produces": "rpcbind:exposed",
+      "products": [],
+      "proto": "",
+      "rationale": "The RPC portmapper is reachable; enumerate only with an approved RPC client.",
+      "reliability": "medium",
+      "requires": "",
+      "reviewed_at": "2026-11-03",
+      "rollback": "",
+      "row_hash": "49aa796aee092b331c2d8dbde445d6947dd803f05f053ab5a51a86afaa4a5b8c",
+      "safety": "safe",
+      "service": "",
+      "services": [
+        "rpcbind",
+        "sunrpc"
+      ],
+      "severity": "medium",
+      "signal": "rpcbind service metadata",
+      "source": "RFC 1833; NIST SP 800-123",
+      "source_retrieved_at": "2026-11-03",
+      "source_url": "https://www.rfc-editor.org/rfc/rfc1833",
+      "states": [],
+      "status": "implemented",
+      "tools": [
+        {
+          "kind": "nmap-service"
+        },
+        {
+          "kind": "tcp-banner"
+        }
+      ],
+      "unlocks": "",
       "versions": []
     },
     {
@@ -27521,6 +27675,57 @@
       "states": [],
       "status": "manual",
       "tools": [],
+      "versions": []
+    },
+    {
+      "check": "nmap -Pn -p{port} -sV --script safe-and-not-external {ip}",
+      "claim": "LDAP is exposed on {ip}:{port}",
+      "confidence": "medium",
+      "cost": "low",
+      "cpes": [],
+      "gain": "medium",
+      "id": "netvapt.389.ldap-exposed",
+      "interpreter": "service-exposed",
+      "kind": "rule",
+      "legacy_id": "ldap-exposed",
+      "origin": "rules/implemented.md",
+      "pack": "netvapt",
+      "port": 389,
+      "ports": [
+        389,
+        636
+      ],
+      "produces": "ldap:exposed",
+      "products": [],
+      "proto": "",
+      "rationale": "Directory service is reachable; anonymous bind and TLS posture need review.",
+      "reliability": "medium",
+      "requires": "",
+      "reviewed_at": "2026-11-03",
+      "rollback": "",
+      "row_hash": "0a38f1ec39304390529d8c28a4ff08e4fc056ba2a8f39232e6174be404af432e",
+      "safety": "safe",
+      "service": "",
+      "services": [
+        "ldap",
+        "ldaps"
+      ],
+      "severity": "medium",
+      "signal": "LDAP service metadata",
+      "source": "RFC 4511; NIST SP 800-123",
+      "source_retrieved_at": "2026-11-03",
+      "source_url": "https://www.rfc-editor.org/rfc/rfc4511",
+      "states": [],
+      "status": "implemented",
+      "tools": [
+        {
+          "kind": "nmap-service"
+        },
+        {
+          "kind": "tcp-banner"
+        }
+      ],
+      "unlocks": "",
       "versions": []
     },
     {

@@ -5836,4 +5836,14 @@ Content-Security-Policy, X-Frame-Options, X-Content-Type-Options and Referrer-Po
 a low finding. Counts: 5 actionable findings, 23 observations, 3 unidentified services. The
 seeder also accepts an explicit `details.followups` array for future method-specific chains.
 
+### 3.203 Bulk port baselines: 44 runnable methods (2026-11-03)
+
+None of the 1,580 manual rows had tools or an interpreter, so they cannot be promoted
+mechanically as written. The safe bulk step was one generic `service-exposed` baseline for the
+remaining uncovered TCP ports: 25 SMTP, 53 DNS, 111 rpcbind and 389 LDAP. All four are
+`safe`, `implemented`, reviewed and use the existing `nmap-service;tcp-banner` runtime path.
+The compiled catalog now has 44 implemented/runnable methods (was 40), 1,580 manual rows
+unchanged; the four protocol-specific UDP ports (123 NTP, 161 SNMP) still need UDP parsers,
+not a TCP baseline.
+
 

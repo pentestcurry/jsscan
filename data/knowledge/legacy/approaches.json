@@ -1,5 +1,5 @@
 {
-  "_generated": "generated from netvapt-20261103-5c9b81c40c35; do not edit",
+  "_generated": "generated from netvapt-20261103-97349d9210e7; do not edit",
   "approaches": [
     {
       "check": "nmap -Pn -p{port} --script ftp-anon {ip}",
@@ -78,6 +78,63 @@
       "versions": []
     },
     {
+      "check": "nmap -Pn -p{port} -sV --script safe-and-not-external {ip}",
+      "claim": "SMTP is exposed on {ip}:{port}",
+      "confidence": "medium",
+      "cpes": [],
+      "id": "smtp-exposed",
+      "ports": [
+        25,
+        465,
+        587
+      ],
+      "products": [],
+      "rationale": "Mail transfer is reachable; banner, relay and TLS posture need review.",
+      "services": [
+        "smtp",
+        "smtps",
+        "submission"
+      ],
+      "severity": "medium",
+      "states": [],
+      "tools": [
+        {
+          "kind": "nmap-service"
+        },
+        {
+          "kind": "tcp-banner"
+        }
+      ],
+      "versions": []
+    },
+    {
+      "check": "nmap -Pn -p{port} -sV --script safe-and-not-external {ip}",
+      "claim": "DNS is exposed on {ip}:{port}",
+      "confidence": "medium",
+      "cpes": [],
+      "id": "dns-exposed",
+      "ports": [
+        53
+      ],
+      "products": [],
+      "rationale": "Recursive DNS may be exposed; zone transfer and recursion need review.",
+      "services": [
+        "domain",
+        "dns"
+      ],
+      "severity": "medium",
+      "states": [],
+      "tools": [
+        {
+          "kind": "nmap-service"
+        },
+        {
+          "kind": "tcp-banner"
+        }
+      ],
+      "versions": []
+    },
+    {
       "check": "nmap -Pn -p{port} --script http-title,http-headers {ip}",
       "claim": "HTTP service may expose an admin panel or version details on {ip}:{port}",
       "confidence": "medium",
@@ -114,6 +171,33 @@
       "versions": []
     },
     {
+      "check": "nmap -Pn -p{port} -sV --script safe-and-not-external {ip}",
+      "claim": "rpcbind is exposed on {ip}:{port}",
+      "confidence": "medium",
+      "cpes": [],
+      "id": "rpcbind-exposed",
+      "ports": [
+        111
+      ],
+      "products": [],
+      "rationale": "The RPC portmapper is reachable; enumerate only with an approved RPC client.",
+      "services": [
+        "rpcbind",
+        "sunrpc"
+      ],
+      "severity": "medium",
+      "states": [],
+      "tools": [
+        {
+          "kind": "nmap-service"
+        },
+        {
+          "kind": "tcp-banner"
+        }
+      ],
+      "versions": []
+    },
+    {
       "check": "impacket-rpcdump {ip}",
       "claim": "MSRPC endpoint mapper is exposed on {ip}:{port}",
       "confidence": "medium",
@@ -132,6 +216,34 @@
       "tools": [
         {
           "kind": "impacket-rpcdump"
+        },
+        {
+          "kind": "tcp-banner"
+        }
+      ],
+      "versions": []
+    },
+    {
+      "check": "nmap -Pn -p{port} -sV --script safe-and-not-external {ip}",
+      "claim": "LDAP is exposed on {ip}:{port}",
+      "confidence": "medium",
+      "cpes": [],
+      "id": "ldap-exposed",
+      "ports": [
+        389,
+        636
+      ],
+      "products": [],
+      "rationale": "Directory service is reachable; anonymous bind and TLS posture need review.",
+      "services": [
+        "ldap",
+        "ldaps"
+      ],
+      "severity": "medium",
+      "states": [],
+      "tools": [
+        {
+          "kind": "nmap-service"
         },
         {
           "kind": "tcp-banner"
