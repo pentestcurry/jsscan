@@ -2285,6 +2285,37 @@ fn http_details(output: &str) -> Value {
     json!({ "server": server, "title": title })
 }
 
+fn smb_share_names(output: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix('|') {
+            let rest = rest.trim();
+            if let Some(start) = rest.find("\\\\") {
+                let tail = &rest[start + 2..];
+                if let Some(name) = tail.rsplit('\\').next() {
+                    let name = name.trim().trim_end_matches(':').trim();
+                    if !name.is_empty() {
+                        names.push(name.to_string());
+                    }
+                }
+            }
+        }
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        if tokens.len() >= 2
+            && matches!(
+                tokens[1].to_ascii_lowercase().as_str(),
+                "disk" | "ipc" | "printer" | "special" | "device"
+            )
+        {
+            names.push(tokens[0].to_string());
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
 fn interpret_smb(claim: &str, output: &str) -> CheckOutcome {
     let lower = output.to_ascii_lowercase();
     let denied = lower.contains("nt_status_access_denied")
@@ -2296,10 +2327,12 @@ fn interpret_smb(claim: &str, output: &str) -> CheckOutcome {
         || lower.contains("smb 2");
     let smb1 = lower.contains("nt lm 0.12")
         || (lower.contains("smb1") && lower.contains("1.0"));
-    let shares = (lower.contains("sharename") || lower.contains("netname"))
-        && (lower.contains("disk") || lower.contains("ipc"));
-    let admin = lower.contains("admin$") || lower.contains(" c$") || lower.contains("ipc$");
-    let sysvol = lower.contains("sysvol") || lower.contains("netlogon");
+    let share_names = smb_share_names(output);
+    let shares = !share_names.is_empty();
+    let admin = share_names.iter().any(|name| name.ends_with('$'));
+    let sysvol = share_names.iter().any(|name| {
+        name.eq_ignore_ascii_case("sysvol") || name.eq_ignore_ascii_case("netlogon")
+    });
     let encryption = lower.contains("encryption");
     let compression = lower.contains("compression");
     let multichannel = lower.contains("multi-channel") || lower.contains("multi_channel");
@@ -2307,6 +2340,8 @@ fn interpret_smb(claim: &str, output: &str) -> CheckOutcome {
     let signing_off = lower.contains("message_signing: disabled")
         || lower.contains("signing enabled but not required")
         || lower.contains("signing: disabled");
+    let anonymous_ok = lower.contains("anonymous login successful");
+    let listing_denied = lower.contains("nt_status_access_denied listing");
 
     if claim.contains("negotiate fingerprint") || claim.contains("dialect ceiling") {
         if dialects {
@@ -2337,8 +2372,11 @@ fn interpret_smb(claim: &str, output: &str) -> CheckOutcome {
                 "low",
                 output,
             )
-        } else if denied {
-            negative(output, "Anonymous share enumeration was refused.")
+        } else if denied || anonymous_ok {
+            negative(
+                output,
+                "The anonymous session was accepted, but no share list was returned.",
+            )
         } else {
             unclear(output)
         }
@@ -2351,7 +2389,7 @@ fn interpret_smb(claim: &str, output: &str) -> CheckOutcome {
                 "low",
                 output,
             )
-        } else if shares {
+        } else if shares || anonymous_ok {
             negative(output, "No administrative shares were visible anonymously.")
         } else {
             unclear(output)
@@ -2365,17 +2403,21 @@ fn interpret_smb(claim: &str, output: &str) -> CheckOutcome {
                 "info",
                 output,
             )
-        } else if denied {
-            negative(output, "Share metadata was refused.")
+        } else if denied || anonymous_ok {
+            negative(output, "No share metadata was returned anonymously.")
         } else {
             unclear(output)
         }
     } else if claim.contains("null session") {
-        if shares || admin {
+        if anonymous_ok || shares || admin {
             positive(
                 "smb-readonly",
                 "Anonymous SMB session is accepted",
-                "An unauthenticated session returned share information.",
+                if listing_denied {
+                    "Anonymous login succeeded; the IPC$ listing was denied."
+                } else {
+                    "An unauthenticated session returned share information."
+                },
                 "high",
                 output,
             )
@@ -3005,9 +3047,21 @@ fn smb_evidence(host: &str, port: i32) -> Result<(String, String), String> {
     ];
     let smb_command = format!("smbclient -L //{host} -N -p {port}");
     let smb_output = run_command("smbclient", &args, Duration::from_secs(30)).unwrap_or_default();
+    let ipc_args = vec![
+        format!("//{host}/IPC$"),
+        "-N".to_string(),
+        "-p".to_string(),
+        port.to_string(),
+        "-c".to_string(),
+        "ls".to_string(),
+    ];
+    let ipc_command = format!("smbclient //{host}/IPC$ -N -p {port} -c \"ls\"");
+    let ipc_output = run_command("smbclient", &ipc_args, Duration::from_secs(30)).unwrap_or_default();
     Ok((
-        format!("{nmap_command}; {smb_command}"),
-        format!("{nmap_output}\n[smbclient]\n{smb_output}"),
+        format!("{nmap_command}; {smb_command}; {ipc_command}"),
+        format!(
+            "{nmap_output}\n[smbclient -L]\n{smb_output}\n[smbclient IPC$]\n{ipc_output}"
+        ),
     ))
 }
 
@@ -4041,6 +4095,12 @@ mod tests {
         assert_eq!(null.verdict, "confirmed");
         assert_eq!(null.severity, "high");
 
+        let anonymous = interpret_smb(
+            "AuthN — null session to IPC$",
+            "Anonymous login successful\nNT_STATUS_ACCESS_DENIED listing \\*",
+        );
+        assert_eq!(anonymous.verdict, "confirmed");
+
         let denied = interpret_smb(
             "AuthN — null session to IPC$",
             "session setup failed: NT_STATUS_ACCESS_DENIED",
@@ -4058,6 +4118,12 @@ mod tests {
             "message_signing: disabled",
         );
         assert_eq!(signing.verdict, "confirmed");
+
+        let empty = "Sharename Type Comment\n--------- ---- -------\n[smbclient IPC$]\nAnonymous login successful\nNT_STATUS_ACCESS_DENIED listing \\*";
+        let enumeration = interpret_smb("Discovery — share enumeration", empty);
+        assert_eq!(enumeration.verdict, "negative");
+        let administrative = interpret_smb("Discovery — hidden and administrative shares", empty);
+        assert_eq!(administrative.verdict, "negative");
     }
 
     #[test]
