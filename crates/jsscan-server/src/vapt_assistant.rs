@@ -1264,10 +1264,15 @@ fn port_coverage(hosts: &[HostEvidence], hypotheses: &[Hypothesis]) -> Vec<Value
         }
     }
     for hypothesis in hypotheses {
-        let Some(entry) = coverage.get_mut(&(hypothesis.host.clone(), hypothesis.port as i32))
-        else {
+        if hypothesis.port <= 0 {
             continue;
-        };
+        }
+        let entry = coverage
+            .entry((hypothesis.host.clone(), hypothesis.port as i32))
+            .or_insert_with(|| PortCoverage {
+                service: hypothesis.service.clone(),
+                ..PortCoverage::default()
+            });
         match hypothesis.check_class.as_str() {
             "safe" => {
                 entry.safe += 1;
@@ -2377,6 +2382,28 @@ fn http_details(output: &str) -> Value {
     json!({ "server": server, "title": title })
 }
 
+fn rpcdump_ports(output: &str) -> Vec<u16> {
+    let mut ports = BTreeSet::new();
+    for line in output.lines() {
+        let Some(start) = line.find("ncacn_ip_tcp:") else {
+            continue;
+        };
+        let rest = &line[start + 13..];
+        let Some(open) = rest.find('[') else {
+            continue;
+        };
+        let Some(close) = rest[open + 1..].find(']') else {
+            continue;
+        };
+        if let Ok(port) = rest[open + 1..open + 1 + close].parse::<u16>() {
+            if port > 0 && port != 135 {
+                ports.insert(port);
+            }
+        }
+    }
+    ports.into_iter().take(8).collect()
+}
+
 fn rpcdump_hostname(output: &str) -> Option<String> {
     for line in output.lines() {
         let Some(index) = line.find("ncacn_np:\\\\") else {
@@ -2989,6 +3016,7 @@ fn interpret(check_id: &str, _port: i32, output: &str) -> CheckOutcome {
                     "endpoints": endpoints,
                     "hostname": hostname,
                     "coercion": coercion,
+                    "dynamic_ports": rpcdump_ports(output),
                 });
                 outcome
             }
@@ -3010,6 +3038,20 @@ fn interpret(check_id: &str, _port: i32, output: &str) -> CheckOutcome {
                 )
             } else if lower.contains("access denied") || lower.contains("logon_failure") {
                 negative(output, "The endpoint mapper refused the query.")
+            } else {
+                unclear(output)
+            }
+        }
+        "dynamic-service" => {
+            let relevant = output.rsplit("Nmap scan report").next().unwrap_or(output);
+            if lower.contains("open") {
+                positive(
+                    "dynamic-service",
+                    "Dynamic endpoint identified",
+                    "A dynamic endpoint advertised by another service answered a version probe.",
+                    "info",
+                    relevant,
+                )
             } else {
                 unclear(output)
             }
@@ -3366,6 +3408,7 @@ fn run_action(check_id: &str, host: &str, port: i32) -> Result<(String, String),
     match check_id {
         "service-exposed" => nmap_safe(host, port),
         "service-connect" => tcp_probe(host, port, None),
+        "dynamic-service" => nmap_version(host, port),
         _ => Err(format!("no catalog tools registered for {check_id}")),
     }
 }
@@ -3601,6 +3644,98 @@ pub fn run_check(store: Option<&Store>, engagement_id: &str, hypothesis_id: &str
 /// gate to every hypothesis, then run every safe, unchecked check and record
 /// the confirmations as findings. Manual and version rows are left untouched
 /// unless the evidence no longer supports them.
+fn add_dynamic_hypotheses(
+    store: &Store,
+    engagement: &Engagement,
+    host: &str,
+    details: &Value,
+) -> Result<(), String> {
+    let Some(ports) = details["dynamic_ports"].as_array() else {
+        return Ok(());
+    };
+    let existing = store
+        .hypotheses(&engagement.id)
+        .map_err(|error| error.to_string())?;
+    for value in ports.iter().take(8) {
+        let Some(port) = value.as_u64() else {
+            continue;
+        };
+        if !(1..=65535).contains(&port) {
+            continue;
+        }
+        let port = port as i64;
+        if existing
+            .iter()
+            .any(|row| row.host == host && row.port == port && row.check_id == "dynamic-service")
+        {
+            continue;
+        }
+        let fp = fingerprint(port as i32, "dynamic-service", "dynamic-rpc", "");
+        let stamp = now_rfc3339_nano();
+        let check_action = format!("nmap -Pn -p{port} -sV {host}");
+        let hypothesis = Hypothesis {
+            id: new_id("hyp"),
+            engagement_id: engagement.id.clone(),
+            host: host.to_string(),
+            claim: format!("Dynamic endpoint on {host}:{port} needs identification"),
+            rationale: "The endpoint mapper advertised a dynamic TCP endpoint; identify the service before assessing it.".to_string(),
+            confidence: "medium".to_string(),
+            severity: "info".to_string(),
+            status: "proposed".to_string(),
+            fingerprint: fp.clone(),
+            check_action: check_action.clone(),
+            created_at: stamp.clone(),
+            updated_at: stamp,
+            port,
+            service: "dynamic-rpc".to_string(),
+            check_id: "dynamic-service".to_string(),
+            check_class: "safe".to_string(),
+            check_status: "none".to_string(),
+            check_result: String::new(),
+        };
+        store
+            .add_hypothesis(&hypothesis)
+            .map_err(|error| error.to_string())?;
+        store
+            .refresh_hypothesis_meta(
+                &engagement.id,
+                host,
+                &fp,
+                port,
+                "dynamic-rpc",
+                "dynamic-service",
+                "safe",
+                &check_action,
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn chain_score(hypothesis: &Hypothesis) -> i32 {
+    let confidence = match hypothesis.confidence.as_str() {
+        "low" => 3,
+        "medium" => 2,
+        "high" => 1,
+        _ => 1,
+    };
+    let severity = match hypothesis.severity.as_str() {
+        "critical" => 4,
+        "high" => 3,
+        "medium" => 2,
+        "low" => 1,
+        _ => 0,
+    };
+    let mut score = confidence + severity;
+    if hypothesis.check_id == "msrpc-rpcdump" {
+        score += 3;
+    }
+    if hypothesis.check_id == "dynamic-service" {
+        score += 1;
+    }
+    score
+}
+
 pub fn assess(store: Option<&Store>, engagement_id: &str) -> Response {
     let Some(store) = store else {
         return Response::json(500, json!({ "error": "no store configured" }));
@@ -3623,12 +3758,12 @@ pub fn assess(store: Option<&Store>, engagement_id: &str) -> Response {
     let mut manual = 0usize;
     let mut skipped = 0usize;
     let queue_running = crate::vapt_queue::is_running(engagement_id);
-    for hypothesis in hypotheses {
+    for hypothesis in &hypotheses {
         if matches!(hypothesis.status.as_str(), "confirmed" | "dismissed") {
             skipped += 1;
             continue;
         }
-        if let Some(reason) = false_positive_reason(&hypothesis, &hosts) {
+        if let Some(reason) = false_positive_reason(hypothesis, &hosts) {
             let result = json!({
                 "verdict": "false-positive",
                 "summary": reason,
@@ -3655,21 +3790,64 @@ pub fn assess(store: Option<&Store>, engagement_id: &str) -> Response {
         }
         if hypothesis.check_status != "none" {
             skipped += 1;
-            continue;
         }
-        if queue_running {
-            skipped += 1;
-            continue;
+    }
+
+    // Seed follow-ups already advertised by a completed rpcdump, then run a
+    // best-first chain: after every check, reload the hypotheses so newly
+    // unlocked methods compete on the next iteration.
+    for hypothesis in &hypotheses {
+        if hypothesis.check_id == "msrpc-rpcdump" && hypothesis.check_status == "done" {
+            if let Ok(result) = serde_json::from_str::<Value>(&hypothesis.check_result) {
+                if let Some(details) = result.get("details") {
+                    let _ = add_dynamic_hypotheses(store, &engagement, &hypothesis.host, details);
+                }
+            }
         }
-        let response = run_check(Some(store), engagement_id, &hypothesis.id);
-        if response.status != 200 {
-            failed += 1;
-            continue;
-        }
-        tested += 1;
-        let parsed = serde_json::from_slice::<Value>(&response.body).unwrap_or(Value::Null);
-        if parsed["finding"].is_object() {
-            findings += 1;
+    }
+    if !queue_running {
+        let mut budget = 25usize;
+        while budget > 0 {
+            let rows = match store.hypotheses(engagement_id) {
+                Ok(rows) => rows,
+                Err(error) => return Response::json(500, json!({ "error": error.to_string() })),
+            };
+            let candidate = rows
+                .iter()
+                .filter(|row| {
+                    row.check_class == "safe"
+                        && row.check_status == "none"
+                        && !row.check_id.is_empty()
+                        && !matches!(row.status.as_str(), "confirmed" | "dismissed")
+                })
+                .max_by_key(|row| chain_score(row));
+            let Some(hypothesis) = candidate else {
+                break;
+            };
+            let id = hypothesis.id.clone();
+            let check_id = hypothesis.check_id.clone();
+            let host = hypothesis.host.clone();
+            let response = run_check(Some(store), engagement_id, &id);
+            budget -= 1;
+            if response.status != 200 {
+                failed += 1;
+                continue;
+            }
+            tested += 1;
+            let parsed = serde_json::from_slice::<Value>(&response.body).unwrap_or(Value::Null);
+            if parsed["finding"].is_object() {
+                findings += 1;
+            }
+            if check_id == "msrpc-rpcdump" {
+                if let Some(result) = parsed["hypothesis"]["check_result"]
+                    .as_str()
+                    .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                {
+                    if let Some(details) = result.get("details") {
+                        let _ = add_dynamic_hypotheses(store, &engagement, &host, details);
+                    }
+                }
+            }
         }
     }
     Response::json(
@@ -4509,12 +4687,13 @@ mod tests {
 
     #[test]
     fn rpcdump_reads_endpoints_hostname_and_coercion() {
-        let output = "UUID    : 12340000-0000-0000-0000-000000000000 v1.0 Test\nBindings:\n          ncacn_np:\\\\DAITO[\\pipe\\lsass]\n          ncacn_np:\\\\DAITO[\\pipe\\spoolss]";
+        let output = "UUID    : 12340000-0000-0000-0000-000000000000 v1.0 Test\nBindings:\n          ncacn_ip_tcp:192.168.1.3[49664]\n          ncacn_np:\\\\DAITO[\\pipe\\lsass]\n          ncacn_np:\\\\DAITO[\\pipe\\spoolss]";
         let outcome = interpret("msrpc-rpcdump", 135, output);
         assert_eq!(outcome.verdict, "confirmed");
         assert_eq!(outcome.severity, "high");
         assert_eq!(outcome.details["hostname"], "DAITO");
         assert_eq!(outcome.details["coercion"], true);
+        assert_eq!(outcome.details["dynamic_ports"][0], 49664);
     }
 
     #[test]

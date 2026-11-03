@@ -5702,4 +5702,16 @@ states what was in scope and what was observed before it states conclusions. The
 three links. Live check: findings 8 KB, full 57 KB, tests 49 KB; tests mode has no
 `## Findings`, findings mode has no hypotheses/coverage/audit. 141 server tests pass.
 
+### 3.190 Chain planner and dynamic RPC endpoints (2026-11-03)
+
+`assess` is now a best-first safe-method loop: it applies the false-positive gate, seeds
+follow-ups advertised by completed checks, then repeatedly reloads the hypotheses, picks the
+highest-scoring safe unchecked method and runs it. `msrpc-rpcdump` now extracts every
+`ncacn_ip_tcp` port into `details.dynamic_ports`; the planner creates a `dynamic-service`
+hypothesis for each and a built-in nmap version probe identifies it. Live chain: 49664,
+49665, 49666, 49667, 49668 and 49682 were advertised, tested and added to per-port coverage
+and findings (six info findings). The loop stops when no safe unchecked method remains; the
+report’s method-chain section shows the result. The next structural step is a full
+`requires/produces/unlocks` method schema and full TCP/UDP discovery as an explicit profile.
+
 

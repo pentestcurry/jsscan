@@ -91,8 +91,15 @@ service exists but the anonymous probe could not obtain evidence; it is not a cl
 Markdown reports: `findings` (scope/inventory + confirmed findings), `full` (scope,
 inventory, findings, per-port coverage, devices, test cases, check audit and method chain),
 and `tests` (the same technical sections without the findings section). The engagement page
-links all three. The “method chain” section lists the safe checks that ran per port and their
-verdicts; the autonomous `requires/produces/unlocks` planner is the next step, not yet built.
+links all three.
+
+**Chain planner (2026-11-03).** `assess` now seeds follow-ups from completed results and
+runs a best-first safe-method loop until no candidate remains. The first live chain:
+`msrpc-rpcdump` advertised dynamic ports **49664, 49665, 49666, 49667, 49668 and 49682**;
+the planner created a `dynamic-service` hypothesis for each, tested all six, and added them
+to coverage and findings. This is a real chain, not a static checklist, though the
+`requires/produces/unlocks` metadata is still minimal and full TCP/UDP discovery is a
+profile choice rather than an automatic step.
 
 ---
 
