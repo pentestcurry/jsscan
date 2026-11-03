@@ -1556,7 +1556,9 @@
           <button type="button" class="btn secondary" id="eng-assess" title="Dismiss hypotheses the evidence no longer supports, then run every safe unchecked check and record confirmations as findings.">Assess automatically</button>
           <span class="muted" id="eng-queue-status">Preparing safe checks…</span>
           <button type="button" class="btn ghost small" id="eng-queue-stop" hidden>Stop after current</button>
-          <a class="btn secondary" href="/api/m/netvapt/engagements/${encodeURIComponent(id)}/report">Export report</a>
+          <a class="btn secondary" href="/api/m/netvapt/engagements/${encodeURIComponent(id)}/report?mode=findings" title="Scope, identified ports and confirmed findings only">Report: findings</a>
+          <a class="btn ghost small" href="/api/m/netvapt/engagements/${encodeURIComponent(id)}/report?mode=full" title="Scope, inventory, findings, coverage, test cases and check audit">Report: findings + tests</a>
+          <a class="btn ghost small" href="/api/m/netvapt/engagements/${encodeURIComponent(id)}/report?mode=tests" title="Scope, inventory, coverage, test cases and check audit; no findings section">Report: test cases</a>
           <a class="btn ghost small" href="/api/m/netvapt/engagements/${encodeURIComponent(id)}/summary">Export JSON summary</a>
           <a class="btn ghost small" href="/api/m/netvapt/engagements/${encodeURIComponent(id)}/summary.csv">Export CSV</a>
           ${runLinks}

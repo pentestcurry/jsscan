@@ -3907,7 +3907,38 @@ pub fn summary(store: Option<&Store>, id: &str) -> Response {
 }
 
 /// `GET /api/m/netvapt/engagements/{id}/report` - Markdown report with evidence.
-pub fn report(store: Option<&Store>, id: &str) -> Response {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReportMode {
+    Findings,
+    Full,
+    Tests,
+}
+
+fn report_mode(request: &Request) -> ReportMode {
+    let value = request
+        .query
+        .iter()
+        .find(|(name, _)| name == "mode")
+        .map(|(_, value)| value.to_ascii_lowercase())
+        .unwrap_or_else(|| "full".to_string());
+    match value.as_str() {
+        "findings" | "findings-only" => ReportMode::Findings,
+        "tests" | "test-cases" | "cases" => ReportMode::Tests,
+        _ => ReportMode::Full,
+    }
+}
+
+impl ReportMode {
+    fn label(self) -> &'static str {
+        match self {
+            ReportMode::Findings => "findings",
+            ReportMode::Full => "full",
+            ReportMode::Tests => "tests",
+        }
+    }
+}
+
+pub fn report(store: Option<&Store>, id: &str, request: &Request) -> Response {
     let Some(store) = store else {
         return Response::json(500, json!({ "error": "no store configured" }));
     };
@@ -3921,6 +3952,8 @@ pub fn report(store: Option<&Store>, id: &str) -> Response {
     let hypotheses = visible_hypotheses(&all_hypotheses, &hosts);
     let findings = store.findings(id).unwrap_or_default();
     let checks = store.engagement_checks(id, 200).unwrap_or_default();
+    let runs = store.net_runs_for_engagement(id).unwrap_or_default();
+    let mode = report_mode(request);
     let confirmed = hypotheses
         .iter()
         .filter(|row| row.status == "confirmed")
@@ -3931,7 +3964,11 @@ pub fn report(store: Option<&Store>, id: &str) -> Response {
         .count();
 
     let mut md = String::new();
-    md.push_str(&format!("# VAPT engagement: {}\n\n", engagement.name));
+    md.push_str(&format!(
+        "# VAPT report — {} ({})\n\n",
+        engagement.name,
+        mode.label()
+    ));
     md.push_str(&format!("- Network: `{}`\n", engagement.cidr));
     md.push_str(&format!("- Interface: `{}`\n", engagement.iface));
     md.push_str(&format!(
@@ -3956,16 +3993,72 @@ pub fn report(store: Option<&Store>, id: &str) -> Response {
     ));
     md.push_str("## Summary\n\n");
     md.push_str(&format!(
-        "- Devices: {}\n- Hypotheses: {} ({} confirmed, {} dismissed)\n- Findings: {}\n- Checks executed: {}\n\n",
+        "- Devices: {}\n- Hypotheses: {} ({} confirmed, {} dismissed)\n- Checks executed: {}\n",
         hosts.len(),
         hypotheses.len(),
         confirmed,
         dismissed,
-        findings.len(),
         checks.len()
     ));
+    if mode != ReportMode::Tests {
+        md.push_str(&format!("- Findings: {}\n", findings.len()));
+    }
+    md.push('\n');
 
-    md.push_str("## Assessment\n\n");
+    md.push_str("## Scope and inventory\n\n");
+    md.push_str(&format!(
+        "- IP range: `{}`\n- Interface: `{}`\n- Linked runs: {}\n- Authorization: {}\n\n",
+        engagement.cidr,
+        engagement.iface,
+        runs.iter()
+            .map(|run| format!("`{}` ({})", run.cidr, run.status))
+            .collect::<Vec<String>>()
+            .join(", "),
+        if engagement.authorization.trim().is_empty() {
+            "**not recorded**".to_string()
+        } else {
+            engagement.authorization.clone()
+        }
+    ));
+    md.push_str("| Host | Scope | Type | Open ports | Services |\n");
+    md.push_str("|---|---|---|---|---|\n");
+    for host in &hosts {
+        let services: Vec<&ServiceEvidence> = open_services(host).collect();
+        md.push_str(&format!(
+            "| `{}` | {} | {} | {} | {} |\n",
+            host.ip,
+            if host.excluded { "excluded" } else { "in scope" },
+            device_type(host),
+            services
+                .iter()
+                .map(|service| service.port.to_string())
+                .collect::<Vec<String>>()
+                .join(", "),
+            services
+                .iter()
+                .map(|service| format!(
+                    "{}/{}{}",
+                    service.port,
+                    if service.service.is_empty() {
+                        "unknown"
+                    } else {
+                        &service.service
+                    },
+                    if service.version.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {}", service.version)
+                    }
+                ))
+                .collect::<Vec<String>>()
+                .join(", ")
+        ));
+    }
+    md.push('\n');
+    let coverage = port_coverage(&hosts, &hypotheses);
+
+    if mode != ReportMode::Findings {
+        md.push_str("## Assessment\n\n");
     let mut findings_by_host: HashMap<&str, usize> = HashMap::new();
     for finding in &findings {
         *findings_by_host.entry(finding.host.as_str()).or_default() += 1;
@@ -4011,22 +4104,47 @@ pub fn report(store: Option<&Store>, id: &str) -> Response {
             }
         ));
     }
-    md.push_str("\n## Findings\n\n");
-    if findings.is_empty() {
-        md.push_str("No confirmed findings yet.\n\n");
-    } else {
-        for finding in &findings {
+
+        md.push_str("\n## Per-port coverage\n\n");
+        md.push_str("| Host | Port | Service | Safe | Ran | Confirmed | Negative | Opaque | Manual | Status |\n");
+        md.push_str("|---|---:|---|---:|---:|---:|---:|---:|---:|---|\n");
+        for row in &coverage {
             md.push_str(&format!(
-                "### [{}] {} - `{}` ({})\n\n",
-                finding.severity, finding.title, finding.host, finding.status
+                "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                row["ip"].as_str().unwrap_or(""),
+                row["port"].as_i64().unwrap_or(0),
+                row["service"].as_str().unwrap_or(""),
+                row["safe"].as_u64().unwrap_or(0),
+                row["safe_ran"].as_u64().unwrap_or(0),
+                row["confirmed"].as_u64().unwrap_or(0),
+                row["negative"].as_u64().unwrap_or(0),
+                row["opaque"].as_u64().unwrap_or(0),
+                row["manual"].as_u64().unwrap_or(0),
+                row["status"].as_str().unwrap_or("")
             ));
-            md.push_str(&format!("{}\n\n", finding.evidence));
-            if !finding.remediation.is_empty() {
-                md.push_str(&format!("- Remediation: {}\n\n", finding.remediation));
+        }
+        md.push('\n');
+    }
+
+    if mode != ReportMode::Tests {
+        md.push_str("\n## Findings\n\n");
+        if findings.is_empty() {
+            md.push_str("No confirmed findings yet.\n\n");
+        } else {
+            for finding in &findings {
+                md.push_str(&format!(
+                    "### [{}] {} - `{}` ({})\n\n",
+                    finding.severity, finding.title, finding.host, finding.status
+                ));
+                md.push_str(&format!("{}\n\n", finding.evidence));
+                if !finding.remediation.is_empty() {
+                    md.push_str(&format!("- Remediation: {}\n\n", finding.remediation));
+                }
             }
         }
     }
 
+    if mode != ReportMode::Findings {
     let cell = |value: &str| value.replace('|', "\\|").replace('\n', " ");
     let mut hypothesis_counts: std::collections::HashMap<(String, i32), usize> =
         std::collections::HashMap::new();
@@ -4128,12 +4246,57 @@ pub fn report(store: Option<&Store>, id: &str) -> Response {
         }
     }
 
+    md.push_str("\n## Method chain\n\n");
+    for row in &coverage {
+        let ip = row["ip"].as_str().unwrap_or("");
+        let port = row["port"].as_i64().unwrap_or(0);
+        md.push_str(&format!(
+            "### `{}:{}` — {}\n\n",
+            ip,
+            port,
+            row["service"].as_str().unwrap_or("")
+        ));
+        let mut any = false;
+        for hypothesis in hypotheses
+            .iter()
+            .filter(|hypothesis| {
+                hypothesis.host == ip
+                    && hypothesis.port == port
+                    && hypothesis.check_class == "safe"
+            })
+        {
+            any = true;
+            let result = serde_json::from_str::<Value>(&hypothesis.check_result)
+                .unwrap_or(Value::Null);
+            let verdict = result["verdict"]
+                .as_str()
+                .unwrap_or(hypothesis.check_status.as_str());
+            let summary = result["summary"].as_str().unwrap_or("");
+            md.push_str(&format!(
+                "- `{}` → **{}** — {}\n",
+                hypothesis.check_id, verdict, summary
+            ));
+        }
+        if !any {
+            md.push_str("- No safe method has run on this port.\n");
+        }
+        md.push_str(&format!(
+            "- Manual/other rows: {}\n\n",
+            row["manual"].as_u64().unwrap_or(0)
+        ));
+    }
+    }
+
     Response {
         status: 200,
         content_type: "text/markdown; charset=utf-8",
         headers: vec![(
             "Content-Disposition",
-            format!("attachment; filename=\"vapt-{}.md\"", engagement.id),
+            format!(
+                "attachment; filename=\"vapt-{}-{}.md\"",
+                engagement.id,
+                mode.label()
+            ),
         )],
         body: md.into_bytes(),
     }
@@ -4327,6 +4490,21 @@ mod tests {
         assert_eq!(enumeration.verdict, "negative");
         let administrative = interpret_smb("Discovery — hidden and administrative shares", empty);
         assert_eq!(administrative.verdict, "negative");
+    }
+
+    #[test]
+    fn report_mode_parses_the_three_modes() {
+        let request = |value: &str| crate::Request {
+            method: "GET".to_string(),
+            path: "/".to_string(),
+            params: Vec::new(),
+            body: Vec::new(),
+            query: vec![("mode".to_string(), value.to_string())],
+        };
+        assert_eq!(report_mode(&request("findings")), ReportMode::Findings);
+        assert_eq!(report_mode(&request("tests")), ReportMode::Tests);
+        assert_eq!(report_mode(&request("full")), ReportMode::Full);
+        assert_eq!(report_mode(&request("anything")), ReportMode::Full);
     }
 
     #[test]

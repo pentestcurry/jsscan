@@ -5691,4 +5691,15 @@ so every port shows what the anonymous probes proved instead of being silently u
 Live status: 135 confirmed, 445 confirmed, 902 opaque, 912 opaque. Open findings are
 anonymous SMB session and coercion-relevant MSRPC interfaces, both high.
 
+### 3.189 Three report modes (2026-11-03)
+
+`GET /api/m/netvapt/engagements/{id}/report` accepts `mode=findings|full|tests`. `findings`
+contains the scope/inventory and confirmed findings only; `full` adds the assessment,
+per-port coverage, devices, hypotheses/test cases, check audit and method chain; `tests`
+contains the technical sections without the findings section. The report always lists the
+engagement's IP range, linked runs, authorization, hosts and open ports, so the document
+states what was in scope and what was observed before it states conclusions. The UI exposes
+three links. Live check: findings 8 KB, full 57 KB, tests 49 KB; tests mode has no
+`## Findings`, findings mode has no hypotheses/coverage/audit. 141 server tests pass.
+
 

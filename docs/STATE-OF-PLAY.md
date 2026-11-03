@@ -87,6 +87,13 @@ producing a high finding. 912 joins the VMware check. The engagement now reports
 coverage: **135 confirmed, 445 confirmed, 902 opaque, 912 opaque** — “opaque” means the
 service exists but the anonymous probe could not obtain evidence; it is not a clean result.
 
+**Report modes.** `GET /api/m/netvapt/engagements/{id}/report?mode=…` now produces three
+Markdown reports: `findings` (scope/inventory + confirmed findings), `full` (scope,
+inventory, findings, per-port coverage, devices, test cases, check audit and method chain),
+and `tests` (the same technical sections without the findings section). The engagement page
+links all three. The “method chain” section lists the safe checks that ran per port and their
+verdicts; the autonomous `requires/produces/unlocks` planner is the next step, not yet built.
+
 ---
 
 ## Baseline (2026-10-23, Wave 0)

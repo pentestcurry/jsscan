@@ -258,7 +258,7 @@ impl App {
                 }
             }
             "/api/m/netvapt/engagements/{}/report" => {
-                crate::vapt_assistant::report(self.store.as_ref(), &params[0])
+                crate::vapt_assistant::report(self.store.as_ref(), &params[0], request)
             }
             "/api/m/netvapt/engagements/{}/summary" => {
                 crate::vapt_assistant::summary(self.store.as_ref(), &params[0])
