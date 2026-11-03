@@ -5861,4 +5861,11 @@ with community `public`. Both are `safe`, reviewed, and use the new `udp-ntp`/`u
 kinds. Catalog: 46 implemented/runnable, 1,580 manual. Live: `123/udp` was open|filtered, the
 NTP probe timed out and is recorded inconclusive/opaque; `161/udp` is not open on this host.
 
+### 3.206 Common-use hints for unresolved ports (2026-11-03)
+
+Version-all, HTTP/TLS, and RPC probes still cannot name `5040`, `22551` or `57621`. The
+unresolved table now shows an explicitly unconfirmed common-use hint: `5040` Windows Deployment
+Services/CDPSvc, `57621` Spotify Connect, `22551` dynamic RPC range. These are hints for the
+operator, not findings; the endpoints remain unresolved and not clean.
+
 

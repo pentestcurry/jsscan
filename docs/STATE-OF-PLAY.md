@@ -130,7 +130,8 @@ implemented/runnable methods after adding generic baselines for 25 SMTP, 53 DNS,
 and 389 LDAP; the 1,580 manual scenario rows remain manual because none had tools/interpreter.
 The knowledge routes are registered and report `valid: true`, now 46 runnable after adding
 `ntp-info` and `snmp-public`. The NTP probe on `123/udp` timed out and is recorded opaque;
-SNMP is not open on this host.
+SNMP is not open on this host. Unresolved ports show unconfirmed common-use hints (5040
+WDS/CDPSvc, 57621 Spotify Connect, 22551 dynamic RPC) without turning them into findings.
 
 ---
 

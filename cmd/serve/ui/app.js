@@ -1547,6 +1547,11 @@
       </details>`;
     }).join("");
 
+    const commonUseHints = {
+      5040: "Windows Deployment Services / CDPSvc (unconfirmed)",
+      57621: "Spotify Connect (unconfirmed)",
+      22551: "Dynamic RPC range (unconfirmed)",
+    };
     const unidentifiedRows = unidentified.map((row) => {
       const endpoint = `${row.ip}:${row.port}/${row.proto || "tcp"}`;
       const probe = probeByEndpoint.get(endpoint) || {};
@@ -1557,6 +1562,7 @@
       return `<tr>
         <td class="mono">${esc(endpoint)}</td>
         <td>${esc(row.service || "unknown")}</td>
+        <td>${esc(commonUseHints[row.port] || "No common mapping")}</td>
         <td>${esc(String(row.safe_ran))}/${esc(String(row.safe))}</td>
         <td>${esc(lastProbe)}</td>
         <td>${esc(nextAction)}</td>
@@ -1671,8 +1677,8 @@
           <h3 class="netvapt-sub">Unidentified services (${unidentified.length})</h3>
           <p class="muted">These ports answered but no service name is proven. They are unresolved, not clean.</p>
           <table class="table netvapt-table">
-            <thead><tr><th>Endpoint</th><th>Service</th><th>Safe checks</th><th>Last probe</th><th>Next</th><th>State</th></tr></thead>
-            <tbody>${unidentifiedRows || `<tr><td colspan="6" class="muted">Every discovered service has a name.</td></tr>`}</tbody>
+            <thead><tr><th>Endpoint</th><th>Service</th><th>Common use (unconfirmed)</th><th>Safe checks</th><th>Last probe</th><th>Next</th><th>State</th></tr></thead>
+            <tbody>${unidentifiedRows || `<tr><td colspan="7" class="muted">Every discovered service has a name.</td></tr>`}</tbody>
           </table>
         </div>
 
