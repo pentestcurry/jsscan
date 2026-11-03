@@ -92,6 +92,15 @@ pub struct EngagementFinding {
     pub title: String,
     pub severity: String,
     pub status: String,
+    /// `finding` for actionable risk, `observation` for discovery/inventory evidence.
+    pub kind: String,
+    pub port: i64,
+    pub proto: String,
+    pub service: String,
+    pub check_id: String,
+    pub confidence: String,
+    /// Human summary; `evidence` keeps the raw tool output.
+    pub summary: String,
     pub evidence: String,
     pub remediation: String,
     pub created_at: String,
@@ -620,10 +629,15 @@ impl Store {
         self.db().execute(
             "INSERT INTO engagement_findings
                (id, engagement_id, hypothesis_id, host, title, severity, status,
+                kind, port, proto, service, check_id, confidence, summary,
                 evidence, remediation, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                     ?15, ?16, ?17, ?18)
              ON CONFLICT(engagement_id, hypothesis_id) DO UPDATE SET
                title=excluded.title, severity=excluded.severity, status=excluded.status,
+               kind=excluded.kind, port=excluded.port, proto=excluded.proto,
+               service=excluded.service, check_id=excluded.check_id,
+               confidence=excluded.confidence, summary=excluded.summary,
                evidence=excluded.evidence, remediation=excluded.remediation,
                updated_at=excluded.updated_at",
             rusqlite::params![
@@ -634,6 +648,13 @@ impl Store {
                 finding.title,
                 finding.severity,
                 finding.status,
+                finding.kind,
+                finding.port,
+                finding.proto,
+                finding.service,
+                finding.check_id,
+                finding.confidence,
+                finding.summary,
                 finding.evidence,
                 finding.remediation,
                 finding.created_at,
@@ -678,6 +699,7 @@ impl Store {
         let conn = self.read_db();
         let mut stmt = conn.prepare(
             "SELECT id, engagement_id, hypothesis_id, host, title, severity, status,
+                    kind, port, proto, service, check_id, confidence, summary,
                     evidence, remediation, created_at, updated_at
              FROM engagement_findings WHERE engagement_id=?1
              ORDER BY host, created_at",
@@ -691,10 +713,17 @@ impl Store {
                 title: read_text(row, 4)?,
                 severity: read_text(row, 5)?,
                 status: read_text(row, 6)?,
-                evidence: read_text(row, 7)?,
-                remediation: read_text(row, 8)?,
-                created_at: read_text(row, 9)?,
-                updated_at: read_text(row, 10)?,
+                kind: read_text(row, 7)?,
+                port: row.get(8)?,
+                proto: read_text(row, 9)?,
+                service: read_text(row, 10)?,
+                check_id: read_text(row, 11)?,
+                confidence: read_text(row, 12)?,
+                summary: read_text(row, 13)?,
+                evidence: read_text(row, 14)?,
+                remediation: read_text(row, 15)?,
+                created_at: read_text(row, 16)?,
+                updated_at: read_text(row, 17)?,
             })
         })?;
         let mut out = Vec::new();
@@ -856,6 +885,13 @@ mod tests {
             title: "SMB signing is not required".into(),
             severity: "high".into(),
             status: "open".into(),
+            kind: "finding".into(),
+            port: 445,
+            proto: "tcp".into(),
+            service: "microsoft-ds".into(),
+            check_id: "smb2-security-mode".into(),
+            confidence: "medium".into(),
+            summary: "Signing is disabled.".into(),
             evidence: "signing: disabled".into(),
             remediation: "Require signing.".into(),
             created_at: stamp.clone(),

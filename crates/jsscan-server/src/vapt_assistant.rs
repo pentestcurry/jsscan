@@ -3601,6 +3601,43 @@ fn check_view(check: &EngagementCheck) -> Value {
     })
 }
 
+fn is_observation_finding(finding: &EngagementFinding) -> bool {
+    finding.kind == "observation"
+        || (finding.kind.is_empty() && finding_kind(&finding.title, &finding.severity) == "observation")
+}
+
+fn finding_endpoint(finding: &EngagementFinding) -> String {
+    if finding.port > 0 {
+        format!(
+            "{}:{}/{}",
+            finding.host,
+            finding.port,
+            if finding.proto.is_empty() {
+                "tcp"
+            } else {
+                &finding.proto
+            }
+        )
+    } else {
+        finding.host.clone()
+    }
+}
+
+fn finding_kind(title: &str, severity: &str) -> &'static str {
+    if severity == "info"
+        || matches!(
+            title,
+            "Deep-discovered endpoint identified"
+                | "Dynamic endpoint identified"
+                | "Deep discovery found open endpoints"
+        )
+    {
+        "observation"
+    } else {
+        "finding"
+    }
+}
+
 fn finding_view(finding: &EngagementFinding) -> Value {
     json!({
         "id": finding.id,
@@ -3609,6 +3646,13 @@ fn finding_view(finding: &EngagementFinding) -> Value {
         "title": finding.title,
         "severity": finding.severity,
         "status": finding.status,
+        "kind": finding.kind,
+        "port": finding.port,
+        "proto": finding.proto,
+        "service": finding.service,
+        "check_id": finding.check_id,
+        "confidence": finding.confidence,
+        "summary": finding.summary,
         "evidence": finding.evidence,
         "remediation": finding.remediation,
         "created_at": finding.created_at,
@@ -3820,6 +3864,17 @@ pub fn run_check(store: Option<&Store>, engagement_id: &str, hypothesis_id: &str
                 title: outcome.title.clone(),
                 severity: outcome.severity.clone(),
                 status: "open".to_string(),
+                kind: finding_kind(&outcome.title, &outcome.severity).to_string(),
+                port: hypothesis.port,
+                proto: if hypothesis.proto.is_empty() {
+                    "tcp".to_string()
+                } else {
+                    hypothesis.proto.clone()
+                },
+                service: hypothesis.service.clone(),
+                check_id: hypothesis.check_id.clone(),
+                confidence: hypothesis.confidence.clone(),
+                summary: outcome.summary.clone(),
                 evidence: outcome.evidence.clone(),
                 remediation: outcome.remediation.clone(),
                 created_at: stamp.clone(),
@@ -4892,6 +4947,14 @@ pub fn report(store: Option<&Store>, id: &str, request: &Request) -> Response {
     let all_hypotheses = store.hypotheses(id).unwrap_or_default();
     let hypotheses = visible_hypotheses(&all_hypotheses, &hosts);
     let findings = store.findings(id).unwrap_or_default();
+    let actionable_findings: Vec<&EngagementFinding> = findings
+        .iter()
+        .filter(|finding| !is_observation_finding(finding))
+        .collect();
+    let observations: Vec<&EngagementFinding> = findings
+        .iter()
+        .filter(|finding| is_observation_finding(finding))
+        .collect();
     let checks = store.engagement_checks(id, 200).unwrap_or_default();
     let runs = store.net_runs_for_engagement(id).unwrap_or_default();
     let mode = report_mode(request);
@@ -4942,7 +5005,11 @@ pub fn report(store: Option<&Store>, id: &str, request: &Request) -> Response {
         checks.len()
     ));
     if mode != ReportMode::Tests {
-        md.push_str(&format!("- Findings: {}\n", findings.len()));
+        md.push_str(&format!(
+            "- Findings: {}\n- Observations: {}\n",
+            actionable_findings.len(),
+            observations.len()
+        ));
     }
     md.push('\n');
 
@@ -5001,7 +5068,7 @@ pub fn report(store: Option<&Store>, id: &str, request: &Request) -> Response {
     if mode != ReportMode::Findings {
         md.push_str("## Assessment\n\n");
     let mut findings_by_host: HashMap<&str, usize> = HashMap::new();
-    for finding in &findings {
+    for finding in &actionable_findings {
         *findings_by_host.entry(finding.host.as_str()).or_default() += 1;
     }
     md.push_str(
@@ -5070,19 +5137,50 @@ pub fn report(store: Option<&Store>, id: &str, request: &Request) -> Response {
 
     if mode != ReportMode::Tests {
         md.push_str("\n## Findings\n\n");
-        if findings.is_empty() {
-            md.push_str("No confirmed findings yet.\n\n");
+        if actionable_findings.is_empty() {
+            md.push_str("No actionable findings yet.\n\n");
         } else {
-            for finding in &findings {
+            for finding in &actionable_findings {
+                let endpoint = finding_endpoint(finding);
                 md.push_str(&format!(
                     "### [{}] {} - `{}` ({})\n\n",
-                    finding.severity, finding.title, finding.host, finding.status
+                    finding.severity, finding.title, endpoint, finding.status
                 ));
-                md.push_str(&format!("{}\n\n", finding.evidence));
+                if !finding.service.is_empty() {
+                    md.push_str(&format!("- Service: `{}`\n", finding.service));
+                }
+                if !finding.check_id.is_empty() {
+                    md.push_str(&format!("- Check: `{}`\n", finding.check_id));
+                }
+                if !finding.confidence.is_empty() {
+                    md.push_str(&format!("- Confidence: {}\n", finding.confidence));
+                }
+                if !finding.summary.is_empty() {
+                    md.push_str(&format!("- Summary: {}\n", finding.summary));
+                }
+                md.push_str(&format!("\n{}\n\n", finding.evidence));
                 if !finding.remediation.is_empty() {
                     md.push_str(&format!("- Remediation: {}\n\n", finding.remediation));
                 }
             }
+        }
+    }
+
+    if mode != ReportMode::Findings {
+        md.push_str("\n## Observations\n\n");
+        if observations.is_empty() {
+            md.push_str("No observations.\n\n");
+        } else {
+            for finding in &observations {
+                md.push_str(&format!(
+                    "- `{}` — {} ({}, {})\n",
+                    finding_endpoint(finding),
+                    finding.title,
+                    finding.severity,
+                    finding.status
+                ));
+            }
+            md.push('\n');
         }
     }
 

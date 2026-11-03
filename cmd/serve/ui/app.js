@@ -1264,16 +1264,19 @@
       "Deep discovery found open endpoints",
     ]);
     const isObservation = (finding) =>
-      finding.severity === "info" || observationTitles.has(finding.title);
+      finding.kind === "observation" ||
+      (!finding.kind && (finding.severity === "info" || observationTitles.has(finding.title)));
     const actionableFindings = sortedFindings.filter((finding) => !isObservation(finding));
     const observations = sortedFindings.filter(isObservation);
     const endpointFor = (finding) => {
+      if (finding.port) return `${finding.host}:${finding.port}/${finding.proto || "tcp"}`;
       const hypothesis = hypothesisById.get(finding.hypothesis_id);
       if (!hypothesis) return finding.host;
       if (!hypothesis.port) return hypothesis.host;
       return `${hypothesis.host}:${hypothesis.port}/${hypothesis.proto || "tcp"}`;
     };
     const serviceFor = (finding) => {
+      if (finding.service) return finding.service;
       const hypothesis = hypothesisById.get(finding.hypothesis_id);
       return hypothesis?.service || "";
     };
@@ -1503,10 +1506,11 @@
           <span class="badge ${status === "resolved" ? "ok" : "bad"}">${esc(status)}</span>
         </header>
         <p class="muted">
-          ${hypothesis?.check_id ? `Check: <code>${esc(hypothesis.check_id)}</code> · ` : ""}
-          ${hypothesis?.confidence ? `Confidence: ${esc(hypothesis.confidence)} · ` : ""}
+          ${finding.check_id ? `Check: <code>${esc(finding.check_id)}</code> · ` : ""}
+          ${finding.confidence ? `Confidence: ${esc(finding.confidence)} · ` : ""}
           ${hypothesis?.check_status ? `Status: ${esc(hypothesis.check_status)}` : ""}
         </p>
+        ${finding.summary ? `<p>${esc(finding.summary)}</p>` : ""}
         ${finding.remediation ? `<p><strong>Fix:</strong> ${esc(finding.remediation)}</p>` : ""}
         <details>
           <summary class="muted">Show raw evidence</summary>

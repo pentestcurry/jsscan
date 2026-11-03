@@ -119,6 +119,8 @@ called clean. Command timeouts are now recorded as `done` / `inconclusive` with 
 evidence, so a silent service is opaque rather than an execution error. The Findings tab now
 separates 4 actionable findings from 22 grouped observations and lists 4 unidentified TCP
 services as unresolved; raw evidence is collapsed and each finding shows its endpoint/check.
+Finding rows now persist `kind`, port/proto/service, check id, confidence and summary; the API,
+UI and all three report modes use the same 4-finding / 22-observation split.
 
 ---
 

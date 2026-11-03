@@ -5798,4 +5798,14 @@ raw evidence is behind a disclosure instead of being the main body. Live counts:
 22 observations, 20 endpoints covered. This is a UI-only split; the next step is persisting
 `kind`, endpoint metadata and confidence on the finding row so the three report modes match.
 
+### 3.199 Finding rows carry kind, endpoint and confidence (2026-11-03)
+
+`engagement_findings` now stores `kind` (`finding`/`observation`), `port`, `proto`, `service`,
+`check_id`, `confidence` and `summary`. Existing rows are migrated: info findings become
+observations, and endpoint fields are backfilled from the linked hypothesis. The API finding
+view exposes all fields; the UI classifies from `kind` and shows endpoint/check/confidence; the
+Markdown `findings` mode lists only actionable findings, while `full` adds the Observations
+section and `tests` omits the Findings section but keeps observations. Live API split: 4
+findings, 22 observations.
+
 

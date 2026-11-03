@@ -323,6 +323,13 @@ CREATE TABLE IF NOT EXISTS engagement_findings (
   title TEXT NOT NULL,
   severity TEXT NOT NULL DEFAULT 'info',
   status TEXT NOT NULL DEFAULT 'open',
+  kind TEXT NOT NULL DEFAULT 'finding',
+  port INTEGER NOT NULL DEFAULT 0,
+  proto TEXT NOT NULL DEFAULT 'tcp',
+  service TEXT NOT NULL DEFAULT '',
+  check_id TEXT NOT NULL DEFAULT '',
+  confidence TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
   evidence TEXT NOT NULL DEFAULT '',
   remediation TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
@@ -473,6 +480,23 @@ pub const ADDED_COLUMNS: &[&str] = &[
     // Deep discovery stored the protocol in the service label before the column
     // existed. Keep the old rows correct across the migration.
     r#"UPDATE engagement_hypotheses SET proto='udp' WHERE service LIKE 'udp/%'"#,
+    // Findings now carry the endpoint and the finding/observation split, so the
+    // report and the dashboard classify the same row the same way.
+    r#"ALTER TABLE engagement_findings ADD COLUMN kind TEXT NOT NULL DEFAULT 'finding'"#,
+    r#"ALTER TABLE engagement_findings ADD COLUMN port INTEGER NOT NULL DEFAULT 0"#,
+    r#"ALTER TABLE engagement_findings ADD COLUMN proto TEXT NOT NULL DEFAULT 'tcp'"#,
+    r#"ALTER TABLE engagement_findings ADD COLUMN service TEXT NOT NULL DEFAULT ''"#,
+    r#"ALTER TABLE engagement_findings ADD COLUMN check_id TEXT NOT NULL DEFAULT ''"#,
+    r#"ALTER TABLE engagement_findings ADD COLUMN confidence TEXT NOT NULL DEFAULT ''"#,
+    r#"ALTER TABLE engagement_findings ADD COLUMN summary TEXT NOT NULL DEFAULT ''"#,
+    r#"UPDATE engagement_findings SET kind='observation' WHERE severity='info'"#,
+    r#"UPDATE engagement_findings SET
+         port=COALESCE((SELECT h.port FROM engagement_hypotheses h WHERE h.id=engagement_findings.hypothesis_id), 0),
+         proto=COALESCE((SELECT h.proto FROM engagement_hypotheses h WHERE h.id=engagement_findings.hypothesis_id), 'tcp'),
+         service=COALESCE((SELECT h.service FROM engagement_hypotheses h WHERE h.id=engagement_findings.hypothesis_id), ''),
+         check_id=COALESCE((SELECT h.check_id FROM engagement_hypotheses h WHERE h.id=engagement_findings.hypothesis_id), ''),
+         confidence=COALESCE((SELECT h.confidence FROM engagement_hypotheses h WHERE h.id=engagement_findings.hypothesis_id), '')
+       WHERE port=0"#,
     r#"ALTER TABLE engagement_hypotheses ADD COLUMN service TEXT NOT NULL DEFAULT ''"#,
     r#"ALTER TABLE engagement_hypotheses ADD COLUMN check_id TEXT NOT NULL DEFAULT ''"#,
     r#"ALTER TABLE engagement_hypotheses ADD COLUMN check_class TEXT NOT NULL DEFAULT 'safe'"#,
