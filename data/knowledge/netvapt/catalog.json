@@ -38,7 +38,7 @@
     "vmware-auth-exposed",
     "version-lead"
   ],
-  "knowledge_version": "netvapt-20261103-92b231d66c62",
+  "knowledge_version": "netvapt-20261103-d56e9606732b",
   "methods": [
     {
       "box": "Both",
@@ -2772,6 +2772,7 @@
       "check": "nmap -Pn -p{port} --script ftp-anon {ip}",
       "claim": "FTP is exposed on {ip}:{port}",
       "confidence": "medium",
+      "cost": "",
       "cpes": [],
       "gain": "medium",
       "id": "netvapt.21.ftp-exposed",
@@ -2784,12 +2785,15 @@
       "ports": [
         21
       ],
+      "produces": "",
       "products": [],
       "proto": "",
       "rationale": "Cleartext file transfer; anonymous access may also be allowed.",
+      "reliability": "",
+      "requires": "",
       "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "ffb83896e27841e78d37de6038dc588146915b68e947f205b049d6a5fa630745",
+      "row_hash": "0c894c65faff9858649e4ae20f473588f8fb0cca0db9a5d49763f666e1f8a7b3",
       "safety": "safe",
       "service": "",
       "services": [
@@ -2811,6 +2815,7 @@
           "kind": "tcp-banner"
         }
       ],
+      "unlocks": "",
       "versions": []
     },
     {
@@ -6002,6 +6007,7 @@
       "check": "nmap -Pn -p{port} -sV {ip}",
       "claim": "SSH is exposed on {ip}:{port}",
       "confidence": "medium",
+      "cost": "",
       "cpes": [],
       "gain": "medium",
       "id": "netvapt.22.ssh-exposed",
@@ -6014,12 +6020,15 @@
       "ports": [
         22
       ],
+      "produces": "",
       "products": [],
       "proto": "",
       "rationale": "Remote shell is reachable; verify the version and password policy.",
+      "reliability": "",
+      "requires": "",
       "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "5d25812b1bdec4d223daf19ab8ea494fefb9e6a6be1148eb91258dd20a220c12",
+      "row_hash": "b67e7a3f2640d19fef9a589058e3d28699c70a72db300b18e0bb08d10e17f508",
       "safety": "safe",
       "service": "",
       "services": [
@@ -6040,6 +6049,7 @@
           "kind": "tcp-banner"
         }
       ],
+      "unlocks": "",
       "versions": []
     },
     {
@@ -8146,6 +8156,7 @@
       "check": "nmap -Pn -p{port} -sV {ip}",
       "claim": "Telnet is exposed on {ip}:{port}",
       "confidence": "medium",
+      "cost": "",
       "cpes": [],
       "gain": "high",
       "id": "netvapt.23.telnet-exposed",
@@ -8158,12 +8169,15 @@
       "ports": [
         23
       ],
+      "produces": "",
       "products": [],
       "proto": "",
       "rationale": "Cleartext remote shell: credentials and session data cross the wire.",
+      "reliability": "",
+      "requires": "",
       "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "d5abcfe1da254dfd665cad72f30fb531147559d1ed999528478f667e1f88f948",
+      "row_hash": "08f4bc552349115c71a77a85201683740eb1f5e29898ba4725e10d11f4451e2e",
       "safety": "safe",
       "service": "",
       "services": [
@@ -8181,6 +8195,7 @@
           "kind": "tcp-banner"
         }
       ],
+      "unlocks": "",
       "versions": []
     },
     {
@@ -13962,6 +13977,7 @@
       "check": "nmap -Pn -p{port} --script http-title,http-headers {ip}",
       "claim": "HTTP service may expose an admin panel or version details on {ip}:{port}",
       "confidence": "medium",
+      "cost": "",
       "cpes": [],
       "gain": "medium",
       "id": "netvapt.80.http-surface",
@@ -13977,12 +13993,15 @@
         8080,
         8443
       ],
+      "produces": "",
       "products": [],
       "proto": "",
       "rationale": "Title and headers often identify an admin surface or an outdated server.",
+      "reliability": "",
+      "requires": "",
       "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "ca7f00953f0d4293cfec70f2bac075389c6bdc59dd97d4f8cedb01f67d679044",
+      "row_hash": "3d9ed38b7973581f4236e62845a17113b54f019b90ab201d7c64f69dcb5c4c71",
       "safety": "safe",
       "service": "",
       "services": [
@@ -14010,6 +14029,7 @@
           "path": "/"
         }
       ],
+      "unlocks": "",
       "versions": []
     },
     {
@@ -20841,6 +20861,7 @@
       "check": "impacket-rpcdump {ip}",
       "claim": "MSRPC endpoint mapper is exposed on {ip}:{port}",
       "confidence": "medium",
+      "cost": "low",
       "cpes": [],
       "gain": "medium",
       "id": "netvapt.135.msrpc-exposed",
@@ -20853,12 +20874,15 @@
       "ports": [
         135
       ],
+      "produces": "rpcdump:endpoints,rpcdump:coercion,dynamic_ports",
       "products": [],
       "proto": "",
       "rationale": "The endpoint mapper answers anonymous endpoint enumeration; the list identifies management services and coercion-relevant interfaces.",
+      "reliability": "high",
+      "requires": "port:135",
       "reviewed_at": "2026-11-03",
       "rollback": "",
-      "row_hash": "3f10f480c909e8be3e1439eb9487a363b9092c7ab2c4adac09f523ace44f7925",
+      "row_hash": "517d5bd93d234b523031c917c967d3ea1669c420cc2abd6617bd551fc0af4982",
       "safety": "safe",
       "service": "",
       "services": [
@@ -20879,6 +20903,7 @@
           "kind": "tcp-banner"
         }
       ],
+      "unlocks": "dynamic-service",
       "versions": []
     },
     {
@@ -29740,6 +29765,7 @@
       "check": "nmap -Pn -p{port} --script ssl-cert,ssl-enum-ciphers {ip}",
       "claim": "TLS endpoint needs certificate and protocol validation on {ip}:{port}",
       "confidence": "medium",
+      "cost": "",
       "cpes": [],
       "gain": "medium",
       "id": "netvapt.443.tls-endpoint",
@@ -29757,12 +29783,15 @@
         995,
         8443
       ],
+      "produces": "",
       "products": [],
       "proto": "",
       "rationale": "Expiry, SAN mismatch, self-signing or weak protocol versions are common and observable.",
+      "reliability": "",
+      "requires": "",
       "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "56b327747ee4cd6d34f540d4af377f16d7be79c3abfe6b30c5e456b3f74fa4cb",
+      "row_hash": "c52a6ad870fcbaba731ff27bb993f1d723d88f6d85533c4c52887b3e4eb5302d",
       "safety": "safe",
       "service": "",
       "services": [
@@ -29790,6 +29819,7 @@
           "kind": "tcp-banner"
         }
       ],
+      "unlocks": "",
       "versions": []
     },
     {
@@ -32123,6 +32153,7 @@
       "check": "nmap -Pn -p{port} --script smb-os-discovery {ip}",
       "claim": "SMB may disclose OS, hostname or domain details",
       "confidence": "medium",
+      "cost": "",
       "cpes": [],
       "gain": "medium",
       "id": "netvapt.445.smb-discovery",
@@ -32136,12 +32167,15 @@
         445,
         139
       ],
+      "produces": "",
       "products": [],
       "proto": "",
       "rationale": "SMB negotiation often exposes the Windows build and domain, which sharpens the next checks.",
+      "reliability": "",
+      "requires": "",
       "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "46113596dc7cec7afeb16104b8ed4db79cfe8e26095cf033d981c5119e05c487",
+      "row_hash": "c278927c9057c27e9948c87a465159864c845e7df5aa5780bdd49abf61ea1585",
       "safety": "safe",
       "service": "",
       "services": [
@@ -32168,12 +32202,14 @@
           "kind": "tcp-banner"
         }
       ],
+      "unlocks": "",
       "versions": []
     },
     {
       "check": "nmap -Pn -p{port} --script smb2-security-mode {ip}",
       "claim": "SMB signing may not be required on {ip}:{port}",
       "confidence": "medium",
+      "cost": "",
       "cpes": [],
       "gain": "high",
       "id": "netvapt.445.smb-signing",
@@ -32187,12 +32223,15 @@
         445,
         139
       ],
+      "produces": "",
       "products": [],
       "proto": "",
       "rationale": "SMB is reachable. If signing is not required, an on-path attacker can relay the session.",
+      "reliability": "",
+      "requires": "",
       "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "ee2c9dc579323dd91de5a7e0b93a82c2d4af56da3d72e32cd2789215d029d753",
+      "row_hash": "62935e40fb20cd921aa4db882d889e7c7ac0464c13601274d8fb3b2937722517",
       "safety": "safe",
       "service": "",
       "services": [
@@ -32216,12 +32255,14 @@
           "kind": "tcp-banner"
         }
       ],
+      "unlocks": "",
       "versions": []
     },
     {
       "check": "nmap -Pn -p{port} --script smb-protocols {ip}",
       "claim": "SMBv1 may be enabled on {ip}:{port}",
       "confidence": "medium",
+      "cost": "",
       "cpes": [],
       "gain": "high",
       "id": "netvapt.445.smbv1",
@@ -32235,12 +32276,15 @@
         445,
         139
       ],
+      "produces": "",
       "products": [],
       "proto": "",
       "rationale": "The SMB service is reachable; legacy SMBv1 is unsafe and should be disabled.",
+      "reliability": "",
+      "requires": "",
       "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "12ff1119419eedcc55b186ced6e8eb103ce7743fcddadecf7978ecaa8b1560e3",
+      "row_hash": "e159686b5738d7abed20554c4792671657e0158502a90fd70e208c86eac90e3c",
       "safety": "safe",
       "service": "",
       "services": [
@@ -32264,6 +32308,7 @@
           "kind": "tcp-banner"
         }
       ],
+      "unlocks": "",
       "versions": []
     },
     {
@@ -32305,6 +32350,7 @@
       "check": "nmap -Pn -p{port} -sV {ip}",
       "claim": "Printer service is exposed on {ip}:{port}",
       "confidence": "medium",
+      "cost": "",
       "cpes": [],
       "gain": "medium",
       "id": "netvapt.631.printer-exposed",
@@ -32318,12 +32364,15 @@
         631,
         9100
       ],
+      "produces": "",
       "products": [],
       "proto": "",
       "rationale": "IPP or raw printing is reachable; unauthenticated printing and information disclosure are common.",
+      "reliability": "",
+      "requires": "",
       "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "95e6f9cb1416ae39f1523d772f6a66cf60412e4de64832c2dc756546541e8ddc",
+      "row_hash": "c8b26d690b031950e4b11a43a94105c43937cc1f77f9a46fbc560e401eb5b26d",
       "safety": "safe",
       "service": "",
       "services": [
@@ -32342,12 +32391,14 @@
           "kind": "tcp-banner"
         }
       ],
+      "unlocks": "",
       "versions": []
     },
     {
       "check": "nmap -Pn -p{port} --script vmware-version {ip}",
       "claim": "VMware Authentication Daemon is exposed on {ip}:{port}",
       "confidence": "medium",
+      "cost": "",
       "cpes": [],
       "gain": "high",
       "id": "netvapt.902.vmware-auth-exposed",
@@ -32363,12 +32414,15 @@
         912,
         8222
       ],
+      "produces": "",
       "products": [],
       "proto": "",
       "rationale": "The VMware management service is reachable; management interfaces should be isolated and its version reviewed.",
+      "reliability": "",
+      "requires": "",
       "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "1256f5bbd222a2ac0725e354fe1a221873967808bd2ff974d2926f3c77d74f2c",
+      "row_hash": "78dbc515e5c644da62334ea3bc87a85376f3b4beb80d571b9dd2abedd33b0337",
       "safety": "safe",
       "service": "",
       "services": [
@@ -32390,6 +32444,7 @@
           "kind": "tcp-banner"
         }
       ],
+      "unlocks": "",
       "versions": []
     },
     {
@@ -33516,6 +33571,7 @@
       "check": "nmap -Pn -p{port} -sV {ip}",
       "claim": "Database service is exposed on {ip}:{port}",
       "confidence": "medium",
+      "cost": "",
       "cpes": [],
       "gain": "high",
       "id": "netvapt.1433.database-exposed",
@@ -33531,12 +33587,15 @@
         3306,
         5432
       ],
+      "produces": "",
       "products": [],
       "proto": "",
       "rationale": "A database port is reachable from the assessed segment; authentication and network ACLs need review.",
+      "reliability": "",
+      "requires": "",
       "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "bb39d60af05bba500726f0533d20edf4e918a74ec4111541b4b0d8b9980fe4af",
+      "row_hash": "4bd5b04f6e6b3e5bd69151c4a7f83189de21f71be5b94d019b757745e2110f9e",
       "safety": "safe",
       "service": "",
       "services": [
@@ -33560,6 +33619,7 @@
           "kind": "tcp-banner"
         }
       ],
+      "unlocks": "",
       "versions": []
     },
     {
@@ -38151,6 +38211,7 @@
       "check": "showmount -e {ip}",
       "claim": "NFS export may be readable on {ip}",
       "confidence": "medium",
+      "cost": "",
       "cpes": [],
       "gain": "high",
       "id": "netvapt.2049.nfs-exposed",
@@ -38163,12 +38224,15 @@
       "ports": [
         2049
       ],
+      "produces": "",
       "products": [],
       "proto": "",
       "rationale": "NFS is reachable; exports are sometimes world-readable or writable.",
+      "reliability": "",
+      "requires": "",
       "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "eb01d046cceffc6853b95872c87d7d606528e5e24aa5d8bad77d1000d6091bd6",
+      "row_hash": "2e8b8a504534ca21c5706b9f1b95d834faaa17ec906b645efafc3fda16f4e5c0",
       "safety": "safe",
       "service": "",
       "services": [
@@ -38186,6 +38250,7 @@
           "kind": "showmount"
         }
       ],
+      "unlocks": "",
       "versions": []
     },
     {
@@ -42987,6 +43052,7 @@
       "check": "nmap -Pn -p{port} --script rdp-ntlm-info {ip}",
       "claim": "RDP is exposed on {ip}:{port}",
       "confidence": "medium",
+      "cost": "",
       "cpes": [],
       "gain": "high",
       "id": "netvapt.3389.rdp-exposed",
@@ -42999,12 +43065,15 @@
       "ports": [
         3389
       ],
+      "produces": "",
       "products": [],
       "proto": "",
       "rationale": "Remote Desktop is reachable from the assessed segment; NLA and TLS posture are not yet verified.",
+      "reliability": "",
+      "requires": "",
       "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "fb107483da8a205baad3392f40d1d187d42cff83c3a0c4839c217940830eda73",
+      "row_hash": "520e41cf91339e0e03749bada45123e425524922697741fb8f489083b1064bcc",
       "safety": "safe",
       "service": "",
       "services": [
@@ -43027,6 +43096,7 @@
           "kind": "tcp-banner"
         }
       ],
+      "unlocks": "",
       "versions": []
     },
     {
@@ -47898,6 +47968,7 @@
       "check": "nmap -Pn -p{port} --script vnc-info {ip}",
       "claim": "VNC is exposed on {ip}:{port}",
       "confidence": "medium",
+      "cost": "",
       "cpes": [],
       "gain": "high",
       "id": "netvapt.5900.vnc-exposed",
@@ -47910,12 +47981,15 @@
       "ports": [
         5900
       ],
+      "produces": "",
       "products": [],
       "proto": "",
       "rationale": "Remote desktop is reachable; authentication strength is not yet verified.",
+      "reliability": "",
+      "requires": "",
       "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "af90b0a667912fd5369dffe443670776fdf4648d2f1b8661076eec64def8fb28",
+      "row_hash": "3cebf38ee2b7f1bce23ddc36e7e51df66331658b81b2083b202147fa04920ff5",
       "safety": "safe",
       "service": "",
       "services": [
@@ -47937,12 +48011,14 @@
           "kind": "tcp-banner"
         }
       ],
+      "unlocks": "",
       "versions": []
     },
     {
       "check": "curl -s -o /dev/null -w '%{http_code}' http://{ip}:{port}/wsman",
       "claim": "WinRM is exposed on {ip}:{port}",
       "confidence": "medium",
+      "cost": "",
       "cpes": [],
       "gain": "high",
       "id": "netvapt.5985.winrm-exposed",
@@ -47956,12 +48032,15 @@
         5985,
         5986
       ],
+      "produces": "",
       "products": [],
       "proto": "",
       "rationale": "Remote management is reachable; confirm authentication and HTTP/TLS configuration.",
+      "reliability": "",
+      "requires": "",
       "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "7d27d3b9ed7a7454873e5c6248f34804029dec236b53635d2181d81653760084",
+      "row_hash": "8b0e50c4960dd4e30cc43889c5fc8e5ded1c97b4e82819fc52e546177abf2cc2",
       "safety": "safe",
       "service": "",
       "services": [
@@ -47984,6 +48063,7 @@
           "kind": "tcp-banner"
         }
       ],
+      "unlocks": "",
       "versions": []
     },
     {
@@ -49565,6 +49645,7 @@
       "check": "redis-cli -h {ip} -p {port} PING",
       "claim": "Redis may be unauthenticated on {ip}:{port}",
       "confidence": "medium",
+      "cost": "",
       "cpes": [],
       "gain": "high",
       "id": "netvapt.6379.redis-open",
@@ -49577,12 +49658,15 @@
       "ports": [
         6379
       ],
+      "produces": "",
       "products": [],
       "proto": "",
       "rationale": "Redis is reachable. PING/INFO often work without authentication when exposed.",
+      "reliability": "",
+      "requires": "",
       "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "7d28430f0402a25a59ca5e475886046a7e544e350557d63d74f3acd592a7fa87",
+      "row_hash": "2027ce15a8b3de7401c180b86cb7da43345cbf7725c68c882cf9f5e230a37ad7",
       "safety": "safe",
       "service": "",
       "services": [
@@ -49604,6 +49688,7 @@
           "kind": "tcp-probe"
         }
       ],
+      "unlocks": "",
       "versions": []
     },
     {
@@ -52900,6 +52985,7 @@
       "check": "curl -s http://{ip}:{port}/",
       "claim": "Elasticsearch may be unauthenticated on {ip}:{port}",
       "confidence": "medium",
+      "cost": "",
       "cpes": [],
       "gain": "high",
       "id": "netvapt.9200.elastic-open",
@@ -52912,12 +52998,15 @@
       "ports": [
         9200
       ],
+      "produces": "",
       "products": [],
       "proto": "",
       "rationale": "The HTTP API is reachable; the root document often leaks cluster details.",
+      "reliability": "",
+      "requires": "",
       "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "4f703ff170daa20306f7994325969a97987a2d634baf894b9bef0d06456f5fee",
+      "row_hash": "a4ae3eecb1882ce2e37c5e1bfc72140dffb49f4e68f1696e5ab748779803ce44",
       "safety": "safe",
       "service": "",
       "services": [
@@ -52936,6 +53025,7 @@
           "path": "/"
         }
       ],
+      "unlocks": "",
       "versions": []
     },
     {
@@ -55357,6 +55447,7 @@
       "check": "printf 'stats\\r\\n' | nc {ip} {port}",
       "claim": "Memcached is exposed on {ip}:{port}",
       "confidence": "medium",
+      "cost": "",
       "cpes": [],
       "gain": "high",
       "id": "netvapt.11211.memcached-open",
@@ -55369,12 +55460,15 @@
       "ports": [
         11211
       ],
+      "produces": "",
       "products": [],
       "proto": "",
       "rationale": "Memcached has no authentication; stats and cached data may be readable.",
+      "reliability": "",
+      "requires": "",
       "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "49bf3d9fbb21ce22d6fc777b59a8d47e9b2a02a9876947bb100629c3ca2005a8",
+      "row_hash": "b3d6ce1ca4d5a8ddc01106cfb8d400d6bf49a962cb5ab2caed88ba226755f8ed",
       "safety": "safe",
       "service": "",
       "services": [
@@ -55396,6 +55490,7 @@
           "kind": "tcp-probe"
         }
       ],
+      "unlocks": "",
       "versions": []
     },
     {
@@ -57607,6 +57702,7 @@
       "check": "mongosh --host {ip} --port {port} --eval 'db.version()'",
       "claim": "MongoDB may allow unauthenticated access on {ip}:{port}",
       "confidence": "medium",
+      "cost": "",
       "cpes": [],
       "gain": "high",
       "id": "netvapt.27017.mongo-open",
@@ -57619,12 +57715,15 @@
       "ports": [
         27017
       ],
+      "produces": "",
       "products": [],
       "proto": "",
       "rationale": "The database port is reachable; authentication is not yet verified.",
+      "reliability": "",
+      "requires": "",
       "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "d3183593e843fd5beb9774dbbebd26862bef2dda2ad7cb23c2b4006b99739d93",
+      "row_hash": "db5197be479414c354f10d3a2c7e39d5ede780cf0315e603bdb247ecba11bbf8",
       "safety": "safe",
       "service": "",
       "services": [
@@ -57646,6 +57745,7 @@
           "kind": "tcp-banner"
         }
       ],
+      "unlocks": "",
       "versions": []
     },
     {

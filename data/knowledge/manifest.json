@@ -30,12 +30,12 @@
         "state_changing": 82
       },
       "file": "netvapt/catalog.json",
-      "knowledge_version": "netvapt-20261103-92b231d66c62",
+      "knowledge_version": "netvapt-20261103-d56e9606732b",
       "rows": 1620,
       "schema_version": 1,
-      "sha256": "20fc475959a565ec0d934eef09185c929d23b78af50a1c684f664606a0ab5fe2"
+      "sha256": "f538d24dbae0c13e38a9f1c3586422f16d829e29625ab6ff2ca9e51e058c54d2"
     }
   },
   "schema_version": 1,
-  "source_digest": "5495a9d3f4fc93c11137784e8cfbc896bf146d0b7d2feb95df3683e05ccf7743"
+  "source_digest": "ff3dcd1f1dc67dd778bf8e2427d7ed828a6235597dadaf1ba5cbf6c346bbe64d"
 }

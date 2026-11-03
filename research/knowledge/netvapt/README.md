@@ -6,7 +6,7 @@ Network/VAPT knowledge for the Rust `jsscan-server`. 26 ports, 1,593 scenarios, 
 | --- | --- |
 | `ports/NN-service.md` | Scenario catalogue. Table columns: `# | Scenario | Check | Signal | Severity | Source | Safety | Status | Reviewed | Gain | Tools | Rollback | Interpreter` |
 | `ports/reversible-state-changes.md` | Bounded state-change tests with rollback |
-| `rules/implemented.md` | Rows the runtime can run (`status=implemented`), with tool chains and interpreters |
+| `rules/implemented.md` | Rows the runtime can run (`status=implemented`), with tool chains, interpreters and `requires`/`produces`/`unlocks`/`reliability`/`cost` metadata |
 | `leads/cve-leads.md` | Version→CVE leads (data-driven; no CVE ranges in Rust) |
 | `profiles/scan-profiles.md` | Scan profiles and default ports (no port tables in Rust) |
 | `methods.md` | 169 methodologies, read-only reference |

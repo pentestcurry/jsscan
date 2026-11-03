@@ -97,9 +97,10 @@ links all three.
 runs a best-first safe-method loop until no candidate remains. The first live chain:
 `msrpc-rpcdump` advertised dynamic ports **49664, 49665, 49666, 49667, 49668 and 49682**;
 the planner created a `dynamic-service` hypothesis for each, tested all six, and added them
-to coverage and findings. This is a real chain, not a static checklist, though the
-`requires/produces/unlocks` metadata is still minimal and full TCP/UDP discovery is a
-profile choice rather than an automatic step.
+to coverage and findings. Implemented rows now carry `requires`, `produces`, `unlocks`,
+`reliability` and `cost`; the planner gates candidates on observed facts and ranks them by
+reliability/cost. Full TCP 1–65535 is available as the `full` profile; UDP discovery is not
+yet automatic.
 
 ---
 

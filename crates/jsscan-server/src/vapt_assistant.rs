@@ -3712,6 +3712,73 @@ fn add_dynamic_hypotheses(
     Ok(())
 }
 
+fn method_row(check_id: &str) -> Option<&'static crate::knowledge::Row> {
+    crate::knowledge::load().rows.iter().find(|row| {
+        row.id == check_id || row.legacy_id == check_id || row.interpreter == check_id
+    })
+}
+
+fn fact_set(hosts: &[HostEvidence], hypotheses: &[Hypothesis]) -> BTreeSet<String> {
+    let mut facts = BTreeSet::new();
+    for host in hosts {
+        facts.insert(format!("host:{}", host.ip));
+        for name in &host.names {
+            facts.insert(format!("hostname:{}", name.to_ascii_lowercase()));
+        }
+        for service in open_services(host) {
+            facts.insert(format!("port:{}", service.port));
+            if !service.service.is_empty() {
+                facts.insert(format!("service:{}", service.service.to_ascii_lowercase()));
+            }
+        }
+    }
+    for hypothesis in hypotheses {
+        let Ok(result) = serde_json::from_str::<Value>(&hypothesis.check_result) else {
+            continue;
+        };
+        let Some(details) = result.get("details") else {
+            continue;
+        };
+        if let Some(hostname) = details["hostname"].as_str() {
+            facts.insert(format!("hostname:{}", hostname.to_ascii_lowercase()));
+        }
+        if details["coercion"].as_bool() == Some(true) {
+            facts.insert("rpcdump:coercion".to_string());
+        }
+        if details["endpoints"].as_u64().unwrap_or(0) > 0 {
+            facts.insert("rpcdump:endpoints".to_string());
+        }
+        for port in details["dynamic_ports"].as_array().into_iter().flatten() {
+            if let Some(port) = port.as_u64() {
+                facts.insert(format!("dynamic_port:{port}"));
+            }
+        }
+    }
+    facts
+}
+
+fn requires_met(row: Option<&crate::knowledge::Row>, facts: &BTreeSet<String>) -> bool {
+    let Some(row) = row else {
+        return true;
+    };
+    row.requires
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|fact| !fact.is_empty())
+        .all(|fact| facts.contains(fact))
+}
+
+fn method_unlocks(check_id: &str, unlock: &str) -> bool {
+    method_row(check_id)
+        .map(|row| {
+            row.unlocks
+                .split([',', ';'])
+                .map(str::trim)
+                .any(|candidate| candidate == unlock)
+        })
+        .unwrap_or(false)
+}
+
 fn chain_score(hypothesis: &Hypothesis) -> i32 {
     let confidence = match hypothesis.confidence.as_str() {
         "low" => 3,
@@ -3727,11 +3794,20 @@ fn chain_score(hypothesis: &Hypothesis) -> i32 {
         _ => 0,
     };
     let mut score = confidence + severity;
-    if hypothesis.check_id == "msrpc-rpcdump" {
-        score += 3;
-    }
-    if hypothesis.check_id == "dynamic-service" {
-        score += 1;
+    if let Some(row) = method_row(&hypothesis.check_id) {
+        let reliability = match row.reliability.as_str() {
+            "high" => 3,
+            "medium" => 2,
+            "low" => 1,
+            _ => 2,
+        };
+        let cost = match row.cost.as_str() {
+            "low" => 3,
+            "medium" => 2,
+            "high" => 1,
+            _ => 2,
+        };
+        score += reliability * 2 - cost;
     }
     score
 }
@@ -3797,7 +3873,9 @@ pub fn assess(store: Option<&Store>, engagement_id: &str) -> Response {
     // best-first chain: after every check, reload the hypotheses so newly
     // unlocked methods compete on the next iteration.
     for hypothesis in &hypotheses {
-        if hypothesis.check_id == "msrpc-rpcdump" && hypothesis.check_status == "done" {
+        if hypothesis.check_status == "done"
+            && method_unlocks(&hypothesis.check_id, "dynamic-service")
+        {
             if let Ok(result) = serde_json::from_str::<Value>(&hypothesis.check_result) {
                 if let Some(details) = result.get("details") {
                     let _ = add_dynamic_hypotheses(store, &engagement, &hypothesis.host, details);
@@ -3812,6 +3890,7 @@ pub fn assess(store: Option<&Store>, engagement_id: &str) -> Response {
                 Ok(rows) => rows,
                 Err(error) => return Response::json(500, json!({ "error": error.to_string() })),
             };
+            let facts = fact_set(&hosts, &rows);
             let candidate = rows
                 .iter()
                 .filter(|row| {
@@ -3819,6 +3898,7 @@ pub fn assess(store: Option<&Store>, engagement_id: &str) -> Response {
                         && row.check_status == "none"
                         && !row.check_id.is_empty()
                         && !matches!(row.status.as_str(), "confirmed" | "dismissed")
+                        && requires_met(method_row(&row.check_id), &facts)
                 })
                 .max_by_key(|row| chain_score(row));
             let Some(hypothesis) = candidate else {
@@ -3838,7 +3918,7 @@ pub fn assess(store: Option<&Store>, engagement_id: &str) -> Response {
             if parsed["finding"].is_object() {
                 findings += 1;
             }
-            if check_id == "msrpc-rpcdump" {
+            if method_unlocks(&check_id, "dynamic-service") {
                 if let Some(result) = parsed["hypothesis"]["check_result"]
                     .as_str()
                     .and_then(|text| serde_json::from_str::<Value>(text).ok())
@@ -4668,6 +4748,16 @@ mod tests {
         assert_eq!(enumeration.verdict, "negative");
         let administrative = interpret_smb("Discovery — hidden and administrative shares", empty);
         assert_eq!(administrative.verdict, "negative");
+    }
+
+    #[test]
+    fn rpcdump_metadata_declares_its_requirement_and_unlock() {
+        let row = method_row("msrpc-rpcdump").expect("rpcdump row");
+        assert_eq!(row.requires.trim(), "port:135");
+        assert_eq!(row.unlocks.trim(), "dynamic-service");
+        let facts = BTreeSet::from(["port:135".to_string()]);
+        assert!(requires_met(Some(row), &facts));
+        assert!(!requires_met(Some(row), &BTreeSet::new()));
     }
 
     #[test]

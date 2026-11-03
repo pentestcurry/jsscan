@@ -5714,4 +5714,16 @@ and findings (six info findings). The loop stops when no safe unchecked method r
 report’s method-chain section shows the result. The next structural step is a full
 `requires/produces/unlocks` method schema and full TCP/UDP discovery as an explicit profile.
 
+### 3.191 Method metadata and fact-gated planner (2026-11-03)
+
+Implemented rules now carry `requires`, `produces`, `unlocks`, `reliability` and `cost`
+columns (compiled into the catalog). The planner builds a fact set from host evidence and
+check details (`port:*`, `service:*`, `hostname:*`, `rpcdump:endpoints`,
+`rpcdump:coercion`, `dynamic_port:*`), skips candidates whose required facts are absent,
+and ranks the rest by the existing confidence/severity plus reliability/cost. The rpcdump
+row requires `port:135`, produces the endpoint/coercion/dynamic-port facts and declares
+`dynamic-service` as its unlock; the planner seeds those follow-ups only through that
+declaration. Live coverage remains 135 + 445 + six dynamic endpoints confirmed; 902/912
+opaque. Full TCP 1–65535 exists as the `full` profile; UDP remains to be added.
+
 

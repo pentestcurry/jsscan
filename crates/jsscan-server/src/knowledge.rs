@@ -144,6 +144,16 @@ pub struct Row {
     #[serde(default)]
     pub gain: String,
     #[serde(default)]
+    pub requires: String,
+    #[serde(default)]
+    pub produces: String,
+    #[serde(default)]
+    pub unlocks: String,
+    #[serde(default)]
+    pub reliability: String,
+    #[serde(default)]
+    pub cost: String,
+    #[serde(default)]
     pub interpreter: String,
     #[serde(default)]
     pub tools: Vec<Tool>,
