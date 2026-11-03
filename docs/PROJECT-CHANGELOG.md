@@ -5787,4 +5787,15 @@ HTTP 502 and `check_status=error`. This makes the desired state explicit: no res
 opaque, not a failed tool and not clean. Live retest: 22551 moved from `error` to `done` /
 `inconclusive`; assess reports `failed=0`.
 
+### 3.198 Findings page: actionables, observations, unidentified services (2026-11-03)
+
+The engagement Findings tab no longer presents every info row as a finding. It now separates
+**actionable findings** (non-info, excluding discovery titles) from **observations**, groups
+observations by title with endpoint lists, and adds an **unidentified services** table for open
+ports whose service name is still unknown (for example `5040`, `22551`, `57621`, `58651`).
+Finding cards now show the endpoint, protocol, service, check id, confidence and check status;
+raw evidence is behind a disclosure instead of being the main body. Live counts: 4 actionable,
+22 observations, 20 endpoints covered. This is a UI-only split; the next step is persisting
+`kind`, endpoint metadata and confidence on the finding row so the three report modes match.
+
 

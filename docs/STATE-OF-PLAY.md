@@ -116,7 +116,9 @@ safe NSE baseline (`deep-vuln`), and deep-derived checks are exempt from the hos
 false-positive lookup; 57621, 5040 and 58651 ran, 22551 timed out and is recorded opaque.
 The six `open|filtered` UDP ports now each have `udp-vuln` recorded as opaque; no UDP port is
 called clean. Command timeouts are now recorded as `done` / `inconclusive` with the timeout as
-evidence, so a silent service is opaque rather than an execution error.
+evidence, so a silent service is opaque rather than an execution error. The Findings tab now
+separates 4 actionable findings from 22 grouped observations and lists 4 unidentified TCP
+services as unresolved; raw evidence is collapsed and each finding shows its endpoint/check.
 
 ---
 

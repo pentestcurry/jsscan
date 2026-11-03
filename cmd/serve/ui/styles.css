@@ -945,6 +945,13 @@ a.tool-card:hover{border-color:var(--accent);box-shadow:var(--shadow-md);transfo
   font-family:var(--font-mono);font-size:.74rem
 }
 .vapt-finding[data-status="resolved"]{opacity:.65;border-left-color:var(--ok)}
+.vapt-observation{
+  border:1px solid var(--line);border-radius:var(--r-md);padding:8px 10px;margin:0 0 8px;
+  background:var(--surface)
+}
+.vapt-observation summary{cursor:pointer;display:flex;align-items:center;gap:8px}
+.vapt-observation ul{margin:8px 0 0 18px;padding:0}
+.vapt-observation li{font-size:.78rem;color:var(--muted)}
 .vapt-check-details{display:flex;gap:4px;flex-wrap:wrap;margin-top:6px}
 .vapt-diff{
   display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));

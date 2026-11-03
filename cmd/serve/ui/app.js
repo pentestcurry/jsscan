@@ -1257,12 +1257,37 @@
       (a, b) => (sevRank[a.severity] ?? 9) - (sevRank[b.severity] ?? 9),
     );
     const findingByHyp = new Map(findings.map((finding) => [finding.hypothesis_id, finding]));
+    const hypothesisById = new Map(hypotheses.map((hypothesis) => [hypothesis.id, hypothesis]));
+    const observationTitles = new Set([
+      "Deep-discovered endpoint identified",
+      "Dynamic endpoint identified",
+      "Deep discovery found open endpoints",
+    ]);
+    const isObservation = (finding) =>
+      finding.severity === "info" || observationTitles.has(finding.title);
+    const actionableFindings = sortedFindings.filter((finding) => !isObservation(finding));
+    const observations = sortedFindings.filter(isObservation);
+    const endpointFor = (finding) => {
+      const hypothesis = hypothesisById.get(finding.hypothesis_id);
+      if (!hypothesis) return finding.host;
+      if (!hypothesis.port) return hypothesis.host;
+      return `${hypothesis.host}:${hypothesis.port}/${hypothesis.proto || "tcp"}`;
+    };
+    const serviceFor = (finding) => {
+      const hypothesis = hypothesisById.get(finding.hypothesis_id);
+      return hypothesis?.service || "";
+    };
+    const unidentified = portCoverage.filter((row) =>
+      /^(tcp|udp)\/unknown$/.test(String(row.service || "")) || !row.service,
+    );
     const assessmentRows = hosts.map((host) => {
       const hostHypotheses = hypotheses.filter((hypothesis) => hypothesis.host === host.ip);
       const high = hostHypotheses.filter((hypothesis) => hypothesis.severity === "critical" || hypothesis.severity === "high").length;
       const medium = hostHypotheses.filter((hypothesis) => hypothesis.severity === "medium").length;
       const low = hostHypotheses.length - high - medium;
-      const hostFindings = findings.filter((finding) => finding.host === host.ip).length;
+      const hostFindings = findings.filter(
+        (finding) => finding.host === host.ip && !isObservation(finding),
+      ).length;
       return `<tr>
         <td><input type="checkbox" class="assess-host" value="${esc(host.ip)}" aria-label="Run checks for ${esc(host.ip)}" /></td>
         <td class="mono">${esc(host.ip)} <span class="badge" data-assess-status="${esc(host.ip)}" hidden></span></td>
@@ -1328,9 +1353,11 @@
     const cardFor = (h) => {
       const status = h.status || "proposed";
       const finding = findingByHyp.get(h.id);
-      const findingBadge = finding
+      const findingBadge = finding && !isObservation(finding)
         ? `<span class="badge bad">finding · ${esc(finding.severity)}</span>`
-        : "";
+        : finding
+          ? `<span class="badge count">observation</span>`
+          : "";
       let parsed = {};
       try { parsed = JSON.parse(h.check_result || "{}") || {}; } catch { parsed = {}; }
       const checkStatus = h.check_status || "none";
@@ -1463,17 +1490,28 @@
       <td>${esc(row.note)}</td>
       <td class="muted">${esc(fmtTime(row.created_at))}</td>
     </tr>`).join("");
-    const findingCards = sortedFindings.map((finding) => {
+    const findingCards = actionableFindings.map((finding) => {
       const status = finding.status || "open";
+      const hypothesis = hypothesisById.get(finding.hypothesis_id);
+      const service = serviceFor(finding);
       return `<article class="vapt-finding" data-status="${esc(status)}">
         <header>
           <span class="badge ${sevClass[finding.severity] || "count"}">${esc(finding.severity)}</span>
           <strong>${esc(finding.title)}</strong>
-          <span class="badge count">${esc(finding.host)}</span>
+          <span class="badge count">${esc(endpointFor(finding))}</span>
+          ${service ? `<span class="badge count">${esc(service)}</span>` : ""}
           <span class="badge ${status === "resolved" ? "ok" : "bad"}">${esc(status)}</span>
         </header>
-        <pre>${esc(finding.evidence)}</pre>
-        ${finding.remediation ? `<p class="muted">${esc(finding.remediation)}</p>` : ""}
+        <p class="muted">
+          ${hypothesis?.check_id ? `Check: <code>${esc(hypothesis.check_id)}</code> · ` : ""}
+          ${hypothesis?.confidence ? `Confidence: ${esc(hypothesis.confidence)} · ` : ""}
+          ${hypothesis?.check_status ? `Status: ${esc(hypothesis.check_status)}` : ""}
+        </p>
+        ${finding.remediation ? `<p><strong>Fix:</strong> ${esc(finding.remediation)}</p>` : ""}
+        <details>
+          <summary class="muted">Show raw evidence</summary>
+          <pre>${esc(finding.evidence)}</pre>
+        </details>
         <div class="actions">
           <button type="button" class="btn small" data-retest="${esc(finding.id)}">Retest</button>
           ${status === "open"
@@ -1482,6 +1520,27 @@
         </div>
       </article>`;
     }).join("");
+
+    const observationGroups = new Map();
+    for (const observation of observations) {
+      const group = observationGroups.get(observation.title) || [];
+      group.push(observation);
+      observationGroups.set(observation.title, group);
+    }
+    const observationCards = [...observationGroups.entries()].map(([title, rows]) => {
+      const endpoints = [...new Set(rows.map(endpointFor))];
+      return `<details class="vapt-observation">
+        <summary><strong>${esc(title)}</strong> <span class="badge count">${rows.length}</span></summary>
+        <ul>${endpoints.map((endpoint) => `<li class="mono">${esc(endpoint)}</li>`).join("")}</ul>
+      </details>`;
+    }).join("");
+
+    const unidentifiedRows = unidentified.map((row) => `<tr>
+      <td class="mono">${esc(row.ip)}:${esc(String(row.port))}/${esc(row.proto || "tcp")}</td>
+      <td>${esc(row.service || "unknown")}</td>
+      <td>${esc(String(row.safe_ran))}/${esc(String(row.safe))}</td>
+      <td><span class="badge warn">unresolved — not clean</span></td>
+    </tr>`).join("");
     const checkRows = checks.map((check) => `<tr>
       <td class="muted">${esc(fmtTime(check.started_at))}</td>
       <td><code>${esc(check.action)}</code></td>
@@ -1508,7 +1567,7 @@
 
     const tabs = [
       ["overview", "Overview", hosts.length],
-      ["findings", "Findings", findings.length],
+      ["findings", "Findings", actionableFindings.length],
       ["assessment", "Assessment", hosts.length],
       ["hypotheses", "Hypotheses", hypotheses.length],
       ["activity", "Activity", checks.length + ledger.length],
@@ -1581,8 +1640,18 @@
         </div>
 
         <div class="vapt-panel" id="vapt-panel-findings" data-vapt-panel="findings" role="tabpanel"${panelHidden("findings")}>
-          <h2 class="netvapt-sub">Findings (${findings.length})</h2>
-          ${findingCards || `<p class="muted">No confirmed findings yet. Run a safe check on a hypothesis.</p>`}
+          <h2 class="netvapt-sub">Findings (${actionableFindings.length})</h2>
+          <p class="muted">${actionableFindings.length} actionable · ${observations.length} observations · ${unidentified.length} unidentified services · ${portCoverage.length} endpoints covered</p>
+          ${findingCards || `<p class="muted">No actionable findings yet. Observations and unresolved services are below.</p>`}
+          <h3 class="netvapt-sub">Observations (${observations.length})</h3>
+          <p class="muted">Open services, dynamic endpoints and discovery results. These are evidence, not vulnerabilities.</p>
+          ${observationCards || `<p class="muted">No observations.</p>`}
+          <h3 class="netvapt-sub">Unidentified services (${unidentified.length})</h3>
+          <p class="muted">These ports answered but no service name is proven. They are unresolved, not clean.</p>
+          <table class="table netvapt-table">
+            <thead><tr><th>Endpoint</th><th>Service</th><th>Safe checks</th><th>State</th></tr></thead>
+            <tbody>${unidentifiedRows || `<tr><td colspan="4" class="muted">Every discovered service has a name.</td></tr>`}</tbody>
+          </table>
         </div>
 
         <div class="vapt-panel" id="vapt-panel-assessment" data-vapt-panel="assessment" role="tabpanel"${panelHidden("assessment")}>
