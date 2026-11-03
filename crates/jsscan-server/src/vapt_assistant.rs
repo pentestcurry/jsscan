@@ -1302,12 +1302,15 @@ fn analyze_engagement(
         };
         for service in open_services(host) {
             let names = service_names(service);
-            let mut matched = false;
+            let port_has_safe = approaches.iter().any(|rule| {
+                rule.ports.contains(&service.port)
+                    && crate::knowledge::check_class(rule) == "safe"
+            });
             for rule in approaches {
                 if !rule_matches(rule, service, &names) {
                     continue;
                 }
-                matched = true;
+                let check_class = crate::knowledge::check_class(rule);
                 let fp = fingerprint(service.port, &rule.id, &service.service, &service.version);
                 let template = match store.cached_hypothesis(&fp).map_err(|e| e.to_string())? {
                     Some(cached) => {
@@ -1330,7 +1333,7 @@ fn analyze_engagement(
                             } else {
                                 rule.interpreter.clone()
                             },
-                            check_class: crate::knowledge::check_class(rule).to_string(),
+                            check_class: check_class.to_string(),
                             hits: 0,
                             created_at: now_rfc3339_nano(),
                         };
@@ -1362,7 +1365,7 @@ fn analyze_engagement(
                     } else {
                         rule.interpreter.clone()
                     },
-                    check_class: crate::knowledge::check_class(rule).to_string(),
+                    check_class: check_class.to_string(),
                     check_status: "none".to_string(),
                     check_result: String::new(),
                 };
@@ -1378,7 +1381,7 @@ fn analyze_engagement(
                         } else {
                             &rule.interpreter
                         },
-                        crate::knowledge::check_class(rule),
+                        check_class,
                         &check_action,
                     )
                     .map_err(|e| e.to_string())?;
@@ -1389,7 +1392,7 @@ fn analyze_engagement(
                     created += 1;
                 }
             }
-            if !matched {
+            if !port_has_safe {
                 let fp = fingerprint(service.port, generic_id, &service.service, "");
                 let template = match store.cached_hypothesis(&fp).map_err(|e| e.to_string())? {
                     Some(cached) => {
@@ -2168,6 +2171,9 @@ fn remediation(check_id: &str) -> &'static str {
         "smb-signing" => "Require SMB signing (and preferably SMB encryption) via Group Policy.",
         "smbv1" => "Disable SMBv1 on the host and across the network.",
         "smb-discovery" => "Restrict SMB to trusted segments and remove legacy SMB features.",
+        "msrpc-exposed" => {
+            "Restrict MSRPC to management networks and block endpoint-mapper access from user segments."
+        }
         "rdp-exposed" => "Restrict RDP to management networks and require NLA with TLS.",
         "winrm-exposed" => {
             "Restrict WinRM to management hosts; require HTTPS and strong authentication."
@@ -2831,15 +2837,50 @@ fn interpret(check_id: &str, _port: i32, output: &str) -> CheckOutcome {
                 unclear(output)
             }
         }
+        "msrpc-exposed" => {
+            if lower.contains("epmapper")
+                || lower.contains("lsarpc")
+                || lower.contains("samr")
+                || lower.contains("spoolss")
+                || lower.contains("uuid")
+                || lower.contains("endpoint")
+            {
+                positive(
+                    "msrpc-exposed",
+                    "MSRPC endpoint mapper exposes endpoints",
+                    "The endpoint mapper returned endpoint information; review the interface list.",
+                    "medium",
+                    output,
+                )
+            } else if lower.contains("access denied") || lower.contains("logon_failure") {
+                negative(output, "The endpoint mapper refused the query.")
+            } else {
+                unclear(output)
+            }
+        }
         "service-exposed" => {
             // Drop the broadcast/pre-scan block; the port's own report and script
             // output are what the operator needs to read.
             let relevant = output.rsplit("Nmap scan report").next().unwrap_or(output);
-            let mut outcome = unclear(relevant);
-            outcome.summary =
-                "Safe NSE discovery completed; review the service details and script output."
-                    .to_string();
-            outcome
+            let vulnerable = lower.lines().any(|line| {
+                let line = line.trim();
+                line.contains("vulnerable") && !line.contains("not vulnerable")
+            });
+            if vulnerable {
+                positive(
+                    "service-exposed",
+                    "Safe NSE reported a vulnerability",
+                    "A safe NSE script reported the service as vulnerable; review the script output.",
+                    "medium",
+                    relevant,
+                )
+            } else {
+                let mut outcome = unclear(relevant);
+                outcome.summary =
+                    "Safe NSE discovery completed; review the service details and script output."
+                        .to_string();
+                outcome
+            }
         }
         "service-connect" => {
             let mut outcome = unclear(output);
@@ -4124,6 +4165,22 @@ mod tests {
         assert_eq!(enumeration.verdict, "negative");
         let administrative = interpret_smb("Discovery — hidden and administrative shares", empty);
         assert_eq!(administrative.verdict, "negative");
+    }
+
+    #[test]
+    fn safe_nse_vulnerable_output_becomes_a_finding() {
+        let vulnerable = interpret(
+            "service-exposed",
+            135,
+            "Nmap scan report for 192.168.1.3\n| smb-vuln-ms17-010:\n|   State: VULNERABLE",
+        );
+        assert_eq!(vulnerable.verdict, "confirmed");
+        let clean = interpret(
+            "service-exposed",
+            135,
+            "Nmap scan report for 192.168.1.3\n| smb-vuln-ms17-010:\n|   State: NOT VULNERABLE",
+        );
+        assert_eq!(clean.verdict, "inconclusive");
     }
 
     #[test]

@@ -1,5 +1,5 @@
 {
-  "_generated": "generated from netvapt-20261103-ef71b1e407e4; do not edit",
+  "_generated": "generated from netvapt-20261103-840a002ddafe; do not edit",
   "approaches": [
     {
       "check": "nmap -Pn -p{port} --script ftp-anon {ip}",
@@ -109,6 +109,33 @@
         {
           "kind": "http-get",
           "path": "/"
+        }
+      ],
+      "versions": []
+    },
+    {
+      "check": "nmap -Pn -p{port} --script msrpc-enum {ip}",
+      "claim": "MSRPC endpoint mapper is exposed on {ip}:{port}",
+      "confidence": "medium",
+      "cpes": [],
+      "id": "msrpc-exposed",
+      "ports": [
+        135
+      ],
+      "products": [],
+      "rationale": "The endpoint mapper is reachable; its endpoint list can identify management services and coercion-relevant interfaces.",
+      "services": [
+        "msrpc"
+      ],
+      "severity": "medium",
+      "states": [],
+      "tools": [
+        {
+          "kind": "nmap-script",
+          "script": "msrpc-enum"
+        },
+        {
+          "kind": "tcp-banner"
         }
       ],
       "versions": []
@@ -278,6 +305,7 @@
       "ports": [
         902,
         903,
+        912,
         8222
       ],
       "products": [],

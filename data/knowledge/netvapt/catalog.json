@@ -18,6 +18,7 @@
     "smbv1",
     "smb-discovery",
     "smb-readonly",
+    "msrpc-exposed",
     "rdp-exposed",
     "winrm-exposed",
     "telnet-exposed",
@@ -36,7 +37,7 @@
     "vmware-auth-exposed",
     "version-lead"
   ],
-  "knowledge_version": "netvapt-20261103-ef71b1e407e4",
+  "knowledge_version": "netvapt-20261103-840a002ddafe",
   "methods": [
     {
       "box": "Both",
@@ -20836,6 +20837,51 @@
       "versions": []
     },
     {
+      "check": "nmap -Pn -p{port} --script msrpc-enum {ip}",
+      "claim": "MSRPC endpoint mapper is exposed on {ip}:{port}",
+      "confidence": "medium",
+      "cpes": [],
+      "gain": "medium",
+      "id": "netvapt.135.msrpc-exposed",
+      "interpreter": "msrpc-exposed",
+      "kind": "rule",
+      "legacy_id": "msrpc-exposed",
+      "origin": "rules/implemented.md",
+      "pack": "netvapt",
+      "port": 135,
+      "ports": [
+        135
+      ],
+      "products": [],
+      "proto": "",
+      "rationale": "The endpoint mapper is reachable; its endpoint list can identify management services and coercion-relevant interfaces.",
+      "reviewed_at": "2026-11-03",
+      "rollback": "",
+      "row_hash": "63050f6e42ef019ac764669d4fdde5ca67e0af9afb494b82fb7228475240acad",
+      "safety": "safe",
+      "service": "",
+      "services": [
+        "msrpc"
+      ],
+      "severity": "medium",
+      "signal": "endpoint list returned",
+      "source": "MS-RPCE (Microsoft Learn)",
+      "source_retrieved_at": "2026-11-03",
+      "source_url": "https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/",
+      "states": [],
+      "status": "implemented",
+      "tools": [
+        {
+          "kind": "nmap-script",
+          "script": "msrpc-enum"
+        },
+        {
+          "kind": "tcp-banner"
+        }
+      ],
+      "versions": []
+    },
+    {
       "check": "Review Netlogon secure-channel settings and patch level for Zerologon-class exposure (config check only, no exploit)",
       "claim": "NETLOGON configuration review",
       "confidence": "medium",
@@ -32314,6 +32360,7 @@
       "ports": [
         902,
         903,
+        912,
         8222
       ],
       "products": [],
@@ -32321,7 +32368,7 @@
       "rationale": "The VMware management service is reachable; management interfaces should be isolated and its version reviewed.",
       "reviewed_at": "2026-11-02",
       "rollback": "",
-      "row_hash": "18495239c8c65b9048255b7187f5ee9bc2be3255cacb238ee71c7ba1bdbcc508",
+      "row_hash": "1256f5bbd222a2ac0725e354fe1a221873967808bd2ff974d2926f3c77d74f2c",
       "safety": "safe",
       "service": "",
       "services": [

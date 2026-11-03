@@ -27,7 +27,7 @@ TOOL_KINDS = [
     "http-get", "openssl", "smbclient", "smb-evidence", "showmount",
 ]
 INTERPRETERS = [
-    "smb-signing", "smbv1", "smb-discovery", "smb-readonly",
+    "smb-signing", "smbv1", "smb-discovery", "smb-readonly", "msrpc-exposed",
     "rdp-exposed", "winrm-exposed",
     "telnet-exposed", "ftp-exposed", "redis-open", "mongo-open", "elastic-open",
     "memcached-open", "database-exposed", "tls-endpoint", "http-surface",
