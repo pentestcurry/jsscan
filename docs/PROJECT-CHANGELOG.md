@@ -5890,4 +5890,16 @@ interface), `57621`/`58651` → Spotify, `902/912` → vmware-authd, RPC range �
 spoolsv/services. This is how the unresolved ports are explained without pretending the
 network probe identified them; Action1 exposure is highlighted for firewall/version review.
 
+### 3.209 Why the Assessment tab shows dynamic-rpc (2026-11-03)
+
+`rpcdump` advertised six dynamic TCP endpoints. The engine intentionally seeds each one with
+the placeholder service label `dynamic-rpc` because the endpoint mapper exposes interface UUIDs,
+not friendly service names. The host's nmap service table also leaves those ports blank, so
+without local context they all looked identical.
+
+The per-port coverage table now has a **Local owner** column fed by `local-attribution`, so
+`49664` shows `lsass`, `49665` `wininit`, `49666` the Task Scheduler svchost, `49667` the Event
+Log svchost, `49668` `spoolsv`, and `49682` `services`. The static unresolved-port hint map was
+removed; the unresolved table now uses the runtime process owner instead of hardcoded guesses.
+
 

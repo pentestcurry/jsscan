@@ -137,7 +137,10 @@ does not erase evidence. Current caveat: `192.168.1.3` now filters all 14 TCP po
 scan, and the full deep scan times out, so the existing coverage is stale rather than resolved.
 On the new `192.168.29.97` engagement, local listener attribution identifies `5040` CDPSvc,
 `22551` Action1 Agent, `57621/58651` Spotify, `902/912` VMware Auth and the Windows RPC range;
-Action1 is bound on every interface and is called out for firewall/version review.
+Action1 is bound on every interface and is called out for firewall/version review. The six
+`dynamic-rpc` coverage rows are the endpoint mapper's dynamic ports; the coverage table now
+shows their local owners (lsass, wininit, Task Scheduler, Event Log, spoolsv, services) and the
+unresolved table uses runtime owners instead of hardcoded port hints.
 
 ---
 

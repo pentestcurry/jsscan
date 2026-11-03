@@ -1351,11 +1351,18 @@
     </tr>`).join("");
     const coverageRows = portCoverage.map((row) => {
       const tone = row.status === "confirmed" ? "bad" : row.status === "tested" ? "ok" : "warn";
+      const owners = [...new Set(
+        arr(local.listeners)
+          .filter((listener) => Number(listener.port) === Number(row.port))
+          .map((listener) => listener.process)
+          .filter(Boolean),
+      )].join(", ");
       return `<tr>
         <td class="mono">${esc(row.ip)}</td>
         <td>${esc(String(row.port))}</td>
         <td>${esc(row.proto || "tcp")}</td>
         <td>${esc(row.service || "—")}</td>
+        <td>${esc(owners || "—")}</td>
         <td>${esc(String(row.safe))}</td>
         <td>${esc(String(row.safe_ran))}</td>
         <td>${esc(String(row.confirmed))}</td>
@@ -1551,11 +1558,6 @@
       </details>`;
     }).join("");
 
-    const commonUseHints = {
-      5040: "Windows Deployment Services / CDPSvc (unconfirmed)",
-      57621: "Spotify Connect (unconfirmed)",
-      22551: "Dynamic RPC range (unconfirmed)",
-    };
     const localByPort = new Map();
     for (const listener of arr(local.listeners)) {
       const port = Number(listener.port);
@@ -1613,10 +1615,15 @@
       const nextAction = probe.verdict === "confirmed"
         ? "Review the identified protocol."
         : "Owner confirmation or a credentialed probe.";
+      const owners = [...new Set(
+        (localByPort.get(Number(row.port)) || [])
+          .map((listener) => listener.process)
+          .filter(Boolean),
+      )].join(", ");
       return `<tr>
         <td class="mono">${esc(endpoint)}</td>
         <td>${esc(row.service || "unknown")}</td>
-        <td>${esc(commonUseHints[row.port] || "No common mapping")}</td>
+        <td>${esc(owners || "—")}</td>
         <td>${esc(String(row.safe_ran))}/${esc(String(row.safe))}</td>
         <td>${esc(lastProbe)}</td>
         <td>${esc(nextAction)}</td>
@@ -1731,7 +1738,7 @@
           <h3 class="netvapt-sub">Unidentified services (${unidentified.length})</h3>
           <p class="muted">These ports answered but no service name is proven. They are unresolved, not clean.</p>
           <table class="table netvapt-table">
-            <thead><tr><th>Endpoint</th><th>Service</th><th>Common use (unconfirmed)</th><th>Safe checks</th><th>Last probe</th><th>Next</th><th>State</th></tr></thead>
+            <thead><tr><th>Endpoint</th><th>Service</th><th>Local owner</th><th>Safe checks</th><th>Last probe</th><th>Next</th><th>State</th></tr></thead>
             <tbody>${unidentifiedRows || `<tr><td colspan="7" class="muted">Every discovered service has a name.</td></tr>`}</tbody>
           </table>
 
@@ -1756,8 +1763,8 @@
           <h3 class="netvapt-sub">Per-port coverage</h3>
           <p class="muted">Every open port gets a safe check. <strong>Opaque</strong> means the service exists but the anonymous probe could not obtain evidence; <strong>untested</strong> means no safe check exists yet.</p>
           <table class="table netvapt-table">
-            <thead><tr><th>Host</th><th>Port</th><th>Proto</th><th>Service</th><th>Safe</th><th>Ran</th><th>Confirmed</th><th>Opaque</th><th>Manual</th><th>Status</th></tr></thead>
-            <tbody>${coverageRows || `<tr><td colspan="10" class="muted">No open services.</td></tr>`}</tbody>
+            <thead><tr><th>Host</th><th>Port</th><th>Proto</th><th>Service</th><th>Local owner</th><th>Safe</th><th>Ran</th><th>Confirmed</th><th>Opaque</th><th>Manual</th><th>Status</th></tr></thead>
+            <tbody>${coverageRows || `<tr><td colspan="11" class="muted">No open services.</td></tr>`}</tbody>
           </table>
         </div>
 
