@@ -149,6 +149,7 @@ const TOOL_KINDS: &[&str] = &[
     "openssl",
     "smbclient",
     "smb-evidence",
+    "impacket-rpcdump",
     "showmount",
 ];
 

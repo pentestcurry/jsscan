@@ -1230,6 +1230,7 @@
     const hypotheses = arr(data.hypotheses);
     const nextProbe = data.next_probe;
     const graph = data.graph;
+    const portCoverage = arr(data.port_coverage);
     const runs = arr(data.runs);
     const ledger = arr(data.assistant_runs);
     const findings = arr(data.findings);
@@ -1308,6 +1309,20 @@
       <td>${h.excluded ? `<span class="badge count">excluded</span>` : `<span class="badge ok">in scope</span>`}</td>
       <td>${h.hypothesis_count || 0}</td>
     </tr>`).join("");
+    const coverageRows = portCoverage.map((row) => {
+      const tone = row.status === "confirmed" ? "bad" : row.status === "tested" ? "ok" : "warn";
+      return `<tr>
+        <td class="mono">${esc(row.ip)}</td>
+        <td>${esc(String(row.port))}</td>
+        <td>${esc(row.service || "—")}</td>
+        <td>${esc(String(row.safe))}</td>
+        <td>${esc(String(row.safe_ran))}</td>
+        <td>${esc(String(row.confirmed))}</td>
+        <td>${esc(String(row.opaque))}</td>
+        <td>${esc(String(row.manual))}</td>
+        <td><span class="badge ${tone}">${esc(row.status)}</span></td>
+      </tr>`;
+    }).join("");
 
     const cardFor = (h) => {
       const status = h.status || "proposed";
@@ -1572,6 +1587,13 @@
           <table class="table netvapt-table">
             <thead><tr><th>Run</th><th>Device</th><th>Type</th><th>Firewall</th><th>Open</th><th>High+</th><th>Medium</th><th>Low/Info</th><th>Findings</th><th>Risks</th></tr></thead>
             <tbody>${assessmentRows || `<tr><td colspan="10" class="muted">No devices yet.</td></tr>`}</tbody>
+          </table>
+
+          <h3 class="netvapt-sub">Per-port coverage</h3>
+          <p class="muted">Every open port gets a safe check. <strong>Opaque</strong> means the service exists but the anonymous probe could not obtain evidence; <strong>untested</strong> means no safe check exists yet.</p>
+          <table class="table netvapt-table">
+            <thead><tr><th>Host</th><th>Port</th><th>Service</th><th>Safe</th><th>Ran</th><th>Confirmed</th><th>Opaque</th><th>Manual</th><th>Status</th></tr></thead>
+            <tbody>${coverageRows || `<tr><td colspan="9" class="muted">No open services.</td></tr>`}</tbody>
           </table>
         </div>
 

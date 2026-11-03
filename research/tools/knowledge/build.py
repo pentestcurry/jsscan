@@ -24,10 +24,12 @@ LEGACY = ROOT / "data" / "vapt" / "approaches.json"
 SCHEMA_VERSION = 1
 TOOL_KINDS = [
     "nmap-script", "nmap-service", "tcp-banner", "tcp-probe",
-    "http-get", "openssl", "smbclient", "smb-evidence", "showmount",
+    "http-get", "openssl", "smbclient", "smb-evidence", "impacket-rpcdump",
+    "showmount",
 ]
 INTERPRETERS = [
     "smb-signing", "smbv1", "smb-discovery", "smb-readonly", "msrpc-exposed",
+    "msrpc-rpcdump",
     "rdp-exposed", "winrm-exposed",
     "telnet-exposed", "ftp-exposed", "redis-open", "mongo-open", "elastic-open",
     "memcached-open", "database-exposed", "tls-endpoint", "http-surface",

@@ -19,6 +19,7 @@
     "smb-discovery",
     "smb-readonly",
     "msrpc-exposed",
+    "msrpc-rpcdump",
     "rdp-exposed",
     "winrm-exposed",
     "telnet-exposed",
@@ -37,7 +38,7 @@
     "vmware-auth-exposed",
     "version-lead"
   ],
-  "knowledge_version": "netvapt-20261103-840a002ddafe",
+  "knowledge_version": "netvapt-20261103-92b231d66c62",
   "methods": [
     {
       "box": "Both",
@@ -20837,13 +20838,13 @@
       "versions": []
     },
     {
-      "check": "nmap -Pn -p{port} --script msrpc-enum {ip}",
+      "check": "impacket-rpcdump {ip}",
       "claim": "MSRPC endpoint mapper is exposed on {ip}:{port}",
       "confidence": "medium",
       "cpes": [],
       "gain": "medium",
       "id": "netvapt.135.msrpc-exposed",
-      "interpreter": "msrpc-exposed",
+      "interpreter": "msrpc-rpcdump",
       "kind": "rule",
       "legacy_id": "msrpc-exposed",
       "origin": "rules/implemented.md",
@@ -20854,10 +20855,10 @@
       ],
       "products": [],
       "proto": "",
-      "rationale": "The endpoint mapper is reachable; its endpoint list can identify management services and coercion-relevant interfaces.",
+      "rationale": "The endpoint mapper answers anonymous endpoint enumeration; the list identifies management services and coercion-relevant interfaces.",
       "reviewed_at": "2026-11-03",
       "rollback": "",
-      "row_hash": "63050f6e42ef019ac764669d4fdde5ca67e0af9afb494b82fb7228475240acad",
+      "row_hash": "3f10f480c909e8be3e1439eb9487a363b9092c7ab2c4adac09f523ace44f7925",
       "safety": "safe",
       "service": "",
       "services": [
@@ -20872,8 +20873,7 @@
       "status": "implemented",
       "tools": [
         {
-          "kind": "nmap-script",
-          "script": "msrpc-enum"
+          "kind": "impacket-rpcdump"
         },
         {
           "kind": "tcp-banner"
@@ -58674,6 +58674,7 @@
     "openssl",
     "smbclient",
     "smb-evidence",
+    "impacket-rpcdump",
     "showmount"
   ]
 }

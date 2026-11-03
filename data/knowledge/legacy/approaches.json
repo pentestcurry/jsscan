@@ -1,5 +1,5 @@
 {
-  "_generated": "generated from netvapt-20261103-840a002ddafe; do not edit",
+  "_generated": "generated from netvapt-20261103-92b231d66c62; do not edit",
   "approaches": [
     {
       "check": "nmap -Pn -p{port} --script ftp-anon {ip}",
@@ -114,7 +114,7 @@
       "versions": []
     },
     {
-      "check": "nmap -Pn -p{port} --script msrpc-enum {ip}",
+      "check": "impacket-rpcdump {ip}",
       "claim": "MSRPC endpoint mapper is exposed on {ip}:{port}",
       "confidence": "medium",
       "cpes": [],
@@ -123,7 +123,7 @@
         135
       ],
       "products": [],
-      "rationale": "The endpoint mapper is reachable; its endpoint list can identify management services and coercion-relevant interfaces.",
+      "rationale": "The endpoint mapper answers anonymous endpoint enumeration; the list identifies management services and coercion-relevant interfaces.",
       "services": [
         "msrpc"
       ],
@@ -131,8 +131,7 @@
       "states": [],
       "tools": [
         {
-          "kind": "nmap-script",
-          "script": "msrpc-enum"
+          "kind": "impacket-rpcdump"
         },
         {
           "kind": "tcp-banner"

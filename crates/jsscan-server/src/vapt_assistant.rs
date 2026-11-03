@@ -1236,6 +1236,90 @@ fn false_positive_reason(hypothesis: &Hypothesis, hosts: &[HostEvidence]) -> Opt
     None
 }
 
+#[derive(Default, Clone)]
+struct PortCoverage {
+    service: String,
+    safe: usize,
+    safe_ran: usize,
+    confirmed: usize,
+    negative: usize,
+    opaque: usize,
+    manual: usize,
+    version: usize,
+    state_changing: usize,
+}
+
+/// One row per open service, so the dashboard can show that every port had a
+/// safe check and what the anonymous evidence actually proved.
+fn port_coverage(hosts: &[HostEvidence], hypotheses: &[Hypothesis]) -> Vec<Value> {
+    let mut coverage: BTreeMap<(String, i32), PortCoverage> = BTreeMap::new();
+    for host in hosts {
+        for service in open_services(host) {
+            coverage
+                .entry((host.ip.clone(), service.port))
+                .or_insert_with(|| PortCoverage {
+                    service: service.service.clone(),
+                    ..PortCoverage::default()
+                });
+        }
+    }
+    for hypothesis in hypotheses {
+        let Some(entry) = coverage.get_mut(&(hypothesis.host.clone(), hypothesis.port as i32))
+        else {
+            continue;
+        };
+        match hypothesis.check_class.as_str() {
+            "safe" => {
+                entry.safe += 1;
+                if hypothesis.check_status == "done" {
+                    entry.safe_ran += 1;
+                    if let Ok(result) =
+                        serde_json::from_str::<Value>(&hypothesis.check_result)
+                    {
+                        match result["verdict"].as_str().unwrap_or("") {
+                            "confirmed" => entry.confirmed += 1,
+                            "negative" => entry.negative += 1,
+                            "inconclusive" => entry.opaque += 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            "version" => entry.version += 1,
+            "state_changing" => entry.state_changing += 1,
+            _ => entry.manual += 1,
+        }
+    }
+    coverage
+        .into_iter()
+        .map(|((ip, port), row)| {
+            let status = if row.confirmed > 0 {
+                "confirmed"
+            } else if row.safe_ran > 0 && row.opaque > 0 && row.negative == 0 {
+                "opaque"
+            } else if row.safe_ran > 0 {
+                "tested"
+            } else {
+                "untested"
+            };
+            json!({
+                "ip": ip,
+                "port": port,
+                "service": row.service,
+                "safe": row.safe,
+                "safe_ran": row.safe_ran,
+                "confirmed": row.confirmed,
+                "negative": row.negative,
+                "opaque": row.opaque,
+                "manual": row.manual,
+                "version": row.version,
+                "state_changing": row.state_changing,
+                "status": status,
+            })
+        })
+        .collect()
+}
+
 fn hypothesis_view(hypothesis: &Hypothesis) -> Value {
     json!({
         "id": hypothesis.id,
@@ -1874,6 +1958,7 @@ fn engagement_response(store: &Store, engagement: &Engagement) -> Response {
         &cohorts,
         crate::vapt_queue::stop_requested(&engagement.id),
     );
+    let coverage = port_coverage(&hosts, &hypotheses);
     let host_views: Vec<Value> = hosts
         .iter()
         .map(|host| {
@@ -1927,6 +2012,7 @@ fn engagement_response(store: &Store, engagement: &Engagement) -> Response {
             "hypotheses": hypotheses.iter().map(hypothesis_view).collect::<Vec<Value>>(),
             "next_probe": next_probe,
             "graph": graph,
+            "port_coverage": coverage,
             "findings": findings.iter().map(finding_view).collect::<Vec<Value>>(),
             "checks": checks.iter().map(check_view).collect::<Vec<Value>>(),
             "assistant_runs": assistant_runs.iter().map(|run| json!({
@@ -2171,7 +2257,7 @@ fn remediation(check_id: &str) -> &'static str {
         "smb-signing" => "Require SMB signing (and preferably SMB encryption) via Group Policy.",
         "smbv1" => "Disable SMBv1 on the host and across the network.",
         "smb-discovery" => "Restrict SMB to trusted segments and remove legacy SMB features.",
-        "msrpc-exposed" => {
+        "msrpc-exposed" | "msrpc-rpcdump" => {
             "Restrict MSRPC to management networks and block endpoint-mapper access from user segments."
         }
         "rdp-exposed" => "Restrict RDP to management networks and require NLA with TLS.",
@@ -2289,6 +2375,27 @@ fn http_details(output: &str) -> Value {
         }
     }
     json!({ "server": server, "title": title })
+}
+
+fn rpcdump_hostname(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let Some(index) = line.find("ncacn_np:\\\\") else {
+            continue;
+        };
+        let rest = &line[index + 11..];
+        let name = rest
+            .split('[')
+            .next()
+            .unwrap_or("")
+            .split('\\')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !name.is_empty() {
+            return Some(name.to_string());
+        }
+    }
+    None
 }
 
 fn smb_share_names(output: &str) -> Vec<String> {
@@ -2837,6 +2944,55 @@ fn interpret(check_id: &str, _port: i32, output: &str) -> CheckOutcome {
                 unclear(output)
             }
         }
+        "msrpc-rpcdump" => {
+            let endpoints = lower.matches("uuid").count();
+            let hostname = rpcdump_hostname(output);
+            let coercion = ["spoolss", "efsrpc", "fsrvp", "ms-rprn", "ms-efsrpc"]
+                .iter()
+                .any(|name| lower.contains(name));
+            if endpoints == 0 {
+                if lower.contains("access denied") || lower.contains("logon_failure") {
+                    negative(output, "The endpoint mapper refused anonymous enumeration.")
+                } else {
+                    unclear(output)
+                }
+            } else {
+                let host_note = hostname
+                    .as_deref()
+                    .map(|name| format!(" Host: {name}."))
+                    .unwrap_or_default();
+                let (title, summary, severity) = if coercion {
+                    (
+                        "Coercion-relevant MSRPC interfaces exposed",
+                        format!(
+                            "Anonymous endpoint enumeration returned {endpoints} UUID(s){host_note} Coercion-relevant interfaces are present."
+                        ),
+                        "high",
+                    )
+                } else {
+                    (
+                        "MSRPC endpoint inventory exposed",
+                        format!(
+                            "Anonymous endpoint enumeration returned {endpoints} UUID(s){host_note}"
+                        ),
+                        "medium",
+                    )
+                };
+                let mut outcome = positive(
+                    "msrpc-rpcdump",
+                    title,
+                    &summary,
+                    severity,
+                    output,
+                );
+                outcome.details = json!({
+                    "endpoints": endpoints,
+                    "hostname": hostname,
+                    "coercion": coercion,
+                });
+                outcome
+            }
+        }
         "msrpc-exposed" => {
             if lower.contains("epmapper")
                 || lower.contains("lsarpc")
@@ -3023,6 +3179,12 @@ fn run_tool(
             Ok((command, output))
         }
         "smb-evidence" => smb_evidence(host, port),
+        "impacket-rpcdump" => {
+            let args = vec![host.to_string()];
+            let command = format!("impacket-rpcdump {host}");
+            let output = run_command("impacket-rpcdump", &args, Duration::from_secs(60))?;
+            Ok((command, output))
+        }
         "showmount" => showmount(host),
         other => Err(format!("unsupported tool kind {other}")),
     }
@@ -4165,6 +4327,16 @@ mod tests {
         assert_eq!(enumeration.verdict, "negative");
         let administrative = interpret_smb("Discovery — hidden and administrative shares", empty);
         assert_eq!(administrative.verdict, "negative");
+    }
+
+    #[test]
+    fn rpcdump_reads_endpoints_hostname_and_coercion() {
+        let output = "UUID    : 12340000-0000-0000-0000-000000000000 v1.0 Test\nBindings:\n          ncacn_np:\\\\DAITO[\\pipe\\lsass]\n          ncacn_np:\\\\DAITO[\\pipe\\spoolss]";
+        let outcome = interpret("msrpc-rpcdump", 135, output);
+        assert_eq!(outcome.verdict, "confirmed");
+        assert_eq!(outcome.severity, "high");
+        assert_eq!(outcome.details["hostname"], "DAITO");
+        assert_eq!(outcome.details["coercion"], true);
     }
 
     #[test]
