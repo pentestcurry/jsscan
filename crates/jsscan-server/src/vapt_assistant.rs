@@ -1234,7 +1234,12 @@ fn false_positive_reason(hypothesis: &Hypothesis, hosts: &[HostEvidence]) -> Opt
     if hypothesis.port > 0
         && matches!(
             hypothesis.check_id.as_str(),
-            "deep-service" | "deep-vuln" | "udp-service" | "udp-vuln" | "dynamic-service"
+            "deep-service"
+                | "deep-vuln"
+                | "udp-service"
+                | "udp-vuln"
+                | "unidentified-probe"
+                | "dynamic-service"
         )
     {
         return None;
@@ -1299,6 +1304,12 @@ fn port_coverage(hosts: &[HostEvidence], hypotheses: &[Hypothesis]) -> Vec<Value
                 service: hypothesis.service.clone(),
                 ..PortCoverage::default()
             });
+        if (entry.service.is_empty() || entry.service.ends_with("/unknown"))
+            && !hypothesis.service.is_empty()
+            && !hypothesis.service.ends_with("/unknown")
+        {
+            entry.service = hypothesis.service.clone();
+        }
         match hypothesis.check_class.as_str() {
             "safe" => {
                 entry.safe += 1;
@@ -3185,6 +3196,42 @@ fn interpret(check_id: &str, _port: i32, output: &str) -> CheckOutcome {
                 unclear(output)
             }
         }
+        "unidentified-probe" => {
+            let relevant = output.rsplit("Nmap scan report").next().unwrap_or(output);
+            let identified = lower.contains("http/")
+                || lower.contains("server:")
+                || lower.contains("subject=")
+                || lower.contains("issuer=")
+                || lower.contains("connected(")
+                || lower.contains("ssh-")
+                || lower.contains("spotify");
+            if identified {
+                let hint = if lower.contains("spotify") {
+                    "spotify"
+                } else if lower.contains("http/") || lower.contains("server:") {
+                    "http"
+                } else if lower.contains("subject=") || lower.contains("issuer=") {
+                    "tls"
+                } else {
+                    ""
+                };
+                let mut outcome = positive(
+                    "unidentified-probe",
+                    "Service protocol identified",
+                    "A read-only HTTP/TLS/banner probe identified the protocol on an unnamed port.",
+                    "info",
+                    relevant,
+                );
+                outcome.details = json!({ "service_hint": hint });
+                outcome
+            } else {
+                let mut outcome = unclear(relevant);
+                outcome.summary =
+                    "No HTTP, TLS or banner response identified this unnamed service."
+                        .to_string();
+                outcome
+            }
+        }
         "service-exposed" | "deep-vuln" | "udp-vuln" => {
             // Drop the broadcast/pre-scan block; the port's own report and script
             // output are what the operator needs to read.
@@ -3426,6 +3473,52 @@ fn nmap_safe(host: &str, port: i32) -> Result<(String, String), String> {
     Ok((command, output))
 }
 
+fn unidentified_probe(host: &str, port: i32) -> Result<(String, String), String> {
+    let mut commands = Vec::new();
+    let mut output = String::new();
+    let mut collect =
+        |label: &str, result: Result<(String, String), String>, commands: &mut Vec<String>| {
+            match result {
+                Ok((command, text)) => {
+                    commands.push(command);
+                    output.push_str(&format!("\n[{label}]\n{text}\n"));
+                }
+                Err(error) => output.push_str(&format!("\n[{label}] {error}\n")),
+            }
+        };
+    collect(
+        "tcp-banner",
+        tcp_probe(host, port, None),
+        &mut commands,
+    );
+    collect(
+        "http",
+        http_get(host, port, "http", "/"),
+        &mut commands,
+    );
+    collect(
+        "https",
+        http_get(host, port, "https", "/"),
+        &mut commands,
+    );
+    let args = vec![
+        "s_client".to_string(),
+        "-connect".to_string(),
+        format!("{host}:{port}"),
+        "-servername".to_string(),
+        host.to_string(),
+        "-brief".to_string(),
+    ];
+    commands.push(format!(
+        "openssl s_client -connect {host}:{port} -servername {host} -brief"
+    ));
+    match run_command("openssl", &args, Duration::from_secs(15)) {
+        Ok(text) => output.push_str(&format!("\n[tls]\n{text}\n")),
+        Err(error) => output.push_str(&format!("\n[tls] {error}\n")),
+    }
+    Ok((commands.join("; "), output))
+}
+
 fn udp_safe(host: &str, port: i32) -> Result<(String, String), String> {
     let args = vec![
         "-Pn".to_string(),
@@ -3574,6 +3667,7 @@ fn run_action(check_id: &str, host: &str, port: i32) -> Result<(String, String),
     match check_id {
         "service-exposed" => nmap_safe(host, port),
         "deep-vuln" => nmap_safe(host, port),
+        "unidentified-probe" => unidentified_probe(host, port),
         "udp-vuln" => udp_safe(host, port),
         "service-connect" => tcp_probe(host, port, None),
         "dynamic-service" => nmap_version(host, port),
@@ -3823,6 +3917,20 @@ pub fn run_check(store: Option<&Store>, engagement_id: &str, hypothesis_id: &str
     } else {
         interpret(&hypothesis.check_id, hypothesis.port as i32, &output)
     };
+    let service_hint = outcome.details["service_hint"].as_str().unwrap_or("");
+    if !service_hint.is_empty() && service_hint != hypothesis.service {
+        let _ = store.refresh_hypothesis_meta(
+            engagement_id,
+            &hypothesis.host,
+            &hypothesis.fingerprint,
+            hypothesis.port,
+            &hypothesis.proto,
+            service_hint,
+            &hypothesis.check_id,
+            &hypothesis.check_class,
+            &hypothesis.check_action,
+        );
+    }
     let result = json!({
         "verdict": outcome.verdict,
         "title": outcome.title,
@@ -3871,7 +3979,11 @@ pub fn run_check(store: Option<&Store>, engagement_id: &str, hypothesis_id: &str
                 } else {
                     hypothesis.proto.clone()
                 },
-                service: hypothesis.service.clone(),
+                service: if service_hint.is_empty() {
+                    hypothesis.service.clone()
+                } else {
+                    service_hint.to_string()
+                },
                 check_id: hypothesis.check_id.clone(),
                 confidence: hypothesis.confidence.clone(),
                 summary: outcome.summary.clone(),
@@ -4283,6 +4395,75 @@ fn add_deep_hypotheses(
                 "udp-vuln",
                 "safe",
                 &vuln_action,
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    // Unnamed TCP listeners get a short read-only protocol probe before they
+    // stay unresolved: banner, HTTP, HTTPS and a TLS handshake.
+    for value in ports.iter().take(128) {
+        let Some(port) = value["port"].as_u64() else {
+            continue;
+        };
+        if !(1..=65535).contains(&port) {
+            continue;
+        }
+        let port = port as i64;
+        if value["proto"].as_str().unwrap_or("tcp") != "tcp" {
+            continue;
+        }
+        if existing.iter().any(|row| {
+            row.host == host && row.port == port && row.check_id == "dynamic-service"
+        }) {
+            continue;
+        }
+        let service = value["service"].as_str().unwrap_or("").trim();
+        if !service.is_empty() && service != "unknown" {
+            continue;
+        }
+        if existing.iter().any(|row| {
+            row.host == host && row.port == port && row.check_id == "unidentified-probe"
+        }) {
+            continue;
+        }
+        let service_label = format!("tcp/{}", if service.is_empty() { "unknown" } else { service });
+        let action = format!("read-only banner + HTTP/HTTPS + TLS probe on {host}:{port}");
+        let fp = fingerprint(port as i32, "unidentified-probe", &service_label, "");
+        let stamp = now_rfc3339_nano();
+        let hypothesis = Hypothesis {
+            id: new_id("hyp"),
+            engagement_id: engagement.id.clone(),
+            host: host.to_string(),
+            claim: format!("Unnamed TCP service on {host}:{port} needs protocol identification"),
+            rationale: "The port answered but version detection could not name it; try read-only protocol probes.".to_string(),
+            confidence: "medium".to_string(),
+            severity: "medium".to_string(),
+            status: "proposed".to_string(),
+            fingerprint: fp.clone(),
+            check_action: action.clone(),
+            created_at: stamp.clone(),
+            updated_at: stamp,
+            port,
+            proto: "tcp".to_string(),
+            service: service_label.clone(),
+            check_id: "unidentified-probe".to_string(),
+            check_class: "safe".to_string(),
+            check_status: "none".to_string(),
+            check_result: String::new(),
+        };
+        store
+            .add_hypothesis(&hypothesis)
+            .map_err(|error| error.to_string())?;
+        store
+            .refresh_hypothesis_meta(
+                &engagement.id,
+                host,
+                &fp,
+                port,
+                "tcp",
+                &service_label,
+                "unidentified-probe",
+                "safe",
+                &action,
             )
             .map_err(|error| error.to_string())?;
     }

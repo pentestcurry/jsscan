@@ -5808,4 +5808,14 @@ Markdown `findings` mode lists only actionable findings, while `full` adds the O
 section and `tests` omits the Findings section but keeps observations. Live API split: 4
 findings, 22 observations.
 
+### 3.200 Unidentified-service protocol probe (2026-11-03)
+
+Unnamed TCP ports get a read-only identification sequence: direct banner, HTTP GET, HTTPS
+GET and `openssl s_client`. The interpret step extracts a `service_hint`; the hypothesis and
+coverage are updated when the protocol is recognized. Live: `58651` returned
+`HTTP/1.1 400` with `{"responseSource":"Spotify"}`, so coverage now names it `spotify`; the
+unidentified list dropped from four to three (`5040`, `22551`, `57621`). The probe is skipped
+for ports that already have a `dynamic-service` row, avoiding seven redundant checks on the
+RPC range.
+
 
