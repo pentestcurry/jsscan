@@ -51,6 +51,36 @@ and reads as the port's history, one wave per commit. The state as of this secti
   in routed mode). An improvement roadmap with the remaining priorities is
   `docs/IMPROVEMENT-ROADMAP.md`.
 
+## VAPT hypothesis automation (2026-11-03)
+
+The engagement pipeline now runs the loop the operator asked for:
+
+1. **False-positive gate.** `POST /api/m/netvapt/engagements/{id}/assess` dismisses a
+   hypothesis whose host, port or version evidence is gone, and resolves any finding it
+   produced. Version leads must still match the observed product/version.
+2. **Automatic safe testing.** Every remaining `safe`/unchecked hypothesis runs through the
+   queue; the result is `confirmed`, `negative` or `inconclusive`.
+3. **Findings.** `confirmed` creates an open finding, `negative` dismisses the hypothesis
+   and resolves its finding, and `inconclusive` leaves it proposed.
+
+The UI exposes this as **Assess automatically** on the engagement page. The action does not
+replace the engagement authorization check.
+
+**SMB read-only batch.** Thirteen discovery/configuration rows for port 445 are now
+implemented (the netvapt pack has **37 runnable rows**, up from 24) with the `smb-readonly`
+interpreter and the `smb-evidence` tool. One run collects `smb-protocols`,
+`smb2-security-mode`, `smb2-capabilities`, `smb2-time`, `smb-enum-shares`,
+`smb-os-discovery`, `smb-security-mode`, an anonymous `smbclient -L`, and an anonymous
+`IPC$` listing. The runtime needs `smbclient` (`sudo apt install smbclient`); without it the
+share and null-session rows stay inconclusive.
+
+Live check (2026-11-03, `192.168.1.3:445`): 13 SMB checks produced **1 confirmed**
+(anonymous SMB session accepted, high), **11 negative**, and **1 inconclusive** (SMB1
+signing; the nmap script returned no output). Three parser false positives — admin shares,
+anonymous share enumeration and share remarks — were created by the first pass and resolved
+after the share-row parser fix. The false-positive gate dismissed 15 rows in the same
+engagement.
+
 ---
 
 ## Baseline (2026-10-23, Wave 0)

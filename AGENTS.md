@@ -70,7 +70,9 @@ go test -race -tags integration ./...   # on Linux: integration tests are behind
   build hash and date). Runtime reads `data/knowledge/` only — never hardcode port tables,
   scan profiles or CVE ranges in Rust/Go, and never hand-edit the artifact. A row is a
   hypothesis; only `status=implemented` + `safety=passive|safe` + an implemented tool/interpreter
-  chain may run. `state_changing` rows are manual and require a rollback. Regenerate and gate:
+  chain may run. `state_changing` rows are manual and require a rollback. Before a check runs,
+  `assess` dismisses hypotheses whose host/port/version evidence is gone; confirmed safe checks
+  become findings, negatives dismiss, and inconclusive results stay proposed. Regenerate and gate:
   `python research/tools/knowledge/validate.py --all`,
   `python research/tools/knowledge/build.py --all`, `... --check`.
 - **Private space belongs to `netvapt`, not `netguard`.** `netguard` refuses every

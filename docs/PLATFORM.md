@@ -67,6 +67,8 @@ Rules that fall out of it:
 | every `/api/scans/...`, `/api/vdp`, `/api/policy`, `/api/agent`, `/api/tools` | the `jsscan` module | `cmd/serve/server.go` → `routesJSScan` |
 | `/api/m/netvapt/interfaces`, `/api/m/netvapt/runs[...]` | the `netvapt` module | `cmd/serve/modules_netvapt.go` → `Register` |
 | `/api/m/netvapt/knowledge[...]` | the compiled knowledge pack (version, coverage, gaps, methods) | `crates/jsscan-server/src/knowledge.rs` |
+| `/api/m/netvapt/intel` | on-demand CPE/CVE lookup with provenance and a TTL cache | `crates/jsscan-server/src/vapt_intel.rs` |
+| `/api/m/netvapt/engagements/{}/assess` | false-positive gate, safe checks and findings | `crates/jsscan-server/src/vapt_assistant.rs` |
 | anything a new tool adds | that tool, under `/api/m/<id>/...` | the tool's own `Register` |
 | `GET /`, `GET /scan/{id}`, `GET /history`, `/assets/` | the shell (platform) | `cmd/serve/handlers_admin.go` → `setupUI` |
 

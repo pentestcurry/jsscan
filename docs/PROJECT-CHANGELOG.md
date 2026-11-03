@@ -5650,5 +5650,29 @@ jsdetect pack for validation only (detection unchanged; bench stays 191/1.0000/1
 pins the pack version into a new scan's options. `data/knowledge/` is unignored by a precise
 `.gitignore` negation; live scan data stays ignored.
 
+### 3.187 Hypothesis automation: false-positive gate, assess, read-only SMB (2026-11-03)
+
+`POST /api/m/netvapt/engagements/{id}/assess` applies the evidence gate first: a hypothesis
+whose host, port or version evidence is gone is dismissed and any finding it produced is
+resolved. Version leads must still match the observed product/version. Every remaining safe,
+unchecked hypothesis then runs through the existing queue; `confirmed` creates an open
+finding, `negative` dismisses the hypothesis and resolves its finding, and `inconclusive`
+leaves it proposed. The engagement page exposes this as **Assess automatically**; the
+authorization gate still applies.
+
+Thirteen read-only SMB discovery/configuration rows in
+`research/knowledge/netvapt/ports/445-smb.md` were promoted in place (`Status=implemented`,
+`Tools=smb-evidence`, `Interpreter=smb-readonly`, `Reviewed=2026-11-02`). The netvapt pack is
+now 37 runnable rows, up from 24. `smb-evidence` runs one nmap script block
+(`smb-protocols,smb2-security-mode,smb2-capabilities,smb2-time,smb-enum-shares,smb-os-discovery,smb-security-mode`),
+an anonymous `smbclient -L`, and an anonymous `IPC$` listing; `smb-readonly` maps the combined
+output to the specific claim. `smbclient` is now a runtime dependency for the SMB batch.
+
+Live run against `192.168.1.3:445`: 13 checks produced 1 confirmed (anonymous SMB session
+accepted, high), 11 negative and 1 inconclusive (SMB1 signing; nmap returned no script output).
+Three parser false positives — admin shares, anonymous share enumeration and share remarks —
+were created by the first pass and resolved after the parser was restricted to real share
+rows. The assess pass also dismissed 15 stale/unsupported hypotheses in the same engagement.
+138 server tests pass; clippy is clean.
 
 

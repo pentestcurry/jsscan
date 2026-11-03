@@ -4,7 +4,7 @@ Network/VAPT knowledge for the Rust `jsscan-server`. 26 ports, 1,593 scenarios, 
 
 | Path | Contents |
 | --- | --- |
-| `ports/NN-service.md` | Scenario catalogue. Table columns: `# | Scenario | Check | Signal | Severity | Source | Safety | Status | Reviewed | Gain | Tools | Rollback` |
+| `ports/NN-service.md` | Scenario catalogue. Table columns: `# | Scenario | Check | Signal | Severity | Source | Safety | Status | Reviewed | Gain | Tools | Rollback | Interpreter` |
 | `ports/reversible-state-changes.md` | Bounded state-change tests with rollback |
 | `rules/implemented.md` | Rows the runtime can run (`status=implemented`), with tool chains and interpreters |
 | `leads/cve-leads.md` | Version→CVE leads (data-driven; no CVE ranges in Rust) |
@@ -20,7 +20,9 @@ Network/VAPT knowledge for the Rust `jsscan-server`. 26 ports, 1,593 scenarios, 
 
 `ports/*.md` rows carry the contract columns explicitly. For rows not yet reviewed, the safe
 default is `status=manual` (never runnable), `reviewed` empty, `gain=medium`, `tools=-`.
-Only `rules/implemented.md` may set `status=implemented`.
+A row may be promoted in place only when all four are present: `Status=implemented`,
+`Reviewed`, `Tools`, and `Interpreter`; the build validates each. `rules/implemented.md`
+remains the home for the legacy executable rules.
 
 ## Adding a scenario
 

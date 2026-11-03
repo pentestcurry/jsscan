@@ -4,8 +4,8 @@
     "recall_floor": 0.9,
     "rows": 191
   },
-  "built_at": "2026-11-02T00:00:00Z",
-  "knowledge_version": "jsdetect-20261102-fa227bcf0487",
+  "built_at": "2026-11-03T00:00:00Z",
+  "knowledge_version": "jsdetect-20261103-fa227bcf0487",
   "pack": "jsdetect",
   "rows": [
     {

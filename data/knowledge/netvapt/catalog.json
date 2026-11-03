@@ -1,5 +1,5 @@
 {
-  "built_at": "2026-11-02T00:00:00Z",
+  "built_at": "2026-11-03T00:00:00Z",
   "default_ports": [
     22,
     53,
@@ -36,7 +36,7 @@
     "vmware-auth-exposed",
     "version-lead"
   ],
-  "knowledge_version": "netvapt-20261102-ef71b1e407e4",
+  "knowledge_version": "netvapt-20261103-ef71b1e407e4",
   "methods": [
     {
       "box": "Both",
