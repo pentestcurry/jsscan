@@ -18,8 +18,10 @@
     "smbv1",
     "smb-discovery",
     "smb-readonly",
+    "smb-ms17",
     "msrpc-exposed",
     "msrpc-rpcdump",
+    "vmware-tls",
     "rdp-exposed",
     "winrm-exposed",
     "telnet-exposed",
@@ -38,7 +40,7 @@
     "vmware-auth-exposed",
     "version-lead"
   ],
-  "knowledge_version": "netvapt-20261103-d56e9606732b",
+  "knowledge_version": "netvapt-20261103-5c9b81c40c35",
   "methods": [
     {
       "box": "Both",
@@ -32206,6 +32208,56 @@
       "versions": []
     },
     {
+      "check": "nmap -Pn -p{port} --script smb-vuln-ms17-010 {ip}",
+      "claim": "SMB may be vulnerable to MS17-010 on {ip}:{port}",
+      "confidence": "medium",
+      "cost": "low",
+      "cpes": [],
+      "gain": "high",
+      "id": "netvapt.445.smb-ms17",
+      "interpreter": "smb-ms17",
+      "kind": "rule",
+      "legacy_id": "smb-ms17",
+      "origin": "rules/implemented.md",
+      "pack": "netvapt",
+      "port": 445,
+      "ports": [
+        445
+      ],
+      "produces": "smb:ms17",
+      "products": [],
+      "proto": "",
+      "rationale": "A non-exploiting NSE check can confirm the SMBv1 MS17-010 condition.",
+      "reliability": "high",
+      "requires": "checked:smb-readonly",
+      "reviewed_at": "2026-11-03",
+      "rollback": "",
+      "row_hash": "d4823bd6e39d381aeeccaece4d93181ae360cd65835ed9c6a4679af1b4beab1a",
+      "safety": "safe",
+      "service": "",
+      "services": [
+        "microsoft-ds"
+      ],
+      "severity": "critical",
+      "signal": "script reports VULNERABLE",
+      "source": "CVE-2017-0144 (NVD)",
+      "source_retrieved_at": "2026-11-03",
+      "source_url": "https://nvd.nist.gov/vuln/detail/CVE-2017-0144",
+      "states": [],
+      "status": "implemented",
+      "tools": [
+        {
+          "kind": "nmap-script",
+          "script": "smb-vuln-ms17-010"
+        },
+        {
+          "kind": "tcp-banner"
+        }
+      ],
+      "unlocks": "",
+      "versions": []
+    },
+    {
       "check": "nmap -Pn -p{port} --script smb2-security-mode {ip}",
       "claim": "SMB signing may not be required on {ip}:{port}",
       "confidence": "medium",
@@ -32439,6 +32491,56 @@
         {
           "kind": "nmap-script",
           "script": "vmware-version"
+        },
+        {
+          "kind": "tcp-banner"
+        }
+      ],
+      "unlocks": "",
+      "versions": []
+    },
+    {
+      "check": "openssl s_client -connect {ip}:{port} -servername {ip} -brief",
+      "claim": "VMware auth endpoint TLS posture needs validation on {ip}:{port}",
+      "confidence": "medium",
+      "cost": "low",
+      "cpes": [],
+      "gain": "medium",
+      "id": "netvapt.902.vmware-tls",
+      "interpreter": "vmware-tls",
+      "kind": "rule",
+      "legacy_id": "vmware-tls",
+      "origin": "rules/implemented.md",
+      "pack": "netvapt",
+      "port": 902,
+      "ports": [
+        902,
+        912
+      ],
+      "produces": "vmware:tls",
+      "products": [],
+      "proto": "",
+      "rationale": "A TLS handshake identifies the management plane certificate and protocol posture.",
+      "reliability": "medium",
+      "requires": "checked:vmware-auth-exposed",
+      "reviewed_at": "2026-11-03",
+      "rollback": "",
+      "row_hash": "064de8df6e9605967728749f272aff672d3a9c128c4f732196c97d31271a74d8",
+      "safety": "safe",
+      "service": "",
+      "services": [
+        "vmware-auth"
+      ],
+      "severity": "medium",
+      "signal": "TLS handshake and certificate details",
+      "source": "VMware port and protocol documentation",
+      "source_retrieved_at": "2026-11-03",
+      "source_url": "https://knowledge.broadcom.com/external/article?legacyId=1012382",
+      "states": [],
+      "status": "implemented",
+      "tools": [
+        {
+          "kind": "openssl"
         },
         {
           "kind": "tcp-banner"

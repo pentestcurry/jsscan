@@ -99,8 +99,11 @@ runs a best-first safe-method loop until no candidate remains. The first live ch
 the planner created a `dynamic-service` hypothesis for each, tested all six, and added them
 to coverage and findings. Implemented rows now carry `requires`, `produces`, `unlocks`,
 `reliability` and `cost`; the planner gates candidates on observed facts and ranks them by
-reliability/cost. Full TCP 1–65535 is available as the `full` profile; UDP discovery is not
-yet automatic.
+reliability/cost. SMB MS17-010 and VMware TLS are now 40 runnable methods; both are gated by
+`checked:smb-readonly` / `checked:vmware-auth-exposed` facts. On this host they ran and were
+inconclusive (the NSE/TLS probes returned no decisive output), which is recorded rather than
+upgraded. Full TCP 1–65535 is available as the `full` profile; UDP discovery is not yet
+automatic.
 
 ---
 

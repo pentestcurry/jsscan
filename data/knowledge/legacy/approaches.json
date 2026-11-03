@@ -1,5 +1,5 @@
 {
-  "_generated": "generated from netvapt-20261103-d56e9606732b; do not edit",
+  "_generated": "generated from netvapt-20261103-5c9b81c40c35; do not edit",
   "approaches": [
     {
       "check": "nmap -Pn -p{port} --script ftp-anon {ip}",
@@ -211,6 +211,33 @@
       "versions": []
     },
     {
+      "check": "nmap -Pn -p{port} --script smb-vuln-ms17-010 {ip}",
+      "claim": "SMB may be vulnerable to MS17-010 on {ip}:{port}",
+      "confidence": "medium",
+      "cpes": [],
+      "id": "smb-ms17",
+      "ports": [
+        445
+      ],
+      "products": [],
+      "rationale": "A non-exploiting NSE check can confirm the SMBv1 MS17-010 condition.",
+      "services": [
+        "microsoft-ds"
+      ],
+      "severity": "critical",
+      "states": [],
+      "tools": [
+        {
+          "kind": "nmap-script",
+          "script": "smb-vuln-ms17-010"
+        },
+        {
+          "kind": "tcp-banner"
+        }
+      ],
+      "versions": []
+    },
+    {
       "check": "nmap -Pn -p{port} --script smb2-security-mode {ip}",
       "claim": "SMB signing may not be required on {ip}:{port}",
       "confidence": "medium",
@@ -318,6 +345,33 @@
         {
           "kind": "nmap-script",
           "script": "vmware-version"
+        },
+        {
+          "kind": "tcp-banner"
+        }
+      ],
+      "versions": []
+    },
+    {
+      "check": "openssl s_client -connect {ip}:{port} -servername {ip} -brief",
+      "claim": "VMware auth endpoint TLS posture needs validation on {ip}:{port}",
+      "confidence": "medium",
+      "cpes": [],
+      "id": "vmware-tls",
+      "ports": [
+        902,
+        912
+      ],
+      "products": [],
+      "rationale": "A TLS handshake identifies the management plane certificate and protocol posture.",
+      "services": [
+        "vmware-auth"
+      ],
+      "severity": "medium",
+      "states": [],
+      "tools": [
+        {
+          "kind": "openssl"
         },
         {
           "kind": "tcp-banner"

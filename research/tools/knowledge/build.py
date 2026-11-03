@@ -28,8 +28,8 @@ TOOL_KINDS = [
     "showmount",
 ]
 INTERPRETERS = [
-    "smb-signing", "smbv1", "smb-discovery", "smb-readonly", "msrpc-exposed",
-    "msrpc-rpcdump",
+    "smb-signing", "smbv1", "smb-discovery", "smb-readonly", "smb-ms17", "msrpc-exposed",
+    "msrpc-rpcdump", "vmware-tls",
     "rdp-exposed", "winrm-exposed",
     "telnet-exposed", "ftp-exposed", "redis-open", "mongo-open", "elastic-open",
     "memcached-open", "database-exposed", "tls-endpoint", "http-surface",

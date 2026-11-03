@@ -2265,6 +2265,10 @@ fn remediation(check_id: &str) -> &'static str {
         "msrpc-exposed" | "msrpc-rpcdump" => {
             "Restrict MSRPC to management networks and block endpoint-mapper access from user segments."
         }
+        "smb-ms17" => "Apply the MS17-010 security update and remove SMBv1.",
+        "vmware-tls" => {
+            "Use a valid management certificate and disable weak TLS versions on the VMware management plane."
+        }
         "rdp-exposed" => "Restrict RDP to management networks and require NLA with TLS.",
         "winrm-exposed" => {
             "Restrict WinRM to management hosts; require HTTPS and strong authentication."
@@ -2967,6 +2971,46 @@ fn interpret(check_id: &str, _port: i32, output: &str) -> CheckOutcome {
                     "high",
                     output,
                 )
+            } else {
+                unclear(output)
+            }
+        }
+        "smb-ms17" => {
+            let vulnerable = lower.lines().any(|line| {
+                let line = line.trim();
+                line.contains("vulnerable") && !line.contains("not vulnerable")
+            });
+            if vulnerable {
+                positive(
+                    "smb-ms17",
+                    "SMB is vulnerable to MS17-010",
+                    "A non-exploiting NSE check reported the MS17-010 condition.",
+                    "critical",
+                    output,
+                )
+            } else if lower.contains("not vulnerable") {
+                negative(output, "The MS17-010 check reported not vulnerable.")
+            } else {
+                unclear(output)
+            }
+        }
+        "vmware-tls" => {
+            if lower.contains("protocol version")
+                || lower.contains("peer certificate")
+                || lower.contains("connection established")
+            {
+                positive(
+                    "vmware-tls",
+                    "VMware management TLS endpoint",
+                    "The management endpoint completed a TLS handshake; review its certificate and protocol version.",
+                    "medium",
+                    output,
+                )
+            } else if lower.contains("handshake failure")
+                || lower.contains("no peer certificate")
+                || lower.contains("connect:")
+            {
+                negative(output, "The management endpoint did not complete a TLS handshake.")
             } else {
                 unclear(output)
             }
@@ -3733,6 +3777,9 @@ fn fact_set(hosts: &[HostEvidence], hypotheses: &[Hypothesis]) -> BTreeSet<Strin
         }
     }
     for hypothesis in hypotheses {
+        if hypothesis.check_status == "done" {
+            facts.insert(format!("checked:{}", hypothesis.check_id));
+        }
         let Ok(result) = serde_json::from_str::<Value>(&hypothesis.check_result) else {
             continue;
         };

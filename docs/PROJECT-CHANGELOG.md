@@ -5726,4 +5726,15 @@ row requires `port:135`, produces the endpoint/coercion/dynamic-port facts and d
 declaration. Live coverage remains 135 + 445 + six dynamic endpoints confirmed; 902/912
 opaque. Full TCP 1–65535 exists as the `full` profile; UDP remains to be added.
 
+### 3.192 SMB MS17-010 and VMware TLS follow-ups (2026-11-03)
+
+Two safe methods were added and gated by facts from earlier checks: `smb-ms17` (nmap
+`smb-vuln-ms17-010`) requires `checked:smb-readonly`, and `vmware-tls` (`openssl s_client
+-brief`) requires `checked:vmware-auth-exposed`. The netvapt pack now has 40 runnable
+methods. Live: all three ran; each was inconclusive because the NSE/TLS output was not
+decisive, and coverage records them as such. Ports 902/912 remain opaque; 445 and 135 remain
+confirmed. This is the intended behavior: a method that cannot prove anything stays
+inconclusive instead of becoming a finding. Next: full TCP/UDP discovery and more
+metadata-driven unlocks.
+
 
