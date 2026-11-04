@@ -345,8 +345,9 @@ pub fn no_verifier_reason(type_name: &str) -> Option<&'static str> {
         .map(|(_, reason)| *reason)
 }
 
-/// Types the Go engine names but the Rust detector catalogue does not produce. Each is
-/// deliberate and pinned by a test.
+/// Explained types that are not pattern rows. `labelled_credential` is produced after
+/// extraction by the binding-name pass (`contextlabel::extract_with_labels`), so it has
+/// no `Pattern` of its own; the list is deliberate and pinned by a test.
 pub const NOT_IN_THE_RUST_REGISTRY: [&str; 1] = ["labelled_credential"];
 
 /// Verifiable types the Rust engine cannot produce. Empty: the Supabase `service_role`
@@ -370,7 +371,9 @@ mod tests {
     /// Can the engine ever emit this type — from a pattern row or as a post-detection
     /// upgrade?
     fn engine_produces(type_name: &str) -> bool {
-        registry_has(type_name) || crate::engine::RETAGGED_TYPES.contains(&type_name)
+        registry_has(type_name)
+            || crate::engine::RETAGGED_TYPES.contains(&type_name)
+            || type_name == crate::contextlabel::LABELLED_CREDENTIAL_TYPE
     }
 
     #[test]

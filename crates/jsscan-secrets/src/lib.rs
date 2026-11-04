@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 
 pub mod b64;
 pub mod confidence;
+pub mod contextlabel;
 pub mod decode;
 pub mod discipline;
 pub mod engine;
@@ -26,6 +27,9 @@ mod tests_port;
 
 pub use b64::{base64_blob_pattern, decode_base64_text};
 pub use confidence::determine_confidence;
+pub use contextlabel::{
+    context_label, extract_with_labels, HIGH_ENTROPY_TYPE, LABELLED_CREDENTIAL_TYPE,
+};
 pub use decode::{decode_chunk, DecodedBlob};
 pub use discipline::{no_verifier_reason, NO_VERIFIER};
 pub use engine::{extract, extract_typed, Hit};

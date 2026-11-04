@@ -68,7 +68,7 @@ near-miss, context-label, 12 per-provider verifier suites) were never transcribe
 191-row self-bench passes, but the corpus is curated; the provider suites are the precision
 guard on real bundles. *Effort M; highest-value coverage debt.*
 
-**2026-11-04 — 57/128 ported, all green** (`crates/jsscan-secrets/src/tests_port.rs`): core
+**2026-11-04 — 64/128 ported, all green** (`crates/jsscan-secrets/src/tests_port.rs`): core
 extraction, the feature/precision rules (env fallback, signing call, bearer, keyword context,
 design-token rejects, public-by-design cap, config floor, in-URL note, Slack/React/AWS shape
 guards), base64 + the decode pass, the false-positive guards, note/filter helpers, the corpus
@@ -78,9 +78,12 @@ The batch found three real bugs: the 200-hit generic cap was declared but never 
 `ssh_private_key_pem` claimed RSA/EC keys before `private_key_pem`, and the PEM body check
 could not see past PGP's blank line. The **193-row self-bench corpus** is now committed under
 `crates/jsscan-secrets/testdata/` and passes at **precision 1.0000 / recall 1.0000 (TP 107,
-TN 86, zero FP/FN)**, alongside the wiring test. Remaining: knowledge, context-label (needs
-the label detector), discipline (needs the bench/validator lists), the external SecretBench
-run and the per-provider verify suites.
+TN 86, zero FP/FN)**, alongside the wiring test. The **binding-name rule** is now ported too
+(`contextlabel.rs`, 7 tests): a named high-entropy value is promoted to `labelled_credential`,
+a contradicted `credential_context_string` is demoted, and a typed finding never loses its
+type. The entry point `extract_with_labels` is available; the AST label producer that feeds
+it during a scan is still a separate wire-in. Remaining: knowledge, discipline (needs the
+bench/validator lists), the external SecretBench run and the per-provider verify suites.
 
 ### 8. ✅ DONE (2026-11-04) — CI
 `.github/workflows/ci.yml` committed: rust (fmt, clippy `-D warnings`, tests), netprobe,

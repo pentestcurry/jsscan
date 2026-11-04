@@ -6032,4 +6032,20 @@ false negatives. The wiring smoke (`k83Kd…`) is ported too. That brings the se
 57/128 tests with 96 tests green; the remaining suites are the context-label feature, the
 discipline exemption lists, knowledge and the per-provider verify tables.
 
+### 3.219 The binding-name rule is ported (2026-11-04)
+
+`crates/jsscan-secrets/src/contextlabel.rs` ports `ContextLabel` and
+`ExtractSecretsWithLabels`. A binding name is split on separators and camel humps; a
+credential word must be the last word, or the joined name must end with a compound
+(`apiKey`, `clientSecret`, …), so `key` / `notAKey` / `secretKeyRotated` stay quiet. The
+value then has to pass the same shape gate the byte-window detector uses, so a placeholder
+under `apiKey` is still not a finding.
+
+The extraction pass promotes a named `high_entropy_string` to `labelled_credential`
+(medium), demotes a contradicted `credential_context_string` back to an unnamed string
+(low) while keeping the label as evidence, and never re-types a provider finding. `Hit`
+gained a `label` field. All seven Go tests pass unchanged; the secrets suite is 105 tests
+and the port stands at 64/128. The AST producer that supplies labels during a scan is not
+wired yet — only the tested entry point is in place.
+
 

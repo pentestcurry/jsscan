@@ -60,6 +60,8 @@ pub struct Hit {
     pub confidence: String,
     pub generic: bool,
     pub claimless: bool,
+    /// The source's binding name, when the label detector supplied one.
+    pub label: String,
 }
 
 /// The generic labels a specific detector should displace.
@@ -248,6 +250,7 @@ impl<'a> State<'a> {
                 .to_string(),
                 generic: pattern.generic,
                 claimless: pattern.claimless,
+                label: String::new(),
             });
         }
     }
@@ -526,6 +529,7 @@ mod tests {
             confidence: "medium".to_string(),
             generic: false,
             claimless: false,
+            label: String::new(),
         });
 
         state.retag_supabase_service_role();

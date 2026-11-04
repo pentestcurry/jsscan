@@ -84,7 +84,7 @@ pub fn claimless_patterns() -> &'static [Pattern] {
 /// digit run, not an identifier — and a long value must carry a credential
 /// alphabet (mixed classes and real entropy), or lifting the window to 200
 /// characters would admit prose and log lines that follow a keyword.
-fn valid_context_value(value: &str) -> bool {
+pub(crate) fn valid_context_value(value: &str) -> bool {
     use crate::entropy::{calculate_entropy, contains_common_word, ENTROPY_WORD_ESCAPE};
     use crate::filters::looks_like_identifier;
     use crate::util::{all_digits, is_identifier_shaped, validate_not_placeholder};

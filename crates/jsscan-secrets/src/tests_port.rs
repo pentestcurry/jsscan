@@ -2,8 +2,11 @@
 //! feature/precision rules, base64 and the decode pass, the note/filter helpers
 //! and the corpus claims — the P0 suites that need no fixtures or network.
 
+use std::collections::BTreeMap;
+
 use base64::Engine;
 
+use crate::contextlabel::{extract_with_labels, HIGH_ENTROPY_TYPE, LABELLED_CREDENTIAL_TYPE};
 use crate::engine::{extract, extract_typed, Hit};
 use crate::{is_public_by_design, looks_like_identifier, note_for};
 
@@ -1608,4 +1611,157 @@ fn test_secret_bench_wiring() {
         !found.is_empty(),
         "detector returns nothing on a plainly high-entropy value"
     );
+}
+
+// ── the binding-name rule ─────────────────────────────────────────────────────
+
+fn labels(value: &str, label: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([(value.to_string(), label.to_string())])
+}
+
+#[test]
+fn test_context_label_names_a_credential() {
+    const VALUE: &str = "Xq7bRt2mK9pLwZ4vN8cY";
+    for label in [
+        "apiKey",
+        "api_key",
+        "API_KEY",
+        "apikey",
+        "stripeSecret",
+        "client_secret",
+        "CLIENTSECRET",
+        "refreshToken",
+        "access_token",
+        "sessionToken",
+        "password",
+        "passwd",
+        "credential",
+        "credentials",
+        "privateKey",
+        "signingKey",
+        "authToken",
+        "idToken",
+        "config.apiKey",
+        "window.CONFIG.clientSecret",
+    ] {
+        assert!(
+            crate::context_label(label, VALUE),
+            "label {label:?} should say the value is a credential"
+        );
+    }
+}
+
+#[test]
+fn test_context_label_does_not_overclaim() {
+    const VALUE: &str = "Xq7bRt2mK9pLwZ4vN8cY";
+    for label in [
+        "key",
+        "keyboard",
+        "monkey",
+        "notAKey",
+        "tokenizer",
+        "secretary",
+        "passwordPolicy",
+        "publicKey",
+        "secretKeyRotated",
+        "",
+    ] {
+        assert!(
+            !crate::context_label(label, VALUE),
+            "label {label:?} should not say the value is a credential"
+        );
+    }
+}
+
+#[test]
+fn test_context_label_still_needs_the_shape() {
+    for value in [
+        "sampleValue",
+        "Nifty%2050",
+        "3413275019",
+        "cryptoOptsSignJwt",
+        "bottom-left",
+        "",
+    ] {
+        assert!(
+            !crate::context_label("apiKey", value),
+            "value {value:?} under an apiKey label is not a credential"
+        );
+    }
+    assert!(
+        crate::context_label("apiKey", "014df517-39d1-4453-b7b3-9930c563627c"),
+        "a UUID under a credential-shaped name stays"
+    );
+}
+
+#[test]
+fn test_extract_secrets_with_labels_promotes_the_named_value() {
+    const VALUE: &str =
+        "Xq7bRt2mK9pLwZ4vN8cY3eF6hJ1sD5gU8zA0bC2fE4hI6jK9lM1nO3pQ5rS7tU9vW2xY4zA6bC8dE0fG2h";
+    let js = format!(r#"var config = {{ masterKey: "{VALUE}" }};"#);
+    let found = extract_with_labels(js.as_bytes(), URL, &labels(VALUE, "masterKey"));
+
+    let hit = found
+        .iter()
+        .find(|hit| hit.value == VALUE)
+        .unwrap_or_else(|| panic!("the labelled value was not reported; found {found:?}"));
+    assert_eq!(hit.type_name, LABELLED_CREDENTIAL_TYPE);
+    assert_eq!(hit.label, "masterKey");
+}
+
+#[test]
+fn test_extract_secrets_with_labels_dismisses_the_uncredential() {
+    const VALUE: &str = "9f8e7d6c5b4a3210ffeeddccbbaa9988";
+    let js = format!(r#"var meta = {{ chunkHash: "{VALUE}" }};"#);
+    let found = extract_with_labels(js.as_bytes(), URL, &labels(VALUE, "chunkHash"));
+    for hit in &found {
+        if hit.value == VALUE {
+            assert_ne!(
+                hit.type_name, LABELLED_CREDENTIAL_TYPE,
+                "a chunk hash was reported as a credential"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_extract_secrets_with_labels_does_not_steal_a_claimed_value() {
+    const VALUE: &str = "AIzaSyA1234567890abcdefghijklmnopqrstuv";
+    let js = format!(r#"var config = {{ googleApiKey: "{VALUE}" }};"#);
+    let found = extract_with_labels(js.as_bytes(), URL, &labels(VALUE, "apiKey"));
+    for hit in &found {
+        if hit.value == VALUE {
+            assert_eq!(
+                hit.type_name, "google_api_key",
+                "a typed finding was re-typed"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_extract_secrets_with_labels_dismisses_the_contradicted() {
+    const VALUE: &str = "Xq7bRt2mK9pLwZ4vN8cY";
+    let js = format!(r#"var meta = {{ signin: "{VALUE}" }};"#);
+
+    let without = scan(&js);
+    assert!(
+        without
+            .iter()
+            .any(|hit| hit.value == VALUE && hit.type_name == "credential_context_string"),
+        "the byte-window detector did not claim the value; found {without:?}"
+    );
+
+    let with = extract_with_labels(js.as_bytes(), URL, &labels(VALUE, "chunkHash"));
+    for hit in &with {
+        if hit.value == VALUE && hit.type_name == "credential_context_string" {
+            panic!("a value the source names chunkHash stayed a credential finding");
+        }
+        if hit.value == VALUE && hit.type_name == HIGH_ENTROPY_TYPE {
+            assert_eq!(
+                hit.label, "chunkHash",
+                "the dismissed value keeps its label"
+            );
+        }
+    }
 }
