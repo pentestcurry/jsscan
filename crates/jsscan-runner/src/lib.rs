@@ -766,6 +766,9 @@ where
     // Cross-host scripts discovery drops; the opt-in pass fetches a bounded set after
     // the crawl has drained.
     let external_candidates: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+    // JavaScript that names or answers like a GraphQL endpoint. The probe runs after
+    // the crawl, and only when the scan opted into active confirmation.
+    let graphql_urls: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
     // `JSSCAN_TIMING=1` prints where a real crawl spends its time. A standalone timing
     // harness measures a fetch in isolation; only the crawl knows about the pages that
     // are slow because of their size, their host, or their timeout.
@@ -835,6 +838,14 @@ where
                     .contains("javascript");
             if javascript {
                 let body = String::from_utf8_lossy(&fetched.body);
+                if jsscan_crawl::is_graphql_endpoint(url)
+                    || jsscan_crawl::is_graphql_response(
+                        &body,
+                        fetched.header("content-type").unwrap_or(""),
+                    )
+                {
+                    graphql_urls.borrow_mut().push(url.to_string());
+                }
                 let map =
                     jsscan_crawl::sourcemap::extract_source_map_url(&fetched.headers, &body, url);
                 if !map.is_empty() {
@@ -1210,6 +1221,42 @@ where
         route_rows += probed.routes;
         param_rows += probed.params;
         probe_requests = probed.requested;
+    }
+
+    // GraphQL: fingerprint first, introspect only a confirmed endpoint. The probe is
+    // active, so it runs only when the scan asked for active confirmation; the identity
+    // headers ride every request, so a credentialed endpoint answers.
+    let confirm_signals = jsscan_store::read_scan::load_scan_row(store, scan_id)
+        .ok()
+        .flatten()
+        .map(|scan| scan.options.confirm_signals)
+        .unwrap_or(false);
+    if confirm_signals && !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        let endpoints = graphql_urls.borrow().clone();
+        if !endpoints.is_empty() {
+            let identity_now = identity
+                .lock()
+                .map(|headers| headers.clone())
+                .unwrap_or_default();
+            let report = crate::graphql_stage::run(
+                store,
+                scan_id,
+                &endpoints,
+                &identity_now,
+                |method, url, headers, body| {
+                    post(method, url, headers, body)
+                        .map(|fetched| (fetched.status, fetched.body))
+                        .map_err(|error| error.to_string())
+                },
+            );
+            param_rows += report.params;
+            finding_rows += report.findings;
+            if !report.warnings.is_empty() {
+                let mut warnings = store.warnings(scan_id).unwrap_or_default();
+                warnings.extend(report.warnings);
+                let _ = store.set_warnings(scan_id, Some(&warnings));
+            }
+        }
     }
 
     // The cross-host scripts discovery recorded but never fetched. Off by default: another
@@ -1870,6 +1917,7 @@ pub mod chunk_stage;
 pub mod config_stage;
 /// A tiny result alias so this crate does not pull in a dependency for one type.
 pub mod enumerate;
+pub mod graphql_stage;
 pub mod hub;
 pub mod live;
 pub mod nuclei;

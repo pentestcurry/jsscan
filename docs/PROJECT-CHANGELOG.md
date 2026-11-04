@@ -5963,4 +5963,19 @@ shared identity so the crawl picks it up on the next page. The queue now carries
 GET (previously dropped in production) and exposes a POST seam; `main` shares one session for
 both. Seven auth tests and an end-to-end runner test prove the cookie reaches the crawl.
 
+### 3.214 GraphQL introspection (2026-11-04)
+
+`jsscan-crawl/src/graphql.rs` ports the probe with the GET-first rule intact: a URL a script
+merely names is not proof of an endpoint, so it sends `?query={__typename}` (or the one-request
+APQ GET with the documented sha256) and only POSTs the full introspection query after one of
+those confirms a GraphQL server. Endpoint matching is by path (`/graphql`, `/api/graphql`,
+`/query`, …), so `/static/graphql-client.js` is not an endpoint; a generic JSON error is not
+confirmation. Confirmed schemas yield query/mutation fields and arguments as `graphql` params.
+
+The runner collects JS responses that name or answer like GraphQL and, only with
+`confirm_signals`, probes up to five endpoints carrying the scan's identity headers. Introspected
+fields are stored in `scan_params`, the raw schema is read by `signals::analyze_graphql` for
+sensitive type/field findings, and the outcome (enabled / disabled / APQ / suggestions) lands in
+the scan warnings. Seven probe tests and three stage tests cover the rules and the budget.
+
 

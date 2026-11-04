@@ -13,6 +13,7 @@ pub mod external;
 pub mod fetch;
 pub mod fetch_url;
 pub mod frontier;
+pub mod graphql;
 pub mod html;
 pub mod http1;
 pub mod module_binding;
@@ -57,6 +58,10 @@ pub use external::{
 pub use fetch::{fetch_on, Fetched, DOCUMENT_CAP, PAGE_CAP};
 pub use fetch_url::{fetch, needs_tls};
 pub use frontier::{Frontier, FrontierItem};
+pub use graphql::{
+    introspect as introspect_graphql, is_graphql_endpoint, is_graphql_response,
+    probe as probe_graphql, GraphQLParam, ProbeResult as GraphQLProbeResult,
+};
 pub use html::{extract_html, extract_inline_scripts, resolve_ref, strip_tags, Extracted};
 pub use http1::{parse_head, read_head, request_bytes, Head};
 pub use mutate::{different_value, kind_preference, random_uuid_v4};
