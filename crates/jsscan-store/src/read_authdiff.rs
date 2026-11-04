@@ -17,20 +17,31 @@ pub fn load_authdiff(store: &Store, scan_id: &str) -> Result<Vec<serde_json::Val
     let conn = store.read_db();
     let mut stmt = conn.prepare(
         "SELECT host, url, method, auth_status, unauth_status, verdict, note, second_id
-         FROM scan_authdiff WHERE scan_id=? ORDER BY host, url, method",
+         FROM scan_authdiff WHERE scan_id=? ORDER BY host, url",
     )?;
 
     let rows = stmt.query_map([scan_id], |row| {
-        Ok(json!({
+        let note: String = row.get(6)?;
+        let second_id: String = row.get(7)?;
+        let mut value = json!({
             "host": row.get::<_, String>(0)?,
             "url": row.get::<_, String>(1)?,
             "method": row.get::<_, String>(2)?,
             "auth_status": row.get::<_, i64>(3)?,
             "unauth_status": row.get::<_, i64>(4)?,
             "verdict": row.get::<_, String>(5)?,
-            "note": row.get::<_, String>(6)?,
-            "second_id": row.get::<_, String>(7)?,
-        }))
+        });
+        // Go's row tags are omitempty; an absent field and an empty one are
+        // different JSON shapes, and the parity gate compares them.
+        if let Some(object) = value.as_object_mut() {
+            if !note.is_empty() {
+                object.insert("note".to_string(), json!(note));
+            }
+            if !second_id.is_empty() {
+                object.insert("second_id".to_string(), json!(second_id));
+            }
+        }
+        Ok(value)
     })?;
 
     let mut out = Vec::new();

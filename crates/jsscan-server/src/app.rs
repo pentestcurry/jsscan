@@ -698,24 +698,31 @@ impl App {
         } else {
             (offset, limit)
         };
-        let page: Vec<Value> = rows
-            .into_iter()
-            .skip(offset as usize)
-            .take(limit as usize)
-            .map(|row| {
-                json!({
-                    "scan_id": row.scan_id,
-                    "host": row.host,
-                    "param_name": row.param_name,
-                    "source_url": row.source_url,
-                    "param_type": row.param_type,
-                    "http_method": row.http_method,
-                    "endpoint": row.endpoint,
-                    "body_shape": row.body_shape,
-                    "skeleton": row.skeleton,
+        let page: Vec<Value> = if query_text(request, "all").as_deref() == Some("1") {
+            // Go's all=1 branch serialises the store rows themselves (with
+            // occurrences and value_kind); the paged branch is the lean view.
+            rows.into_iter()
+                .map(|row| serde_json::to_value(row).unwrap_or(Value::Null))
+                .collect()
+        } else {
+            rows.into_iter()
+                .skip(offset as usize)
+                .take(limit as usize)
+                .map(|row| {
+                    json!({
+                        "scan_id": row.scan_id,
+                        "host": row.host,
+                        "param_name": row.param_name,
+                        "source_url": row.source_url,
+                        "param_type": row.param_type,
+                        "http_method": row.http_method,
+                        "endpoint": row.endpoint,
+                        "body_shape": row.body_shape,
+                        "skeleton": row.skeleton,
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        };
 
         Response::json(
             200,
@@ -856,10 +863,20 @@ impl App {
             return scan_not_found();
         }
         match jsscan_store::load_authdiff(store, id) {
-            Ok(rows) => match serde_json::to_value(rows) {
-                Ok(value) => Response::json(200, value),
-                Err(error) => internal(error),
-            },
+            Ok(rows) => {
+                let values: Vec<Value> = rows
+                    .into_iter()
+                    .map(|row| {
+                        let mut value = serde_json::to_value(&row).unwrap_or(Value::Null);
+                        if let Some(object) = value.as_object_mut() {
+                            // Go's row carries scan_id; the store struct does not.
+                            object.insert("scan_id".to_string(), json!(id));
+                        }
+                        value
+                    })
+                    .collect();
+                Response::json(200, Value::Array(values))
+            }
             Err(error) => internal(error),
         }
     }
@@ -1869,6 +1886,8 @@ impl App {
             Err(error) => return Response::json(400, json!({ "error": error.to_string() })),
         };
         options.domain = domain.clone();
+        // Go pins the jsdetect pack at create time; the export JSON carries it.
+        options.knowledge_version = crate::knowledge::load().knowledge_version.clone();
 
         match store.create_scan(&id, &options) {
             Ok(_) => {

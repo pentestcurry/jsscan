@@ -112,6 +112,10 @@ pub struct Options {
     /// (The Rust pipeline does not branch on this yet — recorded divergence.)
     #[serde(default = "default_true")]
     pub live: bool,
+    /// The jsdetect pack this scan was created against. Go pins it at create
+    /// time; the Rust port preserves it so the export JSON matches.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub knowledge_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_config: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -50,10 +50,13 @@ done
 
 # The same scan row on both sides; the fixture is the request sequence, not a store.
 for db in "$work/go/scans.db" "$work/rust/scans.db"; do
+  # A real Options row always carries `live` (Go has no omitempty), so the fixture
+  # does too; an artificial '{}' would make the two decoders disagree on the
+  # default, which is not a product difference.
   sqlite3 "$db" "INSERT INTO scans (id,domain,status,created_at,options_json) VALUES
-                   ('m1','example.test','done','2026-01-01T00:00:00Z','{}'),
-                   ('m2','example.test','done','2026-01-01T00:00:00Z','{}'),
-                   ('m3','example.test','done','2026-01-01T00:00:00Z','{}');"
+                   ('m1','example.test','done','2026-01-01T00:00:00Z','{\"live\":false}'),
+                   ('m2','example.test','done','2026-01-01T00:00:00Z','{\"live\":false}'),
+                   ('m3','example.test','done','2026-01-01T00:00:00Z','{\"live\":false}');"
 done
 
 failures=0
@@ -121,6 +124,12 @@ compare "POST exclude-urls" POST "/api/scans/m1/exclude-urls" \
   '{"patterns":["https://example.test/private/"]}'
 compare "PATCH schedule" PATCH "/api/scans/m1/schedule" \
   '{"schedule_interval_min":90,"webhook_url":"https://hooks.example/x"}'
+# The mutation's effect, not just its status: the stored options must agree.
+compare "GET scan after schedule" GET "/api/scans/m1"
+compare "PATCH schedule invalid" PATCH "/api/scans/m1/schedule" \
+  '{"schedule_interval_min":-1}'
+compare "PATCH schedule clear" PATCH "/api/scans/m1/schedule" \
+  '{"schedule_interval_min":0}'
 compare "DELETE exclude" DELETE "/api/scans/m1/exclude"
 compare "DELETE exclude-urls" DELETE "/api/scans/m1/exclude-urls"
 compare "POST scope" POST "/api/scans/m1/scope" '*.example.test

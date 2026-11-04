@@ -2291,6 +2291,14 @@ deletion in the runs list.
   startup reconciliation already turns the interrupted run into `error`/`cancelled`.
   `main` installs a panic hook before abort, and netprobe now states `panic = "abort"`
   explicitly. Debug tests never exercise abort semantics.
+- **A store-differential gate exists.** `scripts/parity-fixture.sh` seeds two scans with
+  the stress fixture, copies the store, runs both servers, and compares every id-scoped
+  read and export by value through `harness/tests/stress/reads.py`; CI runs it beside the
+  extended mutation gate (the scheduler PATCH is read back). Its first run found three
+  real gaps, fixed here: `params?all=1` serialises the store rows (occurrences/value_kind),
+  auth-diff rows carry `scan_id` and omit empty `note`/`second_id`, and the exported
+  options carry `knowledge_version`. `/api/modules` is deliberately excluded — the two
+  descriptors describe different route sets.
 
 Pins: `overlapping_networks_are_recognised_in_both_directions`,
 `overlapping_networks_cannot_run_at_once`,
