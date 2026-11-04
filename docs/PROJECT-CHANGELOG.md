@@ -5921,4 +5921,19 @@ the routes that server actually serves (`Network Recon`, home `#/m/netvapt`). Th
 rig covers the two triage endpoints (`/source-names`, `/module-exports`) on both the read
 and 404 surfaces.
 
+### 3.211 CLI parity, provider model listing and the headless Pi supervisor (2026-11-04)
+
+`crates/jsscan-cli` adds the two operator binaries: `jsscan-enum` (discover/compare/tools,
+`--out`, a 0600 `--names` file) and `jsscan-triage` (status/correlate/dossier/introspect/
+record over a store copy). `GET /api/agent/model?models=1` now asks the live provider: ollama
+via the recorded host / loopback / WSL nameserver / gateway probe, OpenRouter and Command Code
+through the guarded session with the stored key; free is read from `pricing.prompt` as either
+a string or a number.
+
+The headless supervisor is ported: `--pi-autostart` keeps one `pi --mode rpc` session alive,
+spawns only when no fresh heartbeat exists, drains stdout and logs a bounded summary that
+never copies message content, backs off 5 s → 60 s, re-acks the policy file only after the
+first heartbeat, and restarts the session when the model changes. Exercised against a fake
+`pi` binary: `session_start` reached the log and the child exited with the parent.
+
 

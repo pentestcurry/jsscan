@@ -29,6 +29,8 @@ pub struct App {
     agent: crate::agent::SharedAgentState,
     /// One in-flight slot per LAN segment.
     net_guard: crate::netvapt_module::RunGuard,
+    /// The optional Pi RPC supervisor; a model switch restarts its session.
+    pi: std::sync::Mutex<Option<std::sync::Arc<crate::pi_supervisor::PiSupervisor>>>,
 }
 
 impl App {
@@ -42,6 +44,7 @@ impl App {
             vdp_dumps_dir: Self::default_vdp_dumps_dir(),
             agent: crate::agent::shared(),
             net_guard: crate::netvapt_module::RunGuard::default(),
+            pi: std::sync::Mutex::new(None),
         }
     }
 
@@ -56,7 +59,24 @@ impl App {
             vdp_dumps_dir: Self::default_vdp_dumps_dir(),
             agent: crate::agent::shared(),
             net_guard: crate::netvapt_module::RunGuard::default(),
+            pi: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Attach the Pi supervisor; a model switch restarts its session.
+    pub fn with_pi(mut self, pi: std::sync::Arc<crate::pi_supervisor::PiSupervisor>) -> Self {
+        self.pi = std::sync::Mutex::new(Some(pi));
+        self
+    }
+
+    /// The shared heartbeat state, for a supervisor built outside the app.
+    pub fn agent_state(&self) -> crate::agent::SharedAgentState {
+        self.agent.clone()
+    }
+
+    /// The policy file path this app writes and re-acks.
+    pub fn policy_path(&self) -> &str {
+        &self.policy_path
     }
 
     /// Where the platform scope dumps cache, the same layout the Go server keeps
@@ -1656,8 +1676,8 @@ impl App {
         Response::json(200, json!({ "ok": true }))
     }
 
-    /// `GET /api/agent/model` — the stored selection. A model list is a live provider call
-    /// and is not ported; asking for one says so instead of pretending it is empty.
+    /// `GET /api/agent/model` — the stored selection; `?models=1` also asks the
+    /// provider for its live list.
     fn agent_model_get(&self, request: &Request) -> Response {
         let dir = match jsscan_pimodel::dir() {
             Ok(dir) => dir,
@@ -1667,9 +1687,13 @@ impl App {
             Ok(selection) => selection,
             Err(error) => return internal(error),
         };
+        let provider = selection.provider.clone();
         let mut payload = json!({ "scan_id": "", "selection": selection });
         if query_text(request, "models").as_deref() == Some("1") {
-            payload["models_error"] = json!("model listing is not ported yet (agent wave)");
+            match crate::agent_models::list(&dir, &provider, "") {
+                Ok(models) => payload["models"] = json!(models),
+                Err(error) => payload["models_error"] = json!(error),
+            }
         }
         Response::json(200, payload)
     }
@@ -1689,6 +1713,14 @@ impl App {
         };
         if let Err(error) = jsscan_pimodel::apply(&dir, provider, model, api_key) {
             return Response::json(400, json!({ "error": error.to_string() }));
+        }
+        if let Some(pi) = self
+            .pi
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+        {
+            pi.restart_with_model(model);
         }
         let selection = match jsscan_pimodel::current(&dir) {
             Ok(selection) => selection,

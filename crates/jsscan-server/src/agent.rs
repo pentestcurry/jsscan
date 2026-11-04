@@ -56,6 +56,17 @@ impl AgentState {
         self.last_seen_text = format_rfc3339(now_unix());
     }
 
+    /// Whether a heartbeat arrived inside the freshness window.
+    pub fn connected(&self, now: Instant) -> bool {
+        self.last_seen
+            .is_some_and(|seen| now.duration_since(seen) <= AGENT_STALE_AFTER)
+    }
+
+    /// The hash the extension last reported, empty when it never loaded a policy.
+    pub fn policy_hash(&self) -> String {
+        self.last.policy_hash.clone()
+    }
+
     /// Render the state for the dashboard, deriving freshness and the armed countdown from
     /// the server clock.
     pub fn snapshot(&self, now: Instant) -> Value {

@@ -528,6 +528,7 @@ mod tests {
 }
 
 pub mod agent;
+pub mod agent_models;
 pub mod app;
 pub mod diff;
 pub mod evidence_collect;
@@ -536,6 +537,7 @@ pub mod export;
 pub mod knowledge;
 pub mod modules;
 pub mod netvapt_module;
+pub mod pi_supervisor;
 pub mod render;
 pub mod replay;
 pub mod report;

@@ -18,6 +18,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 
+pub mod discovery;
+pub mod models;
+
+pub use models::{list_models, Model};
+
 /// One selectable model provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Provider {

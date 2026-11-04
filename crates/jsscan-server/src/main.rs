@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use jsscan_net::client::{profile, Stage};
 use jsscan_runner::Queue;
+use jsscan_server::pi_supervisor::{resolve_pi_bin, PiSupervisor, PiSupervisorConfig};
 use jsscan_server::{App, Server};
 use jsscan_store::Store;
 
@@ -29,26 +30,33 @@ fn main() -> std::io::Result<()> {
     let mut path = "data/scans.db".to_string();
     let mut policy_path: Option<String> = None;
     let mut address: Option<String> = None;
+    let mut pi_autostart = false;
+    let mut pi_auto_policy = false;
+    let mut pi_bin = String::new();
+    let mut pi_model = String::new();
+    let mut pi_log = String::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        let mut positional = true;
-        for flag in ["--policy", "-policy", "--addr", "-addr"] {
-            if arg == flag || arg.starts_with(&format!("{flag}=")) {
-                let value = if let Some(inline) = arg.split_once('=').map(|(_, v)| v.to_string()) {
-                    inline
-                } else {
-                    args.next().unwrap_or_default()
-                };
-                if flag.ends_with("policy") {
-                    policy_path = Some(value);
-                } else {
-                    address = Some(value);
-                }
-                positional = false;
+        let (name, inline) = match arg.split_once('=') {
+            Some((name, value)) => (name.to_string(), Some(value.to_string())),
+            None => (arg.clone(), None),
+        };
+        match name.as_str() {
+            "--policy" | "-policy" => {
+                policy_path = Some(inline.or_else(|| args.next()).unwrap_or_default());
             }
-        }
-        if positional {
-            path = arg;
+            "--addr" | "-addr" => {
+                address = Some(inline.or_else(|| args.next()).unwrap_or_default());
+            }
+            "--pi-autostart" => pi_autostart = inline.map(|value| value != "false").unwrap_or(true),
+            "--pi-auto-policy" => {
+                pi_auto_policy = inline.map(|value| value != "false").unwrap_or(true);
+            }
+            "--pi-bin" => pi_bin = inline.or_else(|| args.next()).unwrap_or_default(),
+            "--pi-model" => pi_model = inline.or_else(|| args.next()).unwrap_or_default(),
+            "--pi-log" => pi_log = inline.or_else(|| args.next()).unwrap_or_default(),
+            _ if !name.starts_with('-') => path = arg.clone(),
+            _ => {}
         }
     }
     if let Some(address) = &address {
@@ -142,10 +150,48 @@ fn main() -> std::io::Result<()> {
             )));
         }
     }
+    // Bind before starting the supervisor: the extension's first heartbeat must
+    // find a listening dashboard.
+    let mut supervisor: Option<Arc<PiSupervisor>> = None;
+    if pi_autostart {
+        let cwd = std::env::current_dir()
+            .map_err(|error| std::io::Error::other(format!("current directory: {error}")))?;
+        let log_path = if pi_log.is_empty() {
+            std::path::Path::new(&path)
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("pi-agent.log")
+                .display()
+                .to_string()
+        } else {
+            pi_log.clone()
+        };
+        let policy_abs = std::path::absolute(app.policy_path())
+            .unwrap_or_else(|_| std::path::PathBuf::from(app.policy_path()));
+        let config = PiSupervisorConfig {
+            bin: resolve_pi_bin(&pi_bin, &cwd),
+            api_base: format!("http://{address}"),
+            cwd,
+            policy_path: policy_abs.display().to_string(),
+            log_path: log_path.clone(),
+            model: pi_model.clone(),
+            auto_policy: pi_auto_policy,
+        };
+        let built = Arc::new(PiSupervisor::new(config, app.agent_state()));
+        built.start();
+        app = app.with_pi(Arc::clone(&built));
+        supervisor = Some(built);
+        eprintln!("Pi supervisor: autostart on (auto-policy {pi_auto_policy}, log {log_path})");
+    }
+
     let server = Server::bind(&address, 64, app)?;
     println!(
         "jsscan-server listening on http://{} (store: {path})",
         server.local_addr()?
     );
-    server.run()
+    let outcome = server.run();
+    if let Some(supervisor) = &supervisor {
+        supervisor.stop();
+    }
+    outcome
 }
