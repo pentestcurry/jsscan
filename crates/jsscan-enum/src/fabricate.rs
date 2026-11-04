@@ -64,7 +64,7 @@ fn is_zero(value: &usize) -> bool {
 
 /// Whether any label of the name is entirely digits. A label of `"0"` counts.
 pub fn has_numeric_label(name: &str) -> bool {
-    name.split('.').any(|label| is_digits(label))
+    name.split('.').any(is_digits)
 }
 
 /// Collapse each run of consecutive all-digit labels into one `#`, so a family is a
