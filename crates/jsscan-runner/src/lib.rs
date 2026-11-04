@@ -681,6 +681,9 @@ where
     let mut map_urls: Vec<String> = Vec::new();
     // Lazy chunks named by the bundles, fetched after the crawl.
     let mut chunk_urls: Vec<String> = Vec::new();
+    // Cross-host scripts discovery drops; the opt-in pass fetches a bounded set after
+    // the crawl has drained.
+    let external_candidates: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
     // `JSSCAN_TIMING=1` prints where a real crawl spends its time. A standalone timing
     // harness measures a fetch in isolation; only the crawl knows about the pages that
     // are slow because of their size, their host, or their timeout.
@@ -706,6 +709,9 @@ where
         },
         |url, fetched| {
             let rules = rules_for(&rules_by_host, url);
+            for candidate in jsscan_crawl::external::candidates(url, fetched) {
+                external_candidates.borrow_mut().push(candidate);
+            }
             jsscan_crawl::discover(url, fetched, rules, 0)
         },
         |url, fetched| {
@@ -1112,6 +1118,45 @@ where
         probe_requests = probed.requested;
     }
 
+    // The cross-host scripts discovery recorded but never fetched. Off by default: another
+    // origin's assets are a wider blast radius than the target. The pass is bounded and,
+    // with an allow-list, only the hosts the operator named are requested. When the option
+    // is off the candidates are still recorded, so the URL list says what was seen.
+    let external_options = jsscan_store::read_scan::load_scan_row(store, scan_id)
+        .ok()
+        .flatten()
+        .map(|scan| scan.options)
+        .unwrap_or_default();
+    let external_targets = jsscan_crawl::external::select(
+        &external_candidates.borrow(),
+        &external_options.allowed_external_hosts,
+        external_options.unlimited,
+    );
+    if external_options.fetch_external_scripts && !cancel.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        for url in &external_targets {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            let Ok(page) = fetch(url, &[]) else {
+                continue;
+            };
+            if !jsscan_crawl::normalize::is_text_content(page.header("content-type").unwrap_or(""))
+            {
+                continue;
+            }
+            urls += store_url_as(store, scan_id, url, &page, "external-script", "js");
+            secrets += scan_and_store(store, scan_id, url, &page.body);
+            let body = String::from_utf8_lossy(&page.body);
+            route_rows += crate::routes::store_routes(store, scan_id, url, &body, &scope_hosts);
+            param_rows += crate::params::store_params(store, scan_id, url, &body);
+        }
+    } else if !external_targets.is_empty() {
+        for url in &external_targets {
+            urls += store_candidate_url(store, scan_id, url);
+        }
+    }
+
     // The post-crawl vulnerability pass runs over the scan's whole stored URL set, not just
     // this run's crawl output: a rescan skips pages it already has, and the scan can still
     // hold thousands of URLs worth testing. Off unless the process enabled it.
@@ -1480,6 +1525,18 @@ fn authdiff_row(
 /// Record one visited URL. The row is what the dashboard lists, so a crawl that does
 /// not write it is a scan with no pages as far as every reader is concerned.
 pub fn store_url(store: &Store, scan_id: &str, url: &str, fetched: &Fetched) -> usize {
+    store_url_as(store, scan_id, url, fetched, "crawl", "page")
+}
+
+/// Record one fetched URL with an explicit source and kind.
+pub fn store_url_as(
+    store: &Store,
+    scan_id: &str,
+    url: &str,
+    fetched: &Fetched,
+    source: &str,
+    kind: &str,
+) -> usize {
     let host = url::Url::parse(url)
         .ok()
         .and_then(|parsed| parsed.host_str().map(|host| host.to_string()))
@@ -1490,8 +1547,8 @@ pub fn store_url(store: &Store, scan_id: &str, url: &str, fetched: &Fetched) -> 
         "url": url,
         "status_code": fetched.status,
         "content_type": fetched.header("content-type").unwrap_or(""),
-        "kind": "page",
-        "source": "crawl",
+        "kind": kind,
+        "source": source,
     })) else {
         return 0;
     };
@@ -1503,6 +1560,34 @@ pub fn store_url(store: &Store, scan_id: &str, url: &str, fetched: &Fetched) -> 
     }
     if let Err(error) = writer.flush() {
         eprintln!("page row not stored: {error}");
+        return 0;
+    }
+    1
+}
+
+/// Record a cross-host script that was seen but not fetched.
+fn store_candidate_url(store: &Store, scan_id: &str, url: &str) -> usize {
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(|host| host.to_string()))
+        .unwrap_or_default();
+    let Ok(row) = serde_json::from_value::<jsscan_core::model::UrlRow>(json!({
+        "host": host,
+        "url": url,
+        "status_code": 0,
+        "content_type": "",
+        "kind": "js",
+        "source": "external-script",
+    })) else {
+        return 0;
+    };
+    let writer = jsscan_store::BatchWriter::new(store.clone(), scan_id, 0, Duration::ZERO);
+    if let Err(error) = writer.add_url(row) {
+        eprintln!("external-script row not queued: {error}");
+        return 0;
+    }
+    if let Err(error) = writer.flush() {
+        eprintln!("external-script row not stored: {error}");
         return 0;
     }
     1
@@ -2809,6 +2894,102 @@ mod tests {
             .iter()
             .any(|row| row.url == "https://a.test/old.js" && row.source == "wayback-archive"));
         assert!(rows.iter().any(|row| row.url == "/api/retired"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn external_scripts_are_recorded_off_and_fetched_on() {
+        let (store, path) = temp_store("external");
+        let seeds = vec!["https://a.test/".to_string()];
+        let page = br#"<html><script src="https://cdn.example/lib.js"></script></html>"#;
+
+        let off: Options = serde_json::from_value(json!({ "domain": "a.test" })).expect("options");
+        store.create_scan("scan-ext-off", &off).expect("create");
+        let fetched_cdn = std::sync::atomic::AtomicBool::new(false);
+        let report = run_scan(
+            &store,
+            "scan-ext-off",
+            &ScanOptions {
+                domain: "a.test".to_string(),
+                max_requests: 5,
+                enumerate: false,
+                auth_headers: Vec::new(),
+                second_headers: Vec::new(),
+                archived_bundles: false,
+            },
+            &seeds,
+            |url| {
+                if url.contains("cdn.example") {
+                    fetched_cdn.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(Fetched {
+                    status: 200,
+                    headers: jsscan_crawl::http1::Head {
+                        status: 200,
+                        headers: vec![("content-type".to_string(), "text/html".to_string())],
+                    },
+                    body: page.to_vec(),
+                    body_hash: "h".to_string(),
+                })
+            },
+        )
+        .expect("scan");
+        assert_eq!(report.secrets, 0);
+        assert!(
+            !fetched_cdn.load(std::sync::atomic::Ordering::Relaxed),
+            "off means the other origin is never asked"
+        );
+        let rows = jsscan_store::read_urls::load_urls(&store, "scan-ext-off").expect("urls");
+        assert!(rows.iter().any(|row| {
+            row.url == "https://cdn.example/lib.js"
+                && row.source == "external-script"
+                && row.status_code == 0
+        }));
+
+        let on: Options = serde_json::from_value(json!({
+            "domain": "a.test",
+            "fetch_external_scripts": true,
+        }))
+        .expect("options");
+        store.create_scan("scan-ext-on", &on).expect("create");
+        let report = run_scan(
+            &store,
+            "scan-ext-on",
+            &ScanOptions {
+                domain: "a.test".to_string(),
+                max_requests: 5,
+                enumerate: false,
+                auth_headers: Vec::new(),
+                second_headers: Vec::new(),
+                archived_bundles: false,
+            },
+            &seeds,
+            |url| {
+                let (content_type, body) = if url.contains("cdn.example") {
+                    ("application/javascript", token_body())
+                } else {
+                    ("text/html", page.to_vec())
+                };
+                Ok(Fetched {
+                    status: 200,
+                    headers: jsscan_crawl::http1::Head {
+                        status: 200,
+                        headers: vec![("content-type".to_string(), content_type.to_string())],
+                    },
+                    body,
+                    body_hash: "h".to_string(),
+                })
+            },
+        )
+        .expect("scan");
+        assert_eq!(report.secrets, 1, "the third-party bundle was scanned");
+        let rows = jsscan_store::read_urls::load_urls(&store, "scan-ext-on").expect("urls");
+        assert!(rows.iter().any(|row| {
+            row.url == "https://cdn.example/lib.js"
+                && row.source == "external-script"
+                && row.status_code == 200
+        }));
 
         let _ = std::fs::remove_file(&path);
     }

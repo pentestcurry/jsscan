@@ -5936,4 +5936,14 @@ never copies message content, backs off 5 s → 60 s, re-acks the policy file on
 first heartbeat, and restarts the session when the model changes. Exercised against a fake
 `pi` binary: `session_start` reached the log and the child exited with the parent.
 
+### 3.212 Cross-host external scripts (2026-11-04)
+
+Discovery still drops an off-host `<script src>`, but the candidates are now recorded and an
+opt-in post-crawl pass fetches them after the crawl has drained: 200 per scan (lifted by
+`unlimited`), filtered to `allowed_external_hosts` when the operator supplied one, deduped,
+and paced like any host. Fetched bundles are scanned for secrets/routes/params and stored
+with source `external-script`; with the option off the same candidates are stored unread
+(status 0), so the URL list says what was seen. Six pure tests plus a runner test covering
+off (never requested, candidate row) and on (token found, status 200).
+
 

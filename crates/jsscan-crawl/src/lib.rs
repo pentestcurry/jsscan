@@ -9,6 +9,7 @@ pub mod const_prop;
 pub mod crawl;
 pub mod discover;
 pub mod engine;
+pub mod external;
 pub mod fetch;
 pub mod fetch_url;
 pub mod frontier;
@@ -50,6 +51,9 @@ pub use const_prop::{collect_js_constants, propagate_constants};
 pub use crawl::{crawl, follow, robots_for, CRAWL_REDIRECTS};
 pub use discover::{discover, Next};
 pub use engine::{run, Outcome, Visit};
+pub use external::{
+    candidates as external_candidates, select as select_external_scripts, MAX_EXTERNAL_SCRIPTS,
+};
 pub use fetch::{fetch_on, Fetched, DOCUMENT_CAP, PAGE_CAP};
 pub use fetch_url::{fetch, needs_tls};
 pub use frontier::{Frontier, FrontierItem};
