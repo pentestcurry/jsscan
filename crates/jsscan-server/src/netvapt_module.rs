@@ -1278,12 +1278,19 @@ fn enrich_services(
     }
 }
 
+/// One run's claim on the segments it is sweeping.
+#[derive(Debug, Clone)]
+struct Claim {
+    key: String,
+    prefixes: Vec<jsscan_netvapt::Cidr>,
+}
+
 /// One in-flight slot per network. Two sweeps that overlap would double the packet rate the
 /// operator asked for, so the claim compares the actual prefixes rather than their spelling:
 /// `192.168.1.0/24` and `192.168.1.5/32` are the same segment.
 #[derive(Default, Clone)]
 pub struct RunGuard {
-    running: std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<jsscan_netvapt::Cidr>)>>>,
+    running: std::sync::Arc<std::sync::Mutex<Vec<Claim>>>,
 }
 
 impl RunGuard {
@@ -1294,15 +1301,18 @@ impl RunGuard {
             .running
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (other_key, other) in running.iter() {
+        for claim in running.iter() {
             if prefixes
                 .iter()
-                .any(|prefix| other.iter().any(|known| prefix.overlaps(known)))
+                .any(|prefix| claim.prefixes.iter().any(|known| prefix.overlaps(known)))
             {
-                return Some(other_key.clone());
+                return Some(claim.key.clone());
             }
         }
-        running.push((key.to_string(), prefixes.to_vec()));
+        running.push(Claim {
+            key: key.to_string(),
+            prefixes: prefixes.to_vec(),
+        });
         None
     }
 
@@ -1310,7 +1320,7 @@ impl RunGuard {
         self.running
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|(known, _)| known != key);
+            .retain(|claim| claim.key != key);
     }
 }
 
@@ -1538,13 +1548,34 @@ pub fn start_run(guard: &RunGuard, store: Option<&Store>, request: &Request) -> 
     let worker_guard = guard.clone();
     let worker_run = run_id.clone();
     let cancel_flag = register_cancel(&run_id);
-    std::thread::spawn(move || {
-        run_probe(&worker, &worker_run, &options, &engine, Some(&cancel_flag));
-        unregister_cancel(&worker_run);
-        // The claim is released by the run itself: a request that has already answered
-        // cannot know when the helper finished.
-        worker_guard.release(&guard_key);
-    });
+    let spawned = std::thread::Builder::new()
+        .name(format!("netvapt-{run_id}"))
+        .spawn(move || {
+            run_probe(&worker, &worker_run, &options, &engine, Some(&cancel_flag));
+            unregister_cancel(&worker_run);
+            // The claim is released by the run itself: a request that has already
+            // answered cannot know when the helper finished.
+            worker_guard.release(&guard_key);
+        });
+    if let Err(error) = spawned {
+        // A thread that never started has no worker to unregister and no one to
+        // release the claim; without this the segment would stay claimed and the
+        // run would sit queued forever.
+        unregister_cancel(&run_id);
+        guard.release(&key);
+        note_status(
+            store.set_net_run_status(
+                &run_id,
+                "error",
+                &format!("cannot start the probe worker: {error}"),
+            ),
+            "run status",
+        );
+        return Response::json(
+            500,
+            json!({ "error": format!("netvapt: cannot start the probe worker: {error}") }),
+        );
+    }
     Response::json(202, json!({ "id": run_id }))
 }
 
@@ -1666,7 +1697,9 @@ fn run_probe(
             // check chain take minutes; the run's status is already "done".
             let auto_store = store.clone();
             let auto_run = run_id.to_string();
-            std::thread::spawn(move || {
+            let spawned = std::thread::Builder::new()
+                .name(format!("netvapt-assess-{auto_run}"))
+                .spawn(move || {
                 let failure = match crate::vapt_assistant::create_for_run(
                     &auto_store,
                     &auto_run,
@@ -1714,7 +1747,10 @@ fn run_probe(
                         "run note",
                     );
                 }
-            });
+                });
+            if let Err(error) = spawned {
+                eprintln!("netvapt: cannot start the auto-assessment thread: {error}");
+            }
         }
         Err(message) => {
             note_status(

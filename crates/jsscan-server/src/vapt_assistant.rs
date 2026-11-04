@@ -5187,100 +5187,121 @@ fn spawn_chain_worker(store: &Store, engagement: &Engagement) -> bool {
     let worker_store = store.clone();
     let worker_engagement = engagement.clone();
     let worker_id = engagement.id.clone();
-    std::thread::spawn(move || {
-        store_assess_progress(&worker_id, "chain", 0, 0, 0);
-        let mut tested = 0usize;
-        let mut findings = 0usize;
-        let mut failed = 0usize;
-        let mut budget = 100usize;
-        while budget > 0 {
-            let rows = match worker_store.hypotheses(&worker_id) {
-                Ok(rows) => rows,
-                Err(_) => break,
-            };
-            let hosts = match collect_evidence(&worker_store, &worker_engagement) {
-                Ok(hosts) => hosts,
-                Err(_) => break,
-            };
-            let facts = fact_set(&hosts, &rows);
-            let candidate = rows
-                .iter()
-                .filter(|row| {
-                    row.check_class == "safe"
-                        && row.check_status == "none"
-                        && !row.check_id.is_empty()
-                        && !matches!(row.status.as_str(), "confirmed" | "dismissed")
-                        && requires_met(method_row(&row.check_id), &facts)
-                })
-                .max_by_key(|row| chain_score(row));
-            let Some(hypothesis) = candidate else {
-                break;
-            };
-            let id = hypothesis.id.clone();
-            let check_id = hypothesis.check_id.clone();
-            let host = hypothesis.host.clone();
-            let port = hypothesis.port;
-            let response = run_check(Some(&worker_store), &worker_id, &id);
-            budget -= 1;
-            if response.status != 200 {
-                failed += 1;
-                continue;
-            }
-            tested += 1;
-            let parsed = serde_json::from_slice::<Value>(&response.body).unwrap_or(Value::Null);
-            let found = parsed["finding"].is_object();
-            if found {
-                findings += 1;
-            }
-            store_assess_progress(&worker_id, "chain", tested, findings, failed);
-            if method_unlocks(&check_id, "dynamic-service") {
+    let active_key = engagement.id.clone();
+    let spawned = std::thread::Builder::new()
+        .name(format!("vapt-chain-{worker_id}"))
+        .spawn(move || {
+            store_assess_progress(&worker_id, "chain", 0, 0, 0);
+            let mut tested = 0usize;
+            let mut findings = 0usize;
+            let mut failed = 0usize;
+            let mut budget = 100usize;
+            while budget > 0 {
+                let rows = match worker_store.hypotheses(&worker_id) {
+                    Ok(rows) => rows,
+                    Err(_) => break,
+                };
+                let hosts = match collect_evidence(&worker_store, &worker_engagement) {
+                    Ok(hosts) => hosts,
+                    Err(_) => break,
+                };
+                let facts = fact_set(&hosts, &rows);
+                let candidate = rows
+                    .iter()
+                    .filter(|row| {
+                        row.check_class == "safe"
+                            && row.check_status == "none"
+                            && !row.check_id.is_empty()
+                            && !matches!(row.status.as_str(), "confirmed" | "dismissed")
+                            && requires_met(method_row(&row.check_id), &facts)
+                    })
+                    .max_by_key(|row| chain_score(row));
+                let Some(hypothesis) = candidate else {
+                    break;
+                };
+                let id = hypothesis.id.clone();
+                let check_id = hypothesis.check_id.clone();
+                let host = hypothesis.host.clone();
+                let port = hypothesis.port;
+                let response = run_check(Some(&worker_store), &worker_id, &id);
+                budget -= 1;
+                if response.status != 200 {
+                    failed += 1;
+                    continue;
+                }
+                tested += 1;
+                let parsed = serde_json::from_slice::<Value>(&response.body).unwrap_or(Value::Null);
+                let found = parsed["finding"].is_object();
+                if found {
+                    findings += 1;
+                }
+                store_assess_progress(&worker_id, "chain", tested, findings, failed);
+                if method_unlocks(&check_id, "dynamic-service") {
+                    if let Some(result) = parsed["hypothesis"]["check_result"]
+                        .as_str()
+                        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                    {
+                        if let Some(details) = result.get("details") {
+                            let _ = add_dynamic_hypotheses(
+                                &worker_store,
+                                &worker_engagement,
+                                &host,
+                                details,
+                            );
+                        }
+                    }
+                }
+                if check_id == "deep-discovery" {
+                    if let Some(result) = parsed["hypothesis"]["check_result"]
+                        .as_str()
+                        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                    {
+                        if let Some(details) = result.get("details") {
+                            let _ = add_deep_hypotheses(
+                                &worker_store,
+                                &worker_engagement,
+                                &host,
+                                details,
+                            );
+                        }
+                    }
+                }
                 if let Some(result) = parsed["hypothesis"]["check_result"]
                     .as_str()
                     .and_then(|text| serde_json::from_str::<Value>(text).ok())
                 {
                     if let Some(details) = result.get("details") {
-                        let _ = add_dynamic_hypotheses(
+                        let _ = add_followup_hypotheses(
                             &worker_store,
                             &worker_engagement,
                             &host,
+                            port,
                             details,
                         );
                     }
                 }
             }
-            if check_id == "deep-discovery" {
-                if let Some(result) = parsed["hypothesis"]["check_result"]
-                    .as_str()
-                    .and_then(|text| serde_json::from_str::<Value>(text).ok())
-                {
-                    if let Some(details) = result.get("details") {
-                        let _ =
-                            add_deep_hypotheses(&worker_store, &worker_engagement, &host, details);
-                    }
-                }
-            }
-            if let Some(result) = parsed["hypothesis"]["check_result"]
-                .as_str()
-                .and_then(|text| serde_json::from_str::<Value>(text).ok())
-            {
-                if let Some(details) = result.get("details") {
-                    let _ = add_followup_hypotheses(
-                        &worker_store,
-                        &worker_engagement,
-                        &host,
-                        port,
-                        details,
-                    );
-                }
-            }
-        }
-        store_assess_progress(&worker_id, "done", tested, findings, failed);
+            store_assess_progress(&worker_id, "done", tested, findings, failed);
+            ASSESS_ACTIVE
+                .get_or_init(std::sync::Mutex::default)
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&worker_id);
+        });
+    if let Err(error) = spawned {
+        // The worker never started, so nothing will remove the active marker;
+        // leaving it would make every later assess answer 409 forever.
         ASSESS_ACTIVE
             .get_or_init(std::sync::Mutex::default)
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&worker_id);
-    });
+            .remove(&active_key);
+        eprintln!(
+            "netvapt: cannot start the assess worker for {}: {error}",
+            engagement.id
+        );
+        return false;
+    }
     true
 }
 

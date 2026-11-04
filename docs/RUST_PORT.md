@@ -2261,6 +2261,10 @@ deletion in the runs list.
   writer, and the worker re-checks the run row before persisting.
 - **An auto-flow failure is visible.** If engagement creation or the first assess fails,
   the note rides the finished run's `error` field instead of stopping in the server log.
+- **A thread that cannot start strands nothing.** The probe worker, the auto-assessment
+  thread and the safe-check worker are spawned through `Builder`; a failure releases the
+  segment claim, clears the `ASSESS_ACTIVE` marker and is recorded, instead of leaving a
+  queued run or a permanent 409.
 
 Pins: `overlapping_networks_are_recognised_in_both_directions`,
 `overlapping_networks_cannot_run_at_once`,
