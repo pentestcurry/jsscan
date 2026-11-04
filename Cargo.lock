@@ -814,6 +814,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "url",
 ]
 
 [[package]]
@@ -1012,6 +1013,7 @@ name = "jsscan-runner"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "jsscan-auth",
  "jsscan-core",
  "jsscan-crawl",
  "jsscan-enum",

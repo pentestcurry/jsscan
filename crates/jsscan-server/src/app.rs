@@ -2261,7 +2261,7 @@ mod tests {
 
         let queue = std::sync::Arc::new(Queue::start(
             store.clone(),
-            Box::new(|_url| {
+            std::sync::Arc::new(|_url, _headers| {
                 Ok(jsscan_crawl::fetch::Fetched {
                     status: 200,
                     headers: jsscan_crawl::http1::Head {
@@ -2854,7 +2854,7 @@ mod tests {
 
         let queue = std::sync::Arc::new(jsscan_runner::Queue::start(
             store.clone(),
-            Box::new(|_url: &str| {
+            std::sync::Arc::new(|_url: &str, _headers: &[(String, String)]| {
                 Ok(jsscan_crawl::fetch::Fetched {
                     status: 200,
                     headers: jsscan_crawl::http1::Head {

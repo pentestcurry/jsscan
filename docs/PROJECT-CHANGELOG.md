@@ -5946,4 +5946,21 @@ with source `external-script`; with the option off the same candidates are store
 (status 0), so the URL list says what was seen. Six pure tests plus a runner test covering
 off (never requested, candidate row) and on (token found, status 200).
 
+### 3.213 Form login and token refresh (2026-11-04)
+
+The auth crate's transport-free half now has its other half: `Transport` is one method, so the
+runner supplies its guarded session and the tests supply a table. `FormLoginConfig::execute`
+runs the optional pre-login (seeding cookies and resolving a dynamic CSRF from the jar or the
+body), posts urlencoded or JSON, stores every `Set-Cookie`, extracts a token by JSON path, and
+follows up to ten redirects. `AuthConfig::login` promotes that token to the bearer;
+`identity_headers` supplies configured headers, bearer and the merged cookie header.
+
+The runner reads `options.auth_config` before robots and the crawl: the login's identity rides
+the robots fetch, every crawl request, and the auth-diff pair. `TokenRefreshConfig::refresh`
+posts the grant and promotes `access_token`; a refresh thread fires immediately and then on the
+configured interval (15 minutes by default), replacing only the Authorization header in the
+shared identity so the crawl picks it up on the next page. The queue now carries headers on
+GET (previously dropped in production) and exposes a POST seam; `main` shares one session for
+both. Seven auth tests and an end-to-end runner test prove the cookie reaches the crawl.
+
 

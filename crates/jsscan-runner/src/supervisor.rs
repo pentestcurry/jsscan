@@ -24,7 +24,7 @@ use jsscan_store::Store;
 
 use std::collections::HashMap;
 
-use crate::{hub::Hub, run_scan_cancellable, ScanOptions};
+use crate::{hub::Hub, run_scan_cancellable_with_post, ScanOptions};
 
 /// One scan to run.
 #[derive(Debug, Clone)]
@@ -41,8 +41,13 @@ pub enum Completion {
     Failed(String),
 }
 
-/// The fetch the worker uses. Injected so the queue can be tested without a network.
-pub type Fetch = Box<dyn Fn(&str) -> io::Result<Fetched> + Send + Sync>;
+/// The fetch the worker uses: URL and identity headers, so a login's cookies reach the
+/// crawl. Injected so the queue can be tested without a network.
+pub type Fetch = Arc<dyn Fn(&str, &[(String, String)]) -> io::Result<Fetched> + Send + Sync>;
+
+/// The POST transport for form login and token refresh.
+pub type Post =
+    Arc<dyn Fn(&str, &str, &[(String, String)], &[u8]) -> io::Result<Fetched> + Send + Sync>;
 
 /// A queue with one worker.
 pub struct Queue {
@@ -68,6 +73,16 @@ impl Queue {
     /// Start the worker with a hub, so a scan started here reports progress to live
     /// subscribers as well as to the store.
     pub fn start_with_hub(store: Store, fetch: Fetch, hub: Option<Hub>) -> Self {
+        Self::start_with_transports(
+            store,
+            fetch,
+            Arc::new(|_, _, _, _| Err(io::Error::other("no POST transport"))),
+            hub,
+        )
+    }
+
+    /// Start the worker with both transports: GET with headers and a POST seam.
+    pub fn start_with_transports(store: Store, fetch: Fetch, post: Post, hub: Option<Hub>) -> Self {
         let (sender, receiver) = channel::<Job>();
         let stop = Arc::new(AtomicBool::new(false));
         let events: Arc<Mutex<VecDeque<(String, Completion)>>> =
@@ -85,6 +100,7 @@ impl Queue {
             worker(
                 store,
                 fetch,
+                post,
                 receiver,
                 worker_stop,
                 worker_events,
@@ -169,6 +185,7 @@ impl Drop for Queue {
 fn worker(
     store: Store,
     fetch: Fetch,
+    post: Post,
     receiver: Receiver<Job>,
     stop: Arc<AtomicBool>,
     events: Arc<Mutex<VecDeque<(String, Completion)>>>,
@@ -193,14 +210,17 @@ fn worker(
         if let Ok(mut cancels) = cancels.lock() {
             cancels.insert(job.scan_id.clone(), Arc::clone(&cancel));
         }
-        let outcome = run_scan_cancellable(
+        let job_fetch = Arc::clone(&fetch);
+        let job_post = Arc::clone(&post);
+        let outcome = run_scan_cancellable_with_post(
             &store,
             &job.scan_id,
             &job.options,
             &job.seeds,
             hub.as_ref(),
             cancel,
-            |url, _headers| fetch(url),
+            move |url, headers| job_fetch(url, headers),
+            move |method, url, headers, body| job_post(method, url, headers, body),
         );
         if let Ok(mut cancels) = cancels.lock() {
             cancels.remove(&job.scan_id);
@@ -264,7 +284,7 @@ mod tests {
             serde_json::from_value(json!({ "domain": "a.test" })).expect("options");
         store.create_scan("q1", &options).expect("create");
 
-        let queue = Queue::start(store.clone(), Box::new(|_url| Ok(token_page())));
+        let queue = Queue::start(store.clone(), Arc::new(|_url, _headers| Ok(token_page())));
         assert!(queue.submit(Job {
             scan_id: "q1".to_string(),
             options: ScanOptions {

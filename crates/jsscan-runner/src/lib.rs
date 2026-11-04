@@ -17,7 +17,7 @@
 //! is the only reason any of this has been verified at all.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -121,6 +121,36 @@ where
         &live::system_resolve,
         Arc::new(AtomicBool::new(false)),
         fetch,
+        |_, _, _, _| Err(std::io::Error::other("no POST transport")),
+    )
+}
+
+/// Run a scan whose fetch can carry headers and whose auth stage can POST.
+pub fn run_scan_with_post<F, P>(
+    store: &Store,
+    scan_id: &str,
+    options: &ScanOptions,
+    seeds: &[String],
+    fetch: F,
+    post: P,
+) -> anyhow_like::Result<ScanReport>
+where
+    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched> + Send,
+    P: Fn(&str, &str, &[(String, String)], &[u8]) -> std::io::Result<Fetched>
+        + Send
+        + Sync
+        + 'static,
+{
+    run_pipeline(
+        store,
+        scan_id,
+        options,
+        seeds,
+        None,
+        &live::system_resolve,
+        Arc::new(AtomicBool::new(false)),
+        fetch,
+        post,
     )
 }
 
@@ -146,6 +176,7 @@ where
         &live::system_resolve,
         Arc::new(AtomicBool::new(false)),
         fetch,
+        |_, _, _, _| Err(std::io::Error::other("no POST transport")),
     )
 }
 
@@ -172,6 +203,7 @@ where
         resolve,
         Arc::new(AtomicBool::new(false)),
         fetch,
+        |_, _, _, _| Err(std::io::Error::other("no POST transport")),
     )
 }
 
@@ -198,13 +230,46 @@ where
         &live::system_resolve,
         cancel,
         fetch,
+        |_, _, _, _| Err(std::io::Error::other("no POST transport")),
+    )
+}
+
+/// The cancellable pipeline with a POST transport for form login and token refresh.
+#[allow(clippy::too_many_arguments)]
+pub fn run_scan_cancellable_with_post<F, P>(
+    store: &Store,
+    scan_id: &str,
+    options: &ScanOptions,
+    seeds: &[String],
+    hub: Option<&hub::Hub>,
+    cancel: Arc<AtomicBool>,
+    fetch: F,
+    post: P,
+) -> anyhow_like::Result<ScanReport>
+where
+    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched> + Send,
+    P: Fn(&str, &str, &[(String, String)], &[u8]) -> std::io::Result<Fetched>
+        + Send
+        + Sync
+        + 'static,
+{
+    run_pipeline(
+        store,
+        scan_id,
+        options,
+        seeds,
+        hub,
+        &live::system_resolve,
+        cancel,
+        fetch,
+        post,
     )
 }
 
 // The pipeline's knobs are flat on purpose: a context struct would move the same list
 // one indirection away and make each wrapper build it.
 #[allow(clippy::too_many_arguments)]
-fn run_pipeline<F>(
+fn run_pipeline<F, P>(
     store: &Store,
     scan_id: &str,
     options: &ScanOptions,
@@ -213,9 +278,14 @@ fn run_pipeline<F>(
     resolve: &(dyn Fn(&str) -> Vec<String> + Send + Sync),
     cancel: Arc<AtomicBool>,
     mut fetch: F,
+    post: P,
 ) -> anyhow_like::Result<ScanReport>
 where
     F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched> + Send,
+    P: Fn(&str, &str, &[(String, String)], &[u8]) -> std::io::Result<Fetched>
+        + Send
+        + Sync
+        + 'static,
 {
     // Options carries many fields the runner does not set; serde fills the rest with
     // the same defaults the Go request decoder applies.
@@ -232,6 +302,14 @@ where
             .create_scan(scan_id, &model_options)
             .map_err(|error| error.to_string())?;
     }
+
+    // The identity the crawl presents. A form login runs here — before robots and the
+    // crawl — and its cookies/bearer ride every request; a refresh thread keeps the
+    // bearer current. With no auth config this is exactly `options.auth_headers`.
+    let post = Arc::new(post);
+    let identity: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+        Arc::new(std::sync::Mutex::new(options.auth_headers.clone()));
+    let _refresh_guard = prepare_auth(store, scan_id, Arc::clone(&identity), Arc::clone(&post));
 
     // Progress is persisted at most once a second and fanned out to any subscriber. The
     // first frame is emitted before the crawl so a dashboard that connected while the row
@@ -267,7 +345,11 @@ where
 
         robots_requests += 1;
         let origin = format!("{}://{host}", parsed.scheme());
-        let rules = match fetch(&format!("{origin}/robots.txt"), &[]) {
+        let identity_for_robots = identity
+            .lock()
+            .map(|headers| headers.clone())
+            .unwrap_or_default();
+        let rules = match fetch(&format!("{origin}/robots.txt"), &identity_for_robots) {
             Ok(response) if response.status == 200 => {
                 jsscan_crawl::robots::parse_policy(&String::from_utf8_lossy(&response.body))
             }
@@ -689,6 +771,7 @@ where
     // are slow because of their size, their host, or their timeout.
     let timing = std::env::var("JSSCAN_TIMING").is_ok();
     let samples: std::cell::RefCell<Vec<Sample>> = std::cell::RefCell::new(Vec::new());
+    let crawl_identity = Arc::clone(&identity);
     let outcome = jsscan_crawl::engine::run_with(
         &mut frontier,
         &BodyBudget::new(),
@@ -702,10 +785,17 @@ where
         ),
         &cancel,
         &mut {
-            // The crawl engine knows nothing about identity headers; it always asks
-            // anonymously, and the credentialed requests happen after the crawl.
+            // The identity is read per request: a token refresh may replace the bearer
+            // mid-crawl, and the next page must carry the new one.
             let mut timed = timed_fetch(&mut fetch, timing, &samples);
-            move |url: &str| timed(url, &[])
+            let identity = Arc::clone(&crawl_identity);
+            move |url: &str| {
+                let headers = identity
+                    .lock()
+                    .map(|headers| headers.clone())
+                    .unwrap_or_default();
+                timed(url, &headers)
+            }
         },
         |url, fetched| {
             let rules = rules_for(&rules_by_host, url);
@@ -940,7 +1030,11 @@ where
     // before the cap, so an /admin route is never dropped in favour of a route that merely
     // happened to be visited first.
     let mut authdiff_rows = 0usize;
-    if !options.auth_headers.is_empty() && !outcome.visits.is_empty() {
+    let auth_headers_now = identity
+        .lock()
+        .map(|headers| headers.clone())
+        .unwrap_or_default();
+    if !auth_headers_now.is_empty() && !outcome.visits.is_empty() {
         let mut routes: Vec<jsscan_crawl::authdiff::Route> =
             jsscan_store::load_urls(store, scan_id)
                 .unwrap_or_default()
@@ -1007,7 +1101,7 @@ where
             store,
             scan_id,
             &targets,
-            &options.auth_headers,
+            &auth_headers_now,
             &options.second_headers,
             &mut requester,
         );
@@ -1339,6 +1433,129 @@ fn report_timing(samples: &[Sample]) {
     }
 }
 
+/// The login/refresh transport over the runner's POST seam.
+struct PostTransport<P> {
+    post: Arc<P>,
+}
+
+impl<P> jsscan_auth::Transport for PostTransport<P>
+where
+    P: Fn(&str, &str, &[(String, String)], &[u8]) -> std::io::Result<Fetched> + Send + Sync,
+{
+    fn send(
+        &mut self,
+        request: &jsscan_auth::HttpRequest,
+    ) -> Result<jsscan_auth::HttpResponse, String> {
+        let fetched = (self.post)(
+            &request.method,
+            &request.url,
+            &request.headers,
+            &request.body,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(jsscan_auth::HttpResponse {
+            status: fetched.status,
+            headers: fetched.headers.headers.clone(),
+            body: fetched.body,
+        })
+    }
+}
+
+/// Stops the refresh thread and waits for it when the scan ends.
+struct RefreshGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Run the form login from the stored config and start the refresh thread.
+///
+/// With no config this leaves the identity at `options.auth_headers` and returns `None`.
+fn prepare_auth<P>(
+    store: &Store,
+    scan_id: &str,
+    identity: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    post: Arc<P>,
+) -> Option<RefreshGuard>
+where
+    P: Fn(&str, &str, &[(String, String)], &[u8]) -> std::io::Result<Fetched>
+        + Send
+        + Sync
+        + 'static,
+{
+    let value = jsscan_store::read_scan::load_scan_row(store, scan_id)
+        .ok()
+        .flatten()?
+        .options
+        .auth_config?;
+    let mut auth: jsscan_auth::AuthConfig = serde_json::from_value(value).ok()?;
+    let mut jar = jsscan_auth::PersistentCookieJar::new();
+    jar.install(&auth.cookies);
+
+    if auth.form_login.is_some() {
+        let mut transport = PostTransport {
+            post: Arc::clone(&post),
+        };
+        if let Err(error) = auth.login(&mut transport, &mut jar) {
+            eprintln!("form login {scan_id}: {error}");
+        }
+    }
+    let headers = auth.identity_headers(Some(&jar));
+    if let Ok(mut current) = identity.lock() {
+        *current = headers;
+    }
+
+    let refresh = auth.token_refresh.clone()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let thread_identity = Arc::clone(&identity);
+    let thread_post = Arc::clone(&post);
+    let mut thread_auth = auth;
+    let thread_scan_id = scan_id.to_string();
+    let handle = std::thread::Builder::new()
+        .name(format!("auth-refresh-{thread_scan_id}"))
+        .spawn(move || {
+            let interval = refresh.interval();
+            loop {
+                let mut transport = PostTransport {
+                    post: Arc::clone(&thread_post),
+                };
+                if let Err(error) = refresh.refresh(&mut transport, &mut thread_auth) {
+                    eprintln!("token refresh {thread_scan_id}: {error}");
+                }
+                let bearer = thread_auth.bearer_token.clone();
+                if let Ok(mut headers) = thread_identity.lock() {
+                    headers.retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+                    if !bearer.is_empty() {
+                        headers.push(("Authorization".to_string(), format!("Bearer {bearer}")));
+                    }
+                }
+                let mut waited = std::time::Duration::ZERO;
+                while waited < interval && !thread_stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    waited += std::time::Duration::from_millis(100);
+                }
+                if thread_stop.load(Ordering::Relaxed) {
+                    return;
+                }
+            }
+        })
+        .ok()?;
+
+    Some(RefreshGuard {
+        stop,
+        handle: Some(handle),
+    })
+}
+
 /// The policy for a URL's host, or an empty one.
 fn rules_for<'a>(
     rules_by_host: &'a std::collections::HashMap<String, Vec<jsscan_crawl::robots::Rule>>,
@@ -1664,7 +1881,7 @@ pub mod tools;
 pub mod verify;
 pub mod wasm_stage;
 pub use hub::{Hub, Publisher, StreamEvent, Subscription};
-pub use supervisor::{Completion, Job, Queue};
+pub use supervisor::{Completion, Fetch, Job, Post, Queue};
 
 /// Whether the post-crawl nuclei pass runs in this process.
 ///
@@ -2894,6 +3111,84 @@ mod tests {
             .iter()
             .any(|row| row.url == "https://a.test/old.js" && row.source == "wayback-archive"));
         assert!(rows.iter().any(|row| row.url == "/api/retired"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_form_login_cookie_reaches_the_crawl() {
+        let (store, path) = temp_store("login");
+        let options: Options = serde_json::from_value(json!({
+            "domain": "a.test",
+            "auth_config": {
+                "form_login": {
+                    "url": "https://a.test/login",
+                    "username": "u",
+                    "password": "p",
+                    "username_field": "user",
+                    "password_field": "pass"
+                }
+            }
+        }))
+        .expect("options");
+        store.create_scan("scan-login", &options).expect("create");
+
+        type SeenHeaders = Arc<std::sync::Mutex<Vec<Vec<(String, String)>>>>;
+        let seen: SeenHeaders = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_fetch = Arc::clone(&seen);
+        let report = run_scan_with_post(
+            &store,
+            "scan-login",
+            &ScanOptions {
+                domain: "a.test".to_string(),
+                max_requests: 5,
+                enumerate: false,
+                auth_headers: Vec::new(),
+                second_headers: Vec::new(),
+                archived_bundles: false,
+            },
+            &["https://a.test/".to_string()],
+            move |_url, headers| {
+                seen_fetch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(headers.to_vec());
+                Ok(Fetched {
+                    status: 200,
+                    headers: jsscan_crawl::http1::Head {
+                        status: 200,
+                        headers: vec![("content-type".to_string(), "text/html".to_string())],
+                    },
+                    body: b"<html>ok</html>".to_vec(),
+                    body_hash: "h".to_string(),
+                })
+            },
+            |method, url, _headers, body| {
+                assert_eq!(method, "POST");
+                assert_eq!(url, "https://a.test/login");
+                let body = String::from_utf8_lossy(body);
+                assert!(body.contains("user=u") && body.contains("pass=p"), "{body}");
+                Ok(Fetched {
+                    status: 200,
+                    headers: jsscan_crawl::http1::Head {
+                        status: 200,
+                        headers: vec![("Set-Cookie".to_string(), "session=s1; Path=/".to_string())],
+                    },
+                    body: Vec::new(),
+                    body_hash: "h".to_string(),
+                })
+            },
+        )
+        .expect("scan");
+
+        assert!(report.pages >= 1);
+        let seen = seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(
+            seen.iter().any(|headers| headers
+                .iter()
+                .any(|(name, value)| name == "Cookie" && value.contains("session=s1"))),
+            "the login cookie must ride the crawl: {seen:?}"
+        );
 
         let _ = std::fs::remove_file(&path);
     }

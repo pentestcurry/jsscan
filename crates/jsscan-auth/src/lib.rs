@@ -4,12 +4,9 @@
 //! `options.auth_config` so the crawl can present the operator's own identity; the cookie
 //! jar is the state that keeps a form login's session alive across requests.
 //!
-//! **Port scope.** This is the stateful but transport-free half: config types with Go's
-//! wire names, the persistent cookie jar and its matching rules, `header_pairs`,
-//! `cookie_header`, CSRF resolution and JSON-path token extraction. `apply_to_client`,
-//! `Login`, the 401 round-tripper and the token refresher take an HTTP client whose caps
-//! the runner owns; they land with the runner rather than shipping network code with no
-//! consumer.
+//! The transport is injected: `Transport` is the one method the login and refresh
+//! stages need, so the runner supplies its capped, guarded client and the tests
+//! supply a table. Nothing here depends on a particular HTTP stack.
 
 use std::collections::BTreeMap;
 
@@ -303,6 +300,357 @@ pub fn extract_csrf(jar: Option<&PersistentCookieJar>, body: &[u8], selector: &s
     token.trim_matches(['"', '\'']).to_string()
 }
 
+// ── the transport-backed half ────────────────────────────────────────────────────
+
+/// The user agent both Go's login and refresh send.
+pub const LOGIN_USER_AGENT: &str = "jsscan/1.0 (authorized security assessment)";
+/// How much of a login response is read, as in Go.
+pub const LOGIN_BODY_CAP: usize = 512 * 1024;
+
+/// One request the login/refresh stages send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// One response, with the headers the cookie and redirect rules read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// The one method these stages need from an HTTP client.
+pub trait Transport {
+    fn send(&mut self, request: &HttpRequest) -> Result<HttpResponse, String>;
+}
+
+impl FormLoginConfig {
+    /// Perform the pre-login and the login, filling the jar and extracting a token.
+    ///
+    /// A non-2xx login is not an error, as in Go: the failed login is visible in the
+    /// jar being empty, and the caller decides what that means.
+    pub fn execute<T: Transport + ?Sized>(
+        &mut self,
+        transport: &mut T,
+        jar: &mut PersistentCookieJar,
+    ) -> Result<(), String> {
+        let mut dynamic_csrf = String::new();
+
+        if !self.pre_login_url.is_empty() {
+            let mut headers = vec![("User-Agent".to_string(), LOGIN_USER_AGENT.to_string())];
+            if let Some(cookie) = cookie_header_for(jar, &self.pre_login_url) {
+                headers.push(("Cookie".to_string(), cookie));
+            }
+            if let Ok(response) = transport.send(&HttpRequest {
+                method: "GET".to_string(),
+                url: self.pre_login_url.clone(),
+                headers,
+                body: Vec::new(),
+            }) {
+                store_response_cookies(jar, &self.pre_login_url, &response.headers);
+                if !self.csrf_selector.is_empty() {
+                    dynamic_csrf = extract_csrf(Some(jar), &response.body, &self.csrf_selector);
+                }
+            }
+        }
+
+        let csrf = if dynamic_csrf.is_empty() {
+            self.csrf_token.clone()
+        } else {
+            dynamic_csrf
+        };
+
+        let (body, content_type) = if self.content_type == "json" {
+            let mut fields: BTreeMap<String, String> = BTreeMap::new();
+            fields.insert(self.username_field.clone(), self.username.clone());
+            fields.insert(self.password_field.clone(), self.password.clone());
+            fields.extend(self.extra_fields.clone());
+            if !csrf.is_empty() && !self.csrf_field.is_empty() {
+                fields.insert(self.csrf_field.clone(), csrf);
+            }
+            (
+                serde_json::to_vec(&fields).map_err(|error| format!("login payload: {error}"))?,
+                "application/json",
+            )
+        } else {
+            let mut fields: BTreeMap<String, String> = BTreeMap::new();
+            fields.insert(self.username_field.clone(), self.username.clone());
+            fields.insert(self.password_field.clone(), self.password.clone());
+            fields.extend(self.extra_fields.clone());
+            if !csrf.is_empty() && !self.csrf_field.is_empty() {
+                fields.insert(self.csrf_field.clone(), csrf);
+            }
+            (
+                form_encode(&fields).into_bytes(),
+                "application/x-www-form-urlencoded",
+            )
+        };
+
+        let mut headers = vec![
+            ("Content-Type".to_string(), content_type.to_string()),
+            ("User-Agent".to_string(), LOGIN_USER_AGENT.to_string()),
+        ];
+        if let Some(cookie) = cookie_header_for(jar, &self.url) {
+            headers.push(("Cookie".to_string(), cookie));
+        }
+
+        let response = transport.send(&HttpRequest {
+            method: "POST".to_string(),
+            url: self.url.clone(),
+            headers,
+            body,
+        })?;
+        store_response_cookies(jar, &self.url, &response.headers);
+
+        if response.status >= 400 {
+            return Ok(());
+        }
+
+        if !self.token_json_path.is_empty() {
+            if let Ok(Value::Object(document)) = serde_json::from_slice::<Value>(&response.body) {
+                if let Some(token) =
+                    lookup_json_path(&Value::Object(document), &self.token_json_path)
+                {
+                    self.extracted_token = token;
+                }
+            }
+        }
+
+        if self.follow_redirects {
+            let mut current = self.url.clone();
+            let mut status = response.status;
+            let mut next_location = header(&response.headers, "location").map(str::to_string);
+            for _ in 0..10 {
+                if !(300..400).contains(&status) {
+                    break;
+                }
+                let Some(location) = next_location.as_deref() else {
+                    break;
+                };
+                let Ok(next) = resolve_location(&current, location) else {
+                    break;
+                };
+                let mut follow_headers =
+                    vec![("User-Agent".to_string(), LOGIN_USER_AGENT.to_string())];
+                if let Some(cookie) = cookie_header_for(jar, &next) {
+                    follow_headers.push(("Cookie".to_string(), cookie));
+                }
+                let followed = transport.send(&HttpRequest {
+                    method: "GET".to_string(),
+                    url: next.clone(),
+                    headers: follow_headers,
+                    body: Vec::new(),
+                })?;
+                store_response_cookies(jar, &next, &followed.headers);
+                current = next;
+                status = followed.status;
+                next_location = header(&followed.headers, "location").map(str::to_string);
+            }
+        }
+
+        Ok(())
+    }
+}
+
+impl AuthConfig {
+    /// Log in with the configured form, promoting an extracted token to the bearer.
+    pub fn login<T: Transport + ?Sized>(
+        &mut self,
+        transport: &mut T,
+        jar: &mut PersistentCookieJar,
+    ) -> Result<(), String> {
+        let token = {
+            let Some(form) = self.form_login.as_mut() else {
+                return Ok(());
+            };
+            form.execute(transport, jar)?;
+            form.extracted_token.clone()
+        };
+        if !token.is_empty() {
+            self.bearer_token = token;
+        }
+        Ok(())
+    }
+
+    /// The request headers for a scan: configured pairs, bearer, then the cookie header.
+    pub fn identity_headers(&self, jar: Option<&PersistentCookieJar>) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .headers
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        if !self.bearer_token.is_empty() {
+            out.push((
+                "Authorization".to_string(),
+                format!("Bearer {}", self.bearer_token),
+            ));
+        }
+        let cookie = self.cookie_header_with(jar);
+        if !cookie.is_empty() {
+            out.push(("Cookie".to_string(), cookie));
+        }
+        out
+    }
+}
+
+impl TokenRefreshConfig {
+    /// Ask the refresh endpoint and promote the returned access token.
+    pub fn refresh<T: Transport + ?Sized>(
+        &self,
+        transport: &mut T,
+        auth: &mut AuthConfig,
+    ) -> Result<(), String> {
+        let mut fields: BTreeMap<String, String> = BTreeMap::new();
+        if !self.refresh_token.is_empty() {
+            fields.insert("refresh_token".to_string(), self.refresh_token.clone());
+        }
+        if !self.client_id.is_empty() {
+            fields.insert("client_id".to_string(), self.client_id.clone());
+        }
+        if !self.client_secret.is_empty() {
+            fields.insert("client_secret".to_string(), self.client_secret.clone());
+        }
+        fields.extend(self.extra_fields.clone());
+        fields.insert("grant_type".to_string(), "refresh_token".to_string());
+
+        let response = transport.send(&HttpRequest {
+            method: "POST".to_string(),
+            url: self.url.clone(),
+            headers: vec![(
+                "Content-Type".to_string(),
+                "application/x-www-form-urlencoded".to_string(),
+            )],
+            body: form_encode(&fields).into_bytes(),
+        })?;
+        if response.status >= 400 {
+            return Err(format!("token refresh returned {}", response.status));
+        }
+        let document: Value = serde_json::from_slice(&response.body)
+            .map_err(|error| format!("token refresh decode: {error}"))?;
+        let field = if self.access_token_field.is_empty() {
+            "access_token"
+        } else {
+            self.access_token_field.as_str()
+        };
+        if let Some(token) = document.get(field).and_then(Value::as_str) {
+            if !token.is_empty() {
+                auth.bearer_token = token.to_string();
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Store every `Set-Cookie` on a response for the URL that produced it.
+pub fn store_response_cookies(
+    jar: &mut PersistentCookieJar,
+    url: &str,
+    headers: &[(String, String)],
+) {
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_lowercase))
+        .unwrap_or_default();
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("set-cookie") {
+            if let Some(cookie) = parse_set_cookie(value, &host) {
+                jar.add_cookie(cookie);
+            }
+        }
+    }
+}
+
+fn parse_set_cookie(value: &str, host: &str) -> Option<StoredCookie> {
+    let mut parts = value.split(';');
+    let (name, cookie_value) = parts.next()?.split_once('=')?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let mut cookie = StoredCookie {
+        name: name.to_string(),
+        value: cookie_value.trim().to_string(),
+        domain: host.to_string(),
+        path: "/".to_string(),
+        ..StoredCookie::default()
+    };
+    for attribute in parts {
+        let (key, value) = match attribute.split_once('=') {
+            Some((key, value)) => (key.trim(), value.trim()),
+            None => (attribute.trim(), ""),
+        };
+        match key.to_ascii_lowercase().as_str() {
+            "domain" if !value.is_empty() => {
+                cookie.domain = value.trim_start_matches('.').to_lowercase();
+            }
+            "path" if !value.is_empty() => cookie.path = value.to_string(),
+            "secure" => cookie.secure = true,
+            "httponly" => cookie.http_only = true,
+            _ => {}
+        }
+    }
+    Some(cookie)
+}
+
+fn cookie_header_for(jar: &PersistentCookieJar, url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
+    let cookies = jar.cookies_for(host, parsed.scheme(), parsed.path());
+    if cookies.is_empty() {
+        return None;
+    }
+    Some(
+        cookies
+            .iter()
+            .map(|cookie| format!("{}={}", cookie.name, cookie.value))
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+}
+
+fn resolve_location(base: &str, location: &str) -> Result<String, String> {
+    url::Url::parse(base)
+        .map_err(|error| error.to_string())?
+        .join(location)
+        .map(|url| url.to_string())
+        .map_err(|error| error.to_string())
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+/// `application/x-www-form-urlencoded`, with sorted keys like Go's `Values.Encode`.
+pub fn form_encode(fields: &BTreeMap<String, String>) -> String {
+    fields
+        .iter()
+        .map(|(key, value)| format!("{}={}", encode_component(key), encode_component(value)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn encode_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            b' ' => out.push('+'),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
 /// Walk a decoded JSON object by dot path, e.g. `data.accessToken`.
 pub fn lookup_json_path(document: &Value, path: &str) -> Option<String> {
     let mut current = document;
@@ -525,5 +873,254 @@ mod tests {
         assert!(value["cookies"][0].get("http_only").is_none(), "omitempty");
         assert_eq!(value["headers"]["X-Api-Key"], "abc");
         assert_eq!(value["bearer_token"], "tok");
+    }
+
+    struct Fake {
+        responses: Vec<HttpResponse>,
+        requests: Vec<HttpRequest>,
+    }
+
+    impl Fake {
+        fn new(responses: Vec<HttpResponse>) -> Self {
+            Self {
+                responses,
+                requests: Vec::new(),
+            }
+        }
+    }
+
+    impl Transport for Fake {
+        fn send(&mut self, request: &HttpRequest) -> Result<HttpResponse, String> {
+            self.requests.push(request.clone());
+            if self.responses.is_empty() {
+                return Err("no canned response".to_string());
+            }
+            Ok(self.responses.remove(0))
+        }
+    }
+
+    fn response(status: u16, headers: &[(&str, &str)], body: &[u8]) -> HttpResponse {
+        HttpResponse {
+            status,
+            headers: headers
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                .collect(),
+            body: body.to_vec(),
+        }
+    }
+
+    #[test]
+    fn form_login_posts_the_fields_and_stores_the_session_cookie() {
+        let mut config = AuthConfig {
+            form_login: Some(FormLoginConfig {
+                url: "https://app.test/login".into(),
+                username: "user".into(),
+                password: "pass".into(),
+                username_field: "username".into(),
+                password_field: "password".into(),
+                extra_fields: BTreeMap::from([("csrf".to_string(), "tok".to_string())]),
+                ..FormLoginConfig::default()
+            }),
+            ..AuthConfig::default()
+        };
+        let mut fake = Fake::new(vec![response(
+            200,
+            &[("Set-Cookie", "session=logged-in; Path=/; HttpOnly")],
+            b"",
+        )]);
+        let mut jar = PersistentCookieJar::new();
+
+        config.login(&mut fake, &mut jar).expect("login");
+
+        assert_eq!(fake.requests.len(), 1);
+        let post = &fake.requests[0];
+        assert_eq!(post.method, "POST");
+        assert_eq!(
+            String::from_utf8_lossy(&post.body),
+            "csrf=tok&password=pass&username=user"
+        );
+        assert!(header(&post.headers, "content-type")
+            .expect("content type")
+            .contains("x-www-form-urlencoded"));
+        assert!(header(&post.headers, "user-agent").is_some());
+
+        assert_eq!(jar.all_cookies().len(), 1);
+        assert_eq!(jar.all_cookies()[0].name, "session");
+        assert!(jar.all_cookies()[0].http_only);
+
+        let headers = config.identity_headers(Some(&jar));
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name == "Cookie" && value == "session=logged-in"));
+    }
+
+    #[test]
+    fn json_login_captures_a_dynamic_csrf_and_extracts_the_token() {
+        let mut config = AuthConfig {
+            form_login: Some(FormLoginConfig {
+                url: "https://app.test/api/login".into(),
+                username: "user".into(),
+                password: "pass".into(),
+                username_field: "user".into(),
+                password_field: "pass".into(),
+                pre_login_url: "https://app.test/".into(),
+                csrf_selector: "csrf".into(),
+                csrf_field: "CSRFToken".into(),
+                content_type: "json".into(),
+                token_json_path: "data.token".into(),
+                ..FormLoginConfig::default()
+            }),
+            ..AuthConfig::default()
+        };
+        let mut fake = Fake::new(vec![
+            response(
+                200,
+                &[("Set-Cookie", "csrf=dyn-token; Path=/")],
+                br#"<meta name="csrf-token" content="dyn-token">"#,
+            ),
+            response(
+                200,
+                &[("Set-Cookie", "sid=s1; Path=/")],
+                br#"{"data":{"token":"bearer-1"}}"#,
+            ),
+        ]);
+        let mut jar = PersistentCookieJar::new();
+
+        config.login(&mut fake, &mut jar).expect("login");
+
+        assert_eq!(config.bearer_token, "bearer-1");
+        let post = &fake.requests[1];
+        assert_eq!(post.url, "https://app.test/api/login");
+        assert!(header(&post.headers, "content-type")
+            .expect("content type")
+            .contains("application/json"));
+        let payload: Value = serde_json::from_slice(&post.body).expect("payload");
+        assert_eq!(payload["user"], "user");
+        assert_eq!(payload["pass"], "pass");
+        assert_eq!(payload["CSRFToken"], "dyn-token");
+        assert!(
+            header(&post.headers, "cookie")
+                .expect("jar cookie")
+                .contains("csrf=dyn-token"),
+            "the pre-login cookie rides the login request"
+        );
+
+        let headers = config.identity_headers(Some(&jar));
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name == "Authorization" && value == "Bearer bearer-1"));
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name == "Cookie" && value.contains("sid=s1")));
+    }
+
+    #[test]
+    fn a_rejected_login_is_not_an_error_and_leaves_the_jar_empty() {
+        let mut config = AuthConfig {
+            form_login: Some(FormLoginConfig {
+                url: "https://app.test/login".into(),
+                username_field: "user".into(),
+                password_field: "pass".into(),
+                ..FormLoginConfig::default()
+            }),
+            ..AuthConfig::default()
+        };
+        let mut fake = Fake::new(vec![response(401, &[], b"no")]);
+        let mut jar = PersistentCookieJar::new();
+        config
+            .login(&mut fake, &mut jar)
+            .expect("login returns nil");
+        assert!(jar.all_cookies().is_empty());
+        assert!(config.bearer_token.is_empty());
+    }
+
+    #[test]
+    fn redirects_are_followed_and_their_cookies_captured() {
+        let mut config = AuthConfig {
+            form_login: Some(FormLoginConfig {
+                url: "https://app.test/login".into(),
+                username_field: "user".into(),
+                password_field: "pass".into(),
+                follow_redirects: true,
+                ..FormLoginConfig::default()
+            }),
+            ..AuthConfig::default()
+        };
+        let mut fake = Fake::new(vec![
+            response(
+                302,
+                &[("Location", "/home"), ("Set-Cookie", "a=1; Path=/")],
+                b"",
+            ),
+            response(200, &[("Set-Cookie", "b=2; Path=/")], b"home"),
+        ]);
+        let mut jar = PersistentCookieJar::new();
+
+        config.login(&mut fake, &mut jar).expect("login");
+
+        assert_eq!(fake.requests[1].method, "GET");
+        assert_eq!(fake.requests[1].url, "https://app.test/home");
+        assert!(header(&fake.requests[1].headers, "cookie")
+            .expect("cookie")
+            .contains("a=1"));
+        assert_eq!(jar.all_cookies().len(), 2);
+    }
+
+    #[test]
+    fn refresh_promotes_the_returned_access_token() {
+        let mut auth = AuthConfig::default();
+        let config = TokenRefreshConfig {
+            url: "https://app.test/token".into(),
+            refresh_token: "r1".into(),
+            access_token_field: "access_token".into(),
+            ..TokenRefreshConfig::default()
+        };
+        let mut fake = Fake::new(vec![response(
+            200,
+            &[],
+            br#"{"access_token":"new-token","expires_in":3600}"#,
+        )]);
+        config.refresh(&mut fake, &mut auth).expect("refresh");
+        assert_eq!(auth.bearer_token, "new-token");
+        assert_eq!(
+            String::from_utf8_lossy(&fake.requests[0].body),
+            "grant_type=refresh_token&refresh_token=r1"
+        );
+
+        let failing = TokenRefreshConfig {
+            url: "https://app.test/token".into(),
+            ..config
+        };
+        let mut denied = Fake::new(vec![response(400, &[], b"no")]);
+        assert!(failing.refresh(&mut denied, &mut auth).is_err());
+        assert_eq!(
+            auth.bearer_token, "new-token",
+            "a failed refresh keeps the old token"
+        );
+    }
+
+    #[test]
+    fn form_encoding_sorts_and_escapes_like_go() {
+        let fields = BTreeMap::from([
+            ("b key".to_string(), "c&d".to_string()),
+            ("a".to_string(), "1".to_string()),
+        ]);
+        assert_eq!(form_encode(&fields), "a=1&b+key=c%26d");
+    }
+
+    #[test]
+    fn set_cookie_attributes_are_parsed() {
+        let cookie = parse_set_cookie(
+            "sid=abc; Path=/app; Domain=.App.Test; Secure; HttpOnly; SameSite=Lax",
+            "app.test",
+        )
+        .expect("cookie");
+        assert_eq!(cookie.name, "sid");
+        assert_eq!(cookie.value, "abc");
+        assert_eq!(cookie.path, "/app");
+        assert_eq!(cookie.domain, "app.test");
+        assert!(cookie.secure);
+        assert!(cookie.http_only);
     }
 }

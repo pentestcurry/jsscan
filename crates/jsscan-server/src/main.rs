@@ -98,15 +98,44 @@ fn main() -> std::io::Result<()> {
     // One hub for the process: the queue publishes into it and the dashboard's live
     // routes subscribe, so a scan started here is the same scan a reader is watching.
     let hub = jsscan_runner::Hub::new();
-    let session = std::sync::Mutex::new(jsscan_crawl::Session::new());
-    let queue = Arc::new(Queue::start_with_hub(
-        store.clone(),
-        Box::new(move |url: &str| {
-            let mut session = session
+    let session = Arc::new(std::sync::Mutex::new(jsscan_crawl::Session::new()));
+    let fetch_session = Arc::clone(&session);
+    let fetch_user_agent = user_agent.clone();
+    let fetch = Arc::new(
+        move |url: &str,
+              headers: &[(String, String)]|
+              -> std::io::Result<jsscan_crawl::fetch::Fetched> {
+            let mut session = fetch_session
                 .lock()
                 .map_err(|_| std::io::Error::other("session lock poisoned"))?;
-            session.fetch(url, &crawl_profile, &user_agent)
-        }),
+            session.fetch_with_headers(url, &crawl_profile, &fetch_user_agent, headers)
+        },
+    );
+    let post_session = Arc::clone(&session);
+    let post_user_agent = user_agent.clone();
+    let post: jsscan_runner::Post = Arc::new(
+        move |method: &str,
+              url: &str,
+              headers: &[(String, String)],
+              body: &[u8]|
+              -> std::io::Result<jsscan_crawl::fetch::Fetched> {
+            let mut session = post_session
+                .lock()
+                .map_err(|_| std::io::Error::other("session lock poisoned"))?;
+            session.probe(
+                method,
+                url,
+                &profile(Stage::Crawl, 1),
+                &post_user_agent,
+                headers,
+                body,
+            )
+        },
+    );
+    let queue = Arc::new(Queue::start_with_transports(
+        store.clone(),
+        fetch,
+        post,
         Some(hub.clone()),
     ));
 
