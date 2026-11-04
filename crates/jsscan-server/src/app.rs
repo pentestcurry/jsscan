@@ -3137,11 +3137,20 @@ mod tests {
             "a public network is refused by the scope rule, not probed"
         );
 
+        // A missing helper must be named as such. It used to read as an empty
+        // interface list, so the operator saw "no interface named" and went
+        // looking for the wrong thing.
+        std::env::set_var("JSSCAN_NETPROBE", "/nonexistent/netprobe-for-test");
         let unknown = app.handle(&Request::new("POST", "/api/m/netvapt/runs").with_body(
             br#"{"iface":"definitely-not-an-interface","cidr":"192.168.1.0/24"}"#.to_vec(),
         ));
+        std::env::remove_var("JSSCAN_NETPROBE");
         assert_eq!(unknown.status, 400);
-        assert!(String::from_utf8_lossy(&unknown.body).contains("no interface named"));
+        let body = String::from_utf8_lossy(&unknown.body);
+        assert!(
+            body.contains("netprobe helper not found"),
+            "the refusal names the helper, not a missing interface: {body}"
+        );
 
         // Nothing above reached the helper, so no row was created.
         assert!(store.list_net_runs(10).expect("list").is_empty());

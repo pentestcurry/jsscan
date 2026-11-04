@@ -171,6 +171,21 @@ impl Store {
         Ok(())
     }
 
+    /// Startup recovery: the worker lives in the server process, so a restart
+    /// leaves a `queued`/`running` row with nothing behind it — a run that would
+    /// claim its segment forever. Mark it cancelled and say why.
+    pub fn recover_interrupted_net_runs(&self) -> Result<usize> {
+        let changed = self.db().execute(
+            "UPDATE net_runs
+             SET status='cancelled',
+                 error='interrupted by server restart; start a new run',
+                 finished_at=?1
+             WHERE status IN ('queued','running')",
+            rusqlite::params![now_rfc3339_nano()],
+        )?;
+        Ok(changed)
+    }
+
     /// One run, or `None` when it does not exist.
     pub fn get_net_run(&self, id: &str) -> Result<Option<NetRun>> {
         let conn = self.read_db();
@@ -614,6 +629,45 @@ mod tests {
         assert!(
             store.delete_net_run("r1").is_err(),
             "a missing run is an error, not a silent no-op"
+        );
+    }
+
+    #[test]
+    fn a_run_interrupted_by_a_restart_is_cancelled_not_left_running() {
+        let dir = TestDir::new();
+        let store = open(&dir);
+        for (id, status) in [("r1", "running"), ("r2", "queued"), ("r3", "done")] {
+            store
+                .create_net_run(&NetRun::queued(
+                    id,
+                    "10.0.0.0/30",
+                    "eth0",
+                    false,
+                    "netprobe",
+                    "probe",
+                ))
+                .expect("create");
+            store.set_net_run_status(id, status, "").expect("status");
+        }
+
+        assert_eq!(store.recover_interrupted_net_runs().expect("recover"), 2);
+        let r1 = store.get_net_run("r1").expect("get").expect("found");
+        assert_eq!(r1.status, "cancelled");
+        assert!(r1.error.contains("server restart"), "{:?}", r1.error);
+        assert!(!r1.finished_at.is_empty(), "the terminal stamp is set");
+        assert_eq!(
+            store.get_net_run("r2").expect("get").expect("found").status,
+            "cancelled"
+        );
+        assert_eq!(
+            store.get_net_run("r3").expect("get").expect("found").status,
+            "done",
+            "a finished run is not touched"
+        );
+        assert_eq!(
+            store.recover_interrupted_net_runs().expect("second pass"),
+            0,
+            "recovery is idempotent"
         );
     }
 

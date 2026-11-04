@@ -57,6 +57,18 @@ fn main() -> std::io::Result<()> {
         Ok(count) => eprintln!("recovered {count} interrupted scan(s) as errors"),
         Err(error) => eprintln!("cannot recover interrupted scans: {error}"),
     }
+    match store.recover_interrupted_net_runs() {
+        Ok(0) => {}
+        Ok(count) => eprintln!("recovered {count} interrupted net run(s) as cancelled"),
+        Err(error) => eprintln!("cannot recover interrupted net runs: {error}"),
+    }
+    // The automated VAPT chain is a process thread too: resume the ones that were
+    // interrupted, before the listener can start a second worker for the same
+    // engagement. Unauthorised engagements stay parked.
+    let resumed = jsscan_server::vapt_assistant::resume_interrupted_chains(&store);
+    if resumed > 0 {
+        eprintln!("resumed {resumed} interrupted safe-check chain(s)");
+    }
 
     // The crawl stage's profile: h2 offered, certificates not verified, both because
     // an expired certificate on a target is a finding rather than a reason to stop.

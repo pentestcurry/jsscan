@@ -1,4 +1,5 @@
-//! The netvapt module's read surface: interfaces, runs, one run, delete.
+//! The netvapt module's HTTP surface: interfaces, runs, start/stop/delete, and the
+//! discovery-completion hook that hands a finished run to the VAPT flow.
 //!
 //! Ported from `cmd/serve/modules_netvapt.go`. The module owns the `/api/m/netvapt` prefix
 //! and nothing else — no scan rows, no netguard dialing — and a net run is not a scan: the
@@ -17,17 +18,24 @@ const MAX_LIMIT: usize = 200;
 
 /// `GET /api/m/netvapt/interfaces` — the segments the operator may offer, measured.
 pub fn interfaces() -> Response {
-    let views: Vec<Value> = jsscan_netvapt::interfaces()
-        .into_iter()
-        .map(|iface| {
-            json!({
-                "name": iface.name,
-                "address": iface.address,
-                "cidrs": iface.cidrs,
-            })
-        })
-        .collect();
-    Response::json(200, json!({ "interfaces": views }))
+    match jsscan_netvapt::interfaces() {
+        Ok(found) => {
+            let views: Vec<Value> = found
+                .into_iter()
+                .map(|iface| {
+                    json!({
+                        "name": iface.name,
+                        "address": iface.address,
+                        "cidrs": iface.cidrs,
+                    })
+                })
+                .collect();
+            Response::json(200, json!({ "interfaces": views }))
+        }
+        // An empty list alone reads as "this host has no LAN". The reason is
+        // what sends the operator to build the helper or fix its permission.
+        Err(error) => Response::json(200, json!({ "interfaces": [], "error": error })),
+    }
 }
 
 /// `GET /api/m/netvapt/local-attribution` - read-only process ownership of
@@ -218,8 +226,14 @@ pub fn delete_run(store: Option<&Store>, id: &str) -> Response {
     let Some(store) = store else {
         return Response::json(500, json!({ "error": "no store configured" }));
     };
-    if request_cancel(id) {
-        wait_stopped(id, std::time::Duration::from_secs(3));
+    if request_cancel(id) && !wait_stopped(id, std::time::Duration::from_secs(10)) {
+        // The worker unregisters only after its last row is written, so a
+        // timeout means it is still persisting. Deleting now would orphan the
+        // rows it is about to insert (net_hosts/net_ports carry no FK).
+        return Response::json(
+            409,
+            json!({ "error": "the run is still stopping — try the delete again" }),
+        );
     }
     unregister_cancel(id);
     match store.delete_net_run(id) {
@@ -310,7 +324,7 @@ fn unregister_cancel(run_id: &str) {
 /// Waits until the run's worker has unwound (the cancellation registry entry is
 /// gone), so a delete that kills a running probe does not race the rows it is
 /// about to remove. Bounded: the watchdog polls at 100 ms.
-fn wait_stopped(run_id: &str, timeout: std::time::Duration) {
+fn wait_stopped(run_id: &str, timeout: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
         if !run_cancels()
@@ -318,10 +332,11 @@ fn wait_stopped(run_id: &str, timeout: std::time::Duration) {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .contains_key(run_id)
         {
-            return;
+            return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    false
 }
 
 // ── routed-run enrichment: MAC and vendor from the Windows host ───────────────
@@ -1263,25 +1278,39 @@ fn enrich_services(
     }
 }
 
-/// One in-flight slot per network. Two sweeps of the same segment would double the packet
-/// rate the operator asked for.
+/// One in-flight slot per network. Two sweeps that overlap would double the packet rate the
+/// operator asked for, so the claim compares the actual prefixes rather than their spelling:
+/// `192.168.1.0/24` and `192.168.1.5/32` are the same segment.
 #[derive(Default, Clone)]
 pub struct RunGuard {
-    running: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    running: std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<jsscan_netvapt::Cidr>)>>>,
 }
 
 impl RunGuard {
-    fn claim(&self, key: &str) -> bool {
-        match self.running.lock() {
-            Ok(mut set) => set.insert(key.to_string()),
-            Err(_) => true,
+    /// Claims every target. Returns the key of the run already in flight when one of
+    /// the prefixes overlaps it, or `None` after the claim succeeded.
+    fn claim(&self, key: &str, prefixes: &[jsscan_netvapt::Cidr]) -> Option<String> {
+        let mut running = self
+            .running
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (other_key, other) in running.iter() {
+            if prefixes
+                .iter()
+                .any(|prefix| other.iter().any(|known| prefix.overlaps(known)))
+            {
+                return Some(other_key.clone());
+            }
         }
+        running.push((key.to_string(), prefixes.to_vec()));
+        None
     }
 
     fn release(&self, key: &str) {
-        if let Ok(mut set) = self.running.lock() {
-            set.remove(key);
-        }
+        self.running
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|(known, _)| known != key);
     }
 }
 
@@ -1315,6 +1344,7 @@ pub fn start_run(guard: &RunGuard, store: Option<&Store>, request: &Request) -> 
     }
     let raw_targets = body["cidr"].as_str().unwrap_or("").trim().to_string();
     let mut targets: Vec<String> = Vec::new();
+    let mut prefixes: Vec<jsscan_netvapt::Cidr> = Vec::new();
     for raw in raw_targets
         .split(|c: char| c == ',' || c.is_whitespace())
         .filter(|part| !part.is_empty())
@@ -1325,7 +1355,10 @@ pub fn start_run(guard: &RunGuard, store: Option<&Store>, request: &Request) -> 
             format!("{raw}/32")
         };
         match jsscan_netvapt::validate_cidr(&normalized) {
-            Ok(prefix) => targets.push(prefix.to_string()),
+            Ok(prefix) => {
+                targets.push(prefix.to_string());
+                prefixes.push(prefix);
+            }
             Err(error) => return Response::json(400, json!({ "error": error.to_string() })),
         }
     }
@@ -1400,12 +1433,21 @@ pub fn start_run(guard: &RunGuard, store: Option<&Store>, request: &Request) -> 
         );
     }
 
-    if engine == "netprobe" {
-        let prefix = match jsscan_netvapt::validate_cidr(&targets[0]) {
-            Ok(prefix) => prefix,
-            Err(error) => return Response::json(400, json!({ "error": error.to_string() })),
-        };
-        let attached = match attached_to(&iface, &prefix) {
+    // The attachment gate applies to every engine. A network you are not on is not
+    // a network you may enumerate, whether the helper or nmap sends the packets; a
+    // router-in-the-middle target is the one explicit exception (`routed`).
+    let found = match jsscan_netvapt::interfaces() {
+        Ok(found) => found,
+        Err(error) => return Response::json(400, json!({ "error": error })),
+    };
+    if !found.iter().any(|entry| entry.name == iface) {
+        return Response::json(
+            400,
+            json!({ "error": format!("netvapt: no interface named {iface:?}") }),
+        );
+    }
+    for prefix in &prefixes {
+        let attached = match attached_to(&found, &iface, prefix) {
             Ok(attached) => attached,
             Err(message) => return Response::json(400, json!({ "error": message })),
         };
@@ -1444,10 +1486,14 @@ pub fn start_run(guard: &RunGuard, store: Option<&Store>, request: &Request) -> 
     }
 
     let key = targets.join(",");
-    if !guard.claim(&key) {
+    if let Some(conflict) = guard.claim(&key, &prefixes) {
         return Response::json(
             409,
-            json!({ "error": format!("a run for {key} is already in flight") }),
+            json!({
+                "error": format!(
+                    "a run for {conflict} is already in flight — {key} overlaps it"
+                ),
+            }),
         );
     }
 
@@ -1547,6 +1593,20 @@ fn run_probe(
             if options.service_detection {
                 enrich_services(&mut result.hosts, cancel, options.advanced);
             }
+            // The run row is the anchor for every host/port row below: a delete
+            // that committed while the helper was finishing would otherwise leave
+            // rows pointing at a run that no longer exists.
+            match store.get_net_run(run_id) {
+                Ok(None) => return,
+                Ok(Some(_)) => {}
+                Err(error) => {
+                    note_status(
+                        store.set_net_run_status(run_id, "error", &error.to_string()),
+                        "run status",
+                    );
+                    return;
+                }
+            }
             for host in &result.hosts {
                 if let Err(error) = store.add_net_host(&jsscan_store::netvapt::NetHost {
                     run_id: run_id.to_string(),
@@ -1607,24 +1667,52 @@ fn run_probe(
             let auto_store = store.clone();
             let auto_run = run_id.to_string();
             std::thread::spawn(move || {
-                match crate::vapt_assistant::create_for_run(&auto_store, &auto_run, "") {
+                let failure = match crate::vapt_assistant::create_for_run(
+                    &auto_store,
+                    &auto_run,
+                    "",
+                ) {
                     Ok((engagement, created, _cache, _ctx)) => {
                         eprintln!(
                             "netvapt: auto-created engagement {} for run {auto_run} ({created} hypotheses)",
                             engagement.id
                         );
                         // Start the first assess pass — non-blocking, the chain
-                        // runs in its own thread inside assess.
+                        // runs in its own thread inside assess. A 409 means a
+                        // chain is already running (the operator authorised
+                        // first), which is not a failure.
                         let response =
                             crate::vapt_assistant::assess(Some(&auto_store), &engagement.id, false);
                         eprintln!(
                             "netvapt: auto-assess for {} → {}",
                             engagement.id, response.status
                         );
+                        if response.status == 202 || response.status == 409 {
+                            None
+                        } else {
+                            Some(format!(
+                                "the engagement {} did not start its assessment (HTTP {})",
+                                engagement.id, response.status
+                            ))
+                        }
                     }
                     Err(error) => {
                         eprintln!("netvapt: auto-create engagement for {auto_run}: {error}");
+                        Some(format!("the engagement was not created: {error}"))
                     }
+                };
+                if let Some(note) = failure {
+                    // The run is done and its rows are stored; the note rides the
+                    // run's error field, so the operator sees why no assessment
+                    // followed instead of a silent line in the server log.
+                    note_status(
+                        auto_store.set_net_run_status(
+                            &auto_run,
+                            "done",
+                            &format!("discovery complete; {note}"),
+                        ),
+                        "run note",
+                    );
                 }
             });
         }
@@ -1637,9 +1725,13 @@ fn run_probe(
     }
 }
 
-/// Whether one of `iface`'s own addresses sits inside `prefix`.
-fn attached_to(iface: &str, prefix: &jsscan_netvapt::Cidr) -> Result<bool, String> {
-    let interfaces = jsscan_netvapt::interfaces();
+/// Whether one of `iface`'s own addresses sits inside `prefix`. The interface
+/// list is passed in so one helper spawn answers for every target in the run.
+fn attached_to(
+    interfaces: &[jsscan_netvapt::InterfaceInfo],
+    iface: &str,
+    prefix: &jsscan_netvapt::Cidr,
+) -> Result<bool, String> {
     let Some(found) = interfaces.iter().find(|entry| entry.name == iface) else {
         return Err(format!("netvapt: no interface named {iface:?}"));
     };
@@ -1749,6 +1841,30 @@ fn split_list(raw: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_networks_cannot_run_at_once() {
+        let guard = RunGuard::default();
+        let wide = jsscan_netvapt::validate_cidr("192.168.1.0/24").expect("wide");
+        let narrow = jsscan_netvapt::validate_cidr("192.168.1.5/32").expect("narrow");
+        let other = jsscan_netvapt::validate_cidr("192.168.2.0/24").expect("other");
+
+        assert!(guard.claim("192.168.1.0/24", &[wide]).is_none());
+        assert_eq!(
+            guard.claim("192.168.1.5/32", &[narrow]).as_deref(),
+            Some("192.168.1.0/24"),
+            "a /32 inside the running /24 overlaps it"
+        );
+        assert!(
+            guard.claim("192.168.2.0/24", &[other]).is_none(),
+            "a disjoint segment is fine"
+        );
+        guard.release("192.168.1.0/24");
+        assert!(
+            guard.claim("192.168.1.5/32", &[narrow]).is_none(),
+            "the released claim no longer conflicts"
+        );
+    }
 
     #[test]
     fn the_stored_nanoseconds_are_dropped_from_the_view() {

@@ -5284,6 +5284,48 @@ fn spawn_chain_worker(store: &Store, engagement: &Engagement) -> bool {
     true
 }
 
+/// Startup recovery for the automated flow. The chain worker lives in this
+/// process, so a restart kills it with its budget unspent; the engagement is
+/// already authorised and has safe hypotheses that never ran. Resuming is the
+/// whole point of the flow being automatic — but only for an engagement whose
+/// authorisation is on record. An unauthorised one stays parked.
+///
+/// Called once, before the listener binds, so a resumed worker cannot race a
+/// request that starts the same chain.
+pub fn resume_interrupted_chains(store: &Store) -> usize {
+    let engagements = match store.list_engagements(200) {
+        Ok(engagements) => engagements,
+        Err(error) => {
+            eprintln!("netvapt: cannot list engagements for chain recovery: {error}");
+            return 0;
+        }
+    };
+    let mut resumed = 0;
+    for engagement in engagements {
+        if engagement.authorization.trim().is_empty() {
+            continue;
+        }
+        let rows = match store.hypotheses(&engagement.id) {
+            Ok(rows) => rows,
+            Err(_) => continue,
+        };
+        let pending = rows.iter().any(|row| {
+            row.check_class == "safe"
+                && row.check_status == "none"
+                && !row.check_id.is_empty()
+                && !matches!(row.status.as_str(), "confirmed" | "dismissed")
+        });
+        if pending && spawn_chain_worker(store, &engagement) {
+            resumed += 1;
+            eprintln!(
+                "netvapt: resumed the safe-check chain for engagement {}",
+                engagement.id
+            );
+        }
+    }
+    resumed
+}
+
 /// `POST /api/m/netvapt/engagements/{id}/authorization` — record the operator's
 /// authorisation for this engagement. Recording it is what unblocks the safe-check
 /// chain: an engagement created by the automated discovery flow starts its chain

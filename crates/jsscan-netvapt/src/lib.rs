@@ -442,6 +442,13 @@ impl Cidr {
         (0..4).all(|index| address[index] & mask[index] == self.addr[index] & mask[index])
     }
 
+    /// Whether the two networks share any address. Both are masked, so one
+    /// network's base falling inside the other is enough — two disjoint
+    /// networks cannot contain each other's base.
+    pub fn overlaps(&self, other: &Cidr) -> bool {
+        self.contains(other.addr) || other.contains(self.addr)
+    }
+
     fn mask(&self) -> [u8; 4] {
         let value = if self.bits == 0 {
             0
@@ -827,6 +834,24 @@ mod tests {
         assert_eq!(host_count("192.168.1.4/31"), 2);
         assert_eq!(host_count("192.168.1.50/32"), 1);
         assert_eq!(host_count("not-a-cidr"), 0);
+    }
+
+    #[test]
+    fn overlapping_networks_are_recognised_in_both_directions() {
+        let cases = [
+            ("192.168.1.0/24", "192.168.1.5/32", true),
+            ("192.168.1.5/32", "192.168.1.0/24", true),
+            ("10.0.0.0/24", "10.0.0.128/25", true),
+            ("192.168.1.0/24", "192.168.2.0/24", false),
+            ("10.0.0.0/24", "172.16.0.0/24", false),
+            ("192.168.1.0/24", "192.168.1.0/24", true),
+        ];
+        for (left, right, want) in cases {
+            let left = validate_cidr(left).expect("left");
+            let right = validate_cidr(right).expect("right");
+            assert_eq!(left.overlaps(&right), want, "{left} vs {right}");
+            assert_eq!(right.overlaps(&left), want, "{right} vs {left}");
+        }
     }
 
     #[test]

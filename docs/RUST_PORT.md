@@ -2240,6 +2240,32 @@ the minimal-DOM guard the smoke caught), and delete-while-running (probe cancell
 kill-and-delete with the in-flight slot released before the delete answers) with batch
 deletion in the runs list.
 
+## Wave 48 — the automated flow survives a restart, and its scope gates hold (2026-11-04)
+
+- **A restart reconciles what it killed.** `recover_interrupted_net_runs` marks a
+  `queued`/`running` net run `cancelled` with the reason, beside the scan and safe-check
+  recoveries already in `main.rs`; `resume_interrupted_chains` restarts the safe-check
+  chain for an engagement whose authorisation is on record and which still holds unrun
+  safe hypotheses. Both run before the listener binds, so a resumed worker cannot race a
+  request that starts the same chain. An unauthorised engagement stays parked.
+- **The attachment gate covers every engine.** `attached_to` used to run only for the
+  built-in helper, so nmap/RustScan/Naabu could enumerate any private CIDR from any
+  interface — the one CIDR path that skipped `PrefixOnInterface`. The interface list is
+  now resolved once and every target is checked for every engine (`routed` is the
+  explicit exception). `jsscan_netvapt::interfaces()` returns its failure instead of an
+  empty list, so a missing helper reads as "helper not built", not "no such interface".
+- **The in-flight guard compares prefixes, not spellings.** `192.168.1.0/24` and
+  `192.168.1.5/32` conflict now; disjoint segments still run together.
+- **A delete cannot orphan rows.** Delete waits for the worker to unregister (its last
+  row is written first); on timeout it answers 409 instead of deleting under a live
+  writer, and the worker re-checks the run row before persisting.
+- **An auto-flow failure is visible.** If engagement creation or the first assess fails,
+  the note rides the finished run's `error` field instead of stopping in the server log.
+
+Pins: `overlapping_networks_are_recognised_in_both_directions`,
+`overlapping_networks_cannot_run_at_once`,
+`a_run_interrupted_by_a_restart_is_cancelled_not_left_running`.
+
 ## Wave 47 — the VAPT flow runs itself (2026-11-04)
 
 The operator's ask: the discovery-to-assessment flow should not need a button between

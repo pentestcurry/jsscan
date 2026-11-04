@@ -20,19 +20,40 @@ pub struct InterfaceInfo {
 
 /// Ask the helper for its addresses and apply the scan scope to them.
 ///
-/// A failure yields no interfaces rather than an invented one: the UI's job is to offer only
-/// segments this host is attached to, and an empty list is the truth when it cannot ask.
-pub fn interfaces() -> Vec<InterfaceInfo> {
-    let Ok(helper) = binary_path() else {
-        return Vec::new();
-    };
-    let Ok(output) = Command::new(helper).arg("--interfaces").output() else {
-        return Vec::new();
+/// The failure is returned rather than folded into an empty list: a caller that is
+/// about to refuse a run has to be able to say *why* — "the helper is not built"
+/// and "this interface has no private address" are different operator actions,
+/// and an empty list made the first read as the second.
+pub fn interfaces() -> Result<Vec<InterfaceInfo>, String> {
+    let helper = binary_path()?;
+    // A resolved path that does not exist (an override pointing at nothing) is the
+    // same condition as no helper at all, and must read that way: "not found" sends
+    // the operator to install it, "did not run" suggests the tool is broken. The
+    // probe spawner maps the same error the same way.
+    let output = match Command::new(&helper).arg("--interfaces").output() {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(crate::ERR_HELPER_MISSING.to_string());
+        }
+        Err(error) => {
+            return Err(format!(
+                "netvapt: cannot run the netprobe helper {helper:?}: {error}"
+            ));
+        }
     };
     if !output.status.success() {
-        return Vec::new();
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail = detail.trim();
+        return Err(if detail.is_empty() {
+            format!("netvapt: the netprobe helper exited with {}", output.status)
+        } else {
+            format!(
+                "netvapt: the netprobe helper exited with {}: {detail}",
+                output.status
+            )
+        });
     }
-    from_helper(&String::from_utf8_lossy(&output.stdout))
+    Ok(from_helper(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// Parse `name<TAB>ip<TAB>ones` lines into the interface view.
