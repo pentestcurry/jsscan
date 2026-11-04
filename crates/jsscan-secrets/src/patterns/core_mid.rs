@@ -48,7 +48,7 @@ pub fn core_mid_patterns() -> &'static [Pattern] {
                 "SSH private key (base64)",
             ),
             Pattern {
-                regex: Regex::new(r"(?i)-----BEGIN (?:RSA|DSA|EC|OPENSSH) PRIVATE KEY-----")
+                regex: Regex::new(r"(?i)-----BEGIN OPENSSH PRIVATE KEY-----")
                     .expect("detector regex"),
                 type_name: "ssh_private_key_pem",
                 severity: "critical",

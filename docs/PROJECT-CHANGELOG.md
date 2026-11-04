@@ -6004,4 +6004,23 @@ first run — the detector behaviour matches Go on these suites. Clippy is clean
 catalogue/knowledge, context-label, tier1, self-bench, discipline and per-provider verify
 suites remain.
 
+### 3.217 Secrets test port, second batch — three engine bugs fixed (2026-11-04)
+
+Sixteen more Go tests are ported (55/128 total, 94 secrets tests green). The batch covers the
+catalogue positive/near-miss tables, the tier1 smoke, and the precision suite: OpenAI shape
+strictness, SendGrid bounds, GitHub case sensitivity, PEM body rules, AWS presigned exclusion,
+generic context noise, provider-label precedence and Supabase retagging.
+
+The tests earned their keep by finding three real divergences:
+
+1. **The 200-hit generic cap was declared but never applied.** A 500-key bundle returned all
+   500; `extract` now partitions typed vs generic, sorts generic by entropy and keeps the
+   highest 200, exactly as Go does.
+2. **`ssh_private_key_pem` claimed RSA/EC keys first.** Its regex accepted every PEM header,
+   so a real RSA key was reported under the SSH type. It is now restricted to the OpenSSH
+   header, leaving RSA/EC/DSA and PGP to `private_key_pem`.
+3. **The PEM body check saw only one line ahead.** PGP armor puts a blank line between the
+   header and the base64, so a real PGP key was rejected. The body check now receives a
+   four-line window.
+
 

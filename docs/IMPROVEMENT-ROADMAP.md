@@ -68,13 +68,17 @@ near-miss, context-label, 12 per-provider verifier suites) were never transcribe
 191-row self-bench passes, but the corpus is curated; the provider suites are the precision
 guard on real bundles. *Effort M; highest-value coverage debt.*
 
-**2026-11-04 — 39/128 ported, all green** (`crates/jsscan-secrets/src/tests_port.rs`): core
+**2026-11-04 — 55/128 ported, all green** (`crates/jsscan-secrets/src/tests_port.rs`): core
 extraction, the feature/precision rules (env fallback, signing call, bearer, keyword context,
 design-token rejects, public-by-design cap, config floor, in-URL note, Slack/React/AWS shape
-guards), base64 + the decode pass, the false-positive guards, note/filter helpers and the
-corpus claims. Remaining: catalogue/knowledge, context-label, tier1 smoke, the self-bench
-fixtures, discipline (needs the bench/validator exemption lists) and the per-provider verify
-suites.
+guards), base64 + the decode pass, the false-positive guards, note/filter helpers, the corpus
+claims, the catalogue/near-miss tables, the tier1 smoke and the precision suite (OpenAI
+strictness, SendGrid bound, GitHub case, PEM bodies, presigned keys, provider precedence).
+The batch found three real bugs: the 200-hit generic cap was declared but never applied,
+`ssh_private_key_pem` claimed RSA/EC keys before `private_key_pem`, and the PEM body check
+could not see past PGP's blank line. Remaining: knowledge, context-label (needs the label
+detector), self-bench fixtures, discipline (needs the bench/validator lists) and the
+per-provider verify suites.
 
 ### 8. ✅ DONE (2026-11-04) — CI
 `.github/workflows/ci.yml` committed: rust (fmt, clippy `-D warnings`, tests), netprobe,

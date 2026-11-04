@@ -726,3 +726,697 @@ fn test_json_quoted_keywords_are_found() {
         );
     }
 }
+
+// ── catalogue, precision, tier-1 smoke and the remaining corpus claims ───────
+
+const CAT_MIXED: &str = "Qw3rTy9Pz2Lm5Nv8Qw3rTy9Pz2Lm5Nv8Qw3rTy9Pz2Lm5Nv8Qw3rTy9Pz2Lm5Nv8";
+const CAT_LOWER: &str = "qw3rty9pz2lm5nv8qw3rty9pz2lm5nv8qw3rty9pz2lm5nv8qw3rty9pz2lm5nv8";
+const CAT_HEX: &str = "a3f5c9d1b7e2f4069a5c8d3b1e7f2c04";
+const CAT_UUID: &str = "3f1a9c72-5b8e-4d06-9a12-7c4e8b05d3f9";
+const CAT_UPPER: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+const CAT_ALNUM: &str = "abcdefghijklmnopqrstuvwxyz0123456789";
+
+fn cat_teams() -> String {
+    "https://acme.webhook.office.com/webhookb2/12345678-1234-1234-1234-123456789012@\
+     12345678-1234-1234-1234-123456789012/IncomingWebhook/\
+     12345678901234567890123456789012/12345678-1234-1234-1234-123456789012"
+        .replace(' ', "")
+}
+
+fn first_of_type<'a>(hits: &'a [Hit], want: &str) -> Option<&'a Hit> {
+    hits.iter().find(|hit| hit.type_name == want)
+}
+
+fn types_of(hits: &[Hit]) -> Vec<&str> {
+    hits.iter().map(|hit| hit.type_name).collect()
+}
+
+#[test]
+fn test_catalogue_detectors_report_their_own_type() {
+    let cases = vec![
+        (
+            "linear_api_key",
+            format!(r#"var k = "lin_api_{}";"#, &CAT_LOWER[..40]),
+        ),
+        ("linear_client_secret", format!(r#"linear: "{CAT_HEX}";"#)),
+        (
+            "github_fine_grained_pat",
+            r#"var k = "github_pat_11ABCDEFG0aBcDeFgHiJkLm";"#.to_string(),
+        ),
+        (
+            "gitlab_routable_pat",
+            format!(r#"var k = "glpat-{}.a1b2c3d4e";"#, &CAT_MIXED[..27]),
+        ),
+        (
+            "bitbucket_client_id",
+            format!(r#"bitbucket: "{}";"#, &CAT_LOWER[..32]),
+        ),
+        (
+            "bitbucket_client_secret",
+            format!(r#"bitbucket: "{CAT_MIXED}";"#),
+        ),
+        (
+            "atlassian_api_token",
+            format!(r#"var k = "ATATT3{}";"#, &CAT_MIXED.repeat(3)[..160]),
+        ),
+        (
+            "notion_api_token",
+            format!(r#"var k = "ntn_12345678901{}Abc";"#, &CAT_MIXED[..32]),
+        ),
+        (
+            "mailchimp_api_key",
+            format!(r#"mailchimp: "{CAT_HEX}-us12";"#),
+        ),
+        (
+            "intercom_api_key",
+            format!(r#"intercom: "{}";"#, &CAT_MIXED[..60]),
+        ),
+        ("hubspot_api_key", format!(r#"hubspot: "{CAT_UUID}";"#)),
+        (
+            "datadog_access_token",
+            format!(r#"datadog: "{}";"#, &CAT_LOWER[..40]),
+        ),
+        (
+            "microsoft_teams_webhook",
+            format!(r#"var k = "{}";"#, cat_teams()),
+        ),
+        (
+            "age_secret_key",
+            format!(
+                r#"var k = "AGE-SECRET-KEY-1{}";"#,
+                &CAT_UPPER.repeat(2)[..58]
+            ),
+        ),
+        (
+            "http_basic_auth_header",
+            r#"headers = { Authorization: "Basic dXNlcjpwYXNzd29yZA==" }"#.to_string(),
+        ),
+        (
+            "npmrc_auth_token",
+            format!("//registry.npmjs.org/:_authToken=npm_{}", &CAT_ALNUM[..36]),
+        ),
+    ];
+    for (ty, body) in cases {
+        let found = scan(&body);
+        let hit = first_of_type(&found, ty)
+            .unwrap_or_else(|| panic!("no {ty} reported; got {:?}", types_of(&found)));
+        assert!(!hit.severity.is_empty(), "{ty}: finding has no severity");
+    }
+}
+
+#[test]
+fn test_catalogue_detectors_reject_near_misses() {
+    let cases = vec![
+        ("linear_api_key", r#"var k = "lin_api_short";"#.to_string()),
+        (
+            "github_fine_grained_pat",
+            r#"var k = "github_pat_short";"#.to_string(),
+        ),
+        (
+            "atlassian_api_token",
+            r#"var k = "ATATT3short";"#.to_string(),
+        ),
+        ("notion_api_token", r#"var k = "ntn_123";"#.to_string()),
+        (
+            "age_secret_key",
+            r#"var k = "AGE-SECRET-KEY-1short";"#.to_string(),
+        ),
+        (
+            "gitlab_routable_pat",
+            r#"var k = "glpat-short";"#.to_string(),
+        ),
+        (
+            "linear_client_secret",
+            format!(r#"linear: "{}";"#, "z".repeat(32)),
+        ),
+        ("bitbucket_client_id", r#"bitbucket: "short";"#.to_string()),
+        (
+            "bitbucket_client_secret",
+            r#"bitbucket: "short";"#.to_string(),
+        ),
+        ("intercom_api_key", r#"intercom: "short";"#.to_string()),
+        ("datadog_access_token", r#"datadog: "short";"#.to_string()),
+        ("hubspot_api_key", r#"hubspot: "not-a-uuid";"#.to_string()),
+        (
+            "mailchimp_api_key",
+            format!(r#"mailchimp: "{CAT_HEX}-zz12";"#),
+        ),
+        (
+            "microsoft_teams_webhook",
+            r#"var k = "https://outlook.office.com/webhookb2/short";"#.to_string(),
+        ),
+        (
+            "http_basic_auth_header",
+            r#"headers = { Authorization: "Basic c2hvcnQ=" }"#.to_string(),
+        ),
+        (
+            "npmrc_auth_token",
+            "//registry.npmjs.org/:_authToken=npm_short".to_string(),
+        ),
+    ];
+    for (ty, body) in cases {
+        for hit in scan(&body) {
+            assert_ne!(
+                hit.type_name, ty,
+                "a near-miss was reported as {ty}: {hit:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_tier1_detectors_smoke() {
+    let hdr =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+    let svc = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(br#"{"role":"service_role","iss":"supabase"}"#);
+    let anon = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(br#"{"role":"anon","iss":"supabase"}"#);
+    let sig = format!("sig{}", "A".repeat(15));
+
+    let positives = vec![
+        (
+            "gocspx",
+            format!(r#"clientSecret: "GOCSPX-{}""#, "aB3".repeat(10)),
+            "google_oauth_client_secret",
+        ),
+        (
+            "xapp",
+            format!(
+                r#"token = "xapp-1-A0123456789ABC-1234567890123-{}""#,
+                "a".repeat(64)
+            ),
+            "slack_app_token",
+        ),
+        (
+            "telegram",
+            format!(r#"bot = "1234567890:AA{}""#, "B".repeat(33)),
+            "telegram_bot_token",
+        ),
+        (
+            "discord",
+            format!(
+                r#"hook: "https://discord.com/api/webhooks/123456789012345678/{}""#,
+                "aB1_-".repeat(14)
+            ),
+            "discord_webhook_url",
+        ),
+        (
+            "mapbox",
+            format!(
+                r#"mapToken = "sk.eyJ{}.{}""#,
+                "A".repeat(60),
+                "B".repeat(20)
+            ),
+            "mapbox_secret_token",
+        ),
+        (
+            "hf",
+            format!(r#"token: "hf_{}""#, "a".repeat(34)),
+            "huggingface_token",
+        ),
+        (
+            "razorpay",
+            r#"key_secret: "AbCdEf0123456789AbCdEf01""#.to_string(),
+            "razorpay_key_secret",
+        ),
+        (
+            "sentry",
+            format!(r#"authToken: "sntrys_{}""#, "aB3".repeat(20)),
+            "sentry_auth_token",
+        ),
+        (
+            "brevo",
+            format!(r#"key = "xkeysib-{}-AbCd1234EfGh5678""#, "ab12".repeat(16)),
+            "brevo_api_key",
+        ),
+        (
+            "resend",
+            format!(r#"key = "re_{}""#, "aB3".repeat(10)),
+            "resend_token",
+        ),
+        (
+            "supabase",
+            format!(r#"token: "{hdr}.{svc}.{sig}""#),
+            "supabase_service_role_jwt",
+        ),
+    ];
+    for (name, body, want) in positives {
+        let found = scan(&format!("{body}\n"));
+        assert!(
+            has_type(&found, want),
+            "{name}: missing {want} (got {:?})",
+            types_of(&found)
+        );
+    }
+
+    let negatives = vec![
+        (
+            "xapp slug",
+            r#"see "xapp-integration-guide""#.to_string(),
+            "slack_app_token",
+        ),
+        (
+            "discord placeholder",
+            r#""https://discord.com/api/webhooks/123/abc""#.to_string(),
+            "discord_webhook_url",
+        ),
+        (
+            "razorpay identifier",
+            r#"key_secret: "adminDashboardRefreshXY""#.to_string(),
+            "razorpay_key_secret",
+        ),
+        (
+            "hf short",
+            r#"token: "hf_shortvalue""#.to_string(),
+            "huggingface_token",
+        ),
+        (
+            "mapbox tiny",
+            r#"x = "sk.eyJsometinyshort.sig""#.to_string(),
+            "mapbox_secret_token",
+        ),
+        (
+            "gocspx lowercase",
+            format!(r#"clientSecret: "gocspx-{}""#, "a".repeat(28)),
+            "google_oauth_client_secret",
+        ),
+        (
+            "supabase anon",
+            format!(r#"token: "{hdr}.{anon}.{sig}""#),
+            "supabase_service_role_jwt",
+        ),
+    ];
+    for (name, body, bad) in negatives {
+        let found = scan(&format!("{body}\n"));
+        assert!(
+            !has_type(&found, bad),
+            "{name}: unexpected {bad} in {:?}",
+            types_of(&found)
+        );
+    }
+}
+
+#[test]
+fn test_openai_key_shape_is_strict() {
+    for body in [
+        r#"var csrf = "sk-QWERTYUIOPASDFGHJKLZXCVBNMQWERTY";"#,
+        r#"a="sk-abc123def456ghi789jkl012mno345";"#,
+        r#"const t = "sk-9f8e7d6c5b4a39281706f5e4d3c2b1a09";"#,
+    ] {
+        for hit in scan(body) {
+            assert_ne!(
+                hit.type_name, "openai_api_key",
+                "loose sk- shape reported as a key: {:?}",
+                hit.value
+            );
+        }
+    }
+    let classic = r#"var k = "sk-abcdefghij0123456789T3BlbkFJZYXWVUTSRQPONMLKJIHG";"#;
+    assert!(
+        has_type(&scan(classic), "openai_api_key"),
+        "a classic sk- key with the T3BlbkFJ marker was not reported"
+    );
+    let project = format!(r#"var k = "sk-proj-{}";"#, "aB3xK9".repeat(8));
+    assert!(
+        has_type(&scan(&project), "openai_api_key"),
+        "a sk-proj- key was not reported"
+    );
+    let marker_only = r#"var k = "abcdefghij0123456789T3BlbkFJZYXWVUTSRQPONMLKJIHG";"#;
+    for hit in scan(marker_only) {
+        assert_ne!(
+            hit.type_name, "openai_api_key",
+            "marker without the sk- prefix reported: {:?}",
+            hit.value
+        );
+    }
+}
+
+#[test]
+fn test_sendgrid_key_shape_is_bounded() {
+    let real = r#"var k = "SG.oV3nRqKzXbLmPw9yJs8k.4dT9fG2hZ7cVbXmNqWs8";"#;
+    assert!(
+        has_type(&scan(real), "sendgrid_api_key"),
+        "a real SG. key was not reported"
+    );
+    let long = format!(r#"var k = "SG.{}.{}";"#, "a".repeat(22), "b".repeat(60));
+    for hit in scan(&long) {
+        assert_ne!(
+            hit.type_name, "sendgrid_api_key",
+            "an over-long SG. token was reported: {:?}",
+            hit.value
+        );
+    }
+}
+
+#[test]
+fn test_github_token_is_case_sensitive() {
+    let loose = r#"Did you see gHR_Iabcdefghij0123456789ABCDEFGHIJklmno in the log?"#;
+    assert!(
+        !has_type(&scan(loose), "github_token"),
+        "a mixed-case gh prefix was reported"
+    );
+    let real = format!(r#"token = "ghp_{}""#, "A1b2C3d4E5".repeat(4));
+    assert!(
+        has_type(&scan(&real), "github_token"),
+        "a real ghp_ token was not reported"
+    );
+}
+
+#[test]
+fn test_pem_requires_key_body() {
+    for header in [
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "-----BEGIN EC PRIVATE KEY-----",
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+    ] {
+        for body in [
+            format!(r#"const armor = "{header}";"#),
+            format!("{header}\nXXXXXXXXXXXXXXXXXXXXXXXXXXXX"),
+        ] {
+            for hit in extract(body.as_bytes(), "https://example.com/lib.js") {
+                assert!(
+                    hit.type_name != "private_key_pem" && hit.type_name != "ssh_private_key_pem",
+                    "header-only/placeholder reported as {}: {header}",
+                    hit.type_name
+                );
+            }
+        }
+    }
+    let real = "-----BEGIN RSA PRIVATE KEY-----\n\
+                MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDk9x2LmQ\n\
+                pR3Kx7TqWv2LbF9mZ4cNi6YhJsEoU1DgXcv8zQW0mXa5\n\
+                -----END RSA PRIVATE KEY-----";
+    assert!(
+        has_type(
+            &extract(real.as_bytes(), "https://example.com/key.pem"),
+            "private_key_pem"
+        ),
+        "a real PEM block was not reported"
+    );
+    let pgp = "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n\
+               lQOYBGabcdefghij0123456789ABCDEFGHIJklmnopqrst\n\
+               -----END PGP PRIVATE KEY BLOCK-----";
+    assert!(
+        has_type(
+            &extract(pgp.as_bytes(), "https://example.com/key.asc"),
+            "private_key_pem"
+        ),
+        "a real PGP private key block was not reported"
+    );
+}
+
+#[test]
+fn test_aws_presigned_credential_is_not_a_leaked_key() {
+    let presigned = r#"var u = "https://bucket.s3.amazonaws.com/obj?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20260101%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Signature=abcdef0123456789";"#;
+    for hit in scan(presigned) {
+        assert_ne!(
+            hit.type_name, "aws_access_key_id",
+            "presigned credential reported as a leaked access key: {:?}",
+            hit.value
+        );
+    }
+    assert!(
+        has_type(
+            &scan(r#"var awsId="AKIAIOSFODNN7EXAMPLE";"#),
+            "aws_access_key_id"
+        ),
+        "a real access key ID was not reported"
+    );
+}
+
+#[test]
+fn test_generic_detectors_reject_context_noise() {
+    let noise = [
+        (
+            r#"jwt.sign(payload, "RSASSA-PKCS1-V1_5");"#,
+            "sensitive_call_arg",
+        ),
+        (
+            r#"headers = { Authorization: "Bearer api_ordermanagement_internal_auth" }"#,
+            "bearer_token",
+        ),
+        (
+            r#"fetch("https://blog.example.com/post?token=how-to-deploy")"#,
+            "credential_in_url",
+        ),
+    ];
+    for (body, ty) in noise {
+        for hit in scan(body) {
+            assert_ne!(hit.type_name, ty, "context noise reported as {ty}: {hit:?}");
+        }
+    }
+    let positives = [
+        (
+            r#"jwt.sign(payload, "zK83mQz9LrTbVnXp4WhSdJv");"#,
+            "sensitive_call_arg",
+        ),
+        (
+            r#"headers = { Authorization: "Bearer Bx83kQht94Lm2ZbWxMvN1Ck5" }"#,
+            "bearer_token",
+        ),
+        (
+            r#"fetch("https://api.example.com/auth?apikey=aB3xK9mQ7pR2wT8zL4vN")"#,
+            "credential_in_url",
+        ),
+    ];
+    for (body, ty) in positives {
+        assert!(
+            has_type(&scan(body), ty),
+            "genuine {ty} material dropped: {body}"
+        );
+    }
+}
+
+#[test]
+fn test_tier1_provider_shapes_fire() {
+    let cases = vec![
+        (
+            format!(r#"const s="GOCSPX-{}Zc6Q";"#, "Qw3rTy9P".repeat(3)),
+            "google_oauth_client_secret",
+        ),
+        (
+            format!(
+                r#"t = "xapp-1-A04NE1KLW8T-3095211878242-{}""#,
+                "5f9a2c7d".repeat(8)
+            ),
+            "slack_app_token",
+        ),
+        (
+            format!(r#"b = "1234567890:AA{}Q""#, "Hx3rTy9P".repeat(4)),
+            "telegram_bot_token",
+        ),
+        (
+            format!(
+                r#"w = "https://discord.com/api/webhooks/1102345678901234567/{}Qw3rTy""#,
+                "Qw3rTy9Pz2".repeat(6)
+            ),
+            "discord_webhook_url",
+        ),
+        (
+            format!(
+                r#"m = "sk.eyJ{}.{}""#,
+                "1IjoiYWNtZSIs".repeat(6),
+                "Zq4".repeat(8)
+            ),
+            "mapbox_secret_token",
+        ),
+        (
+            format!(r#"h = "hf_{}Qw""#, "Qw3r".repeat(8)),
+            "huggingface_token",
+        ),
+        (
+            format!(r#"k = "sntrys_{}""#, "Qw3rTy9Pz2Lm5Nv8".repeat(4)),
+            "sentry_auth_token",
+        ),
+        (
+            format!(
+                r#"k = "xkeysib-{}-Qw3rTy9Pz2Lm5Nv8""#,
+                "0123456789abcdef".repeat(4)
+            ),
+            "brevo_api_key",
+        ),
+        (
+            format!(r#"k = "re_{}8E""#, "Qw3rTy9P".repeat(4)),
+            "resend_token",
+        ),
+    ];
+    for (body, ty) in cases {
+        assert!(has_type(&scan(&body), ty), "{ty} not reported from {body}");
+    }
+}
+
+#[test]
+fn test_tier1_near_misses_stay_quiet() {
+    let cases = vec![
+        (
+            r#"s="gocspx-aaaabbbbccccddddeeeeffff""#.to_string(),
+            "google_oauth_client_secret",
+        ),
+        (r#""xapp-integration-guide""#.to_string(), "slack_app_token"),
+        (
+            r#""https://discord.com/api/webhooks/123/abc""#.to_string(),
+            "discord_webhook_url",
+        ),
+        (
+            format!(
+                r#"p = "pk.eyJ{}.{}""#,
+                "1IjoiYWNtZSIs".repeat(6),
+                "Zq4".repeat(8)
+            ),
+            "mapbox_secret_token",
+        ),
+        (
+            format!(r#"h = "hf_{}""#, "Qw3r".repeat(8)),
+            "huggingface_token",
+        ),
+        (
+            r#"key_secret: "adminDashboardRefreshXYZ""#.to_string(),
+            "razorpay_key_secret",
+        ),
+        (
+            r#"key_secret: "123456789012345678901234""#.to_string(),
+            "razorpay_key_secret",
+        ),
+        ("sntrys_short".to_string(), "sentry_auth_token"),
+        (
+            format!(r#"b = "1234567890:AA{}""#, "Hx3rTy9P".repeat(4)),
+            "telegram_bot_token",
+        ),
+        (
+            format!(r#"r = "re_{}Asd""#, "QwerTyuP".repeat(3)),
+            "resend_token",
+        ),
+    ];
+    for (body, ty) in cases {
+        for hit in scan(&body) {
+            assert_ne!(hit.type_name, ty, "near-miss reported as {ty}: {hit:?}");
+        }
+    }
+}
+
+#[test]
+fn test_provider_label_beats_keyword_collision() {
+    let gocspx = format!("GOCSPX-{}Zc6Q", "Qw3rTy9P".repeat(3));
+    let sentry = format!("sntrys_{}", "Qw3rTy9Pz2Lm5Nv8".repeat(4));
+    let razorpay = "Qw3rTy9P".repeat(3);
+    let cases = [
+        (
+            format!(r#"clientSecret: "{gocspx}""#),
+            gocspx.clone(),
+            "google_oauth_client_secret",
+        ),
+        (
+            format!(r#"authToken: "{sentry}""#),
+            sentry.clone(),
+            "sentry_auth_token",
+        ),
+        (
+            format!(r#"key_secret: "{razorpay}""#),
+            razorpay.clone(),
+            "razorpay_key_secret",
+        ),
+    ];
+    for (body, value, want) in cases {
+        let found = scan(&body);
+        let labels = types_for(&found, &value);
+        assert_eq!(labels, vec![want], "{body}: labels for the value");
+    }
+}
+
+#[test]
+fn test_supabase_service_role_is_retagged() {
+    let hdr =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+    let sig = "Qw3rTy9Pz2Lm5Nv8Bx4Kd";
+    let mk = |role: &str| {
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(format!(r#"{{"role":"{role}","ref":"abcdefghijklmnopqrst"}}"#).as_bytes());
+        format!("{hdr}.{payload}.{sig}")
+    };
+
+    let svc = mk("service_role");
+    let secs = scan(&format!(r#"token: "{svc}""#));
+    let found = first_of_type(&secs, "supabase_service_role_jwt").unwrap_or_else(|| {
+        panic!(
+            "a service_role JWT was not retagged (got {:?})",
+            types_of(&secs)
+        )
+    });
+    assert_eq!(found.value, svc);
+    assert_eq!(found.severity, "critical");
+
+    let anon = mk("anon");
+    assert!(
+        first_of_type(
+            &scan(&format!(r#"token: "{anon}""#)),
+            "supabase_service_role_jwt"
+        )
+        .is_none(),
+        "an anon JWT was retagged as a service key"
+    );
+}
+
+#[test]
+fn test_generic_entropy_rejects_bundle_noise() {
+    let cases = [
+        ("lowercase word", "abcdefghijklmnopqrstuvwxyzabcd"),
+        ("class list", "flexitems-centerjustify-betweenpxpy"),
+        ("asset path", "/assets/build/main.8f2a1c9d4e7b3a6f.js"),
+        ("url", "https://cdn.example.com/bundle.a1b2c3d4e5f6.js"),
+        ("digit run", "12345678901234567890123456789012"),
+        ("repeated char", "aaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        ("too short", "aB3xK9mQ7pR2"),
+    ];
+    for (name, value) in cases {
+        let found = scan(&format!(r#"var k="{value}";"#));
+        assert!(found.is_empty(), "{name}: {value:?} reported as {found:?}");
+    }
+}
+
+#[test]
+fn test_provider_patterns_still_fire() {
+    let cases = [
+        (r#"k="AKIAIOSFODNN7EXAMPLE""#, "aws_access_key_id"),
+        (
+            r#"k="ghp_0123456789abcdefghijklmnopqrstuvwxyz""#,
+            "github_token",
+        ),
+        (
+            r#"k="sk_live_0123456789abcdefghijklmn""#,
+            "stripe_secret_key",
+        ),
+    ];
+    for (body, want) in cases {
+        let found = scan(body);
+        assert!(
+            has_type(&found, want),
+            "{want} not reported from {body}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn test_generic_entropy_is_capped_per_body() {
+    let planted = 500;
+    let parts: Vec<String> = (0..planted)
+        .map(|index| format!(r#""aB3xK9mQ7pR2wT8zL4vN6sY{index:03}""#))
+        .collect();
+    let body = format!("var a=[{}];", parts.join(","));
+    let found = scan(&body);
+
+    assert_eq!(
+        found.len(),
+        crate::entropy::MAX_ENTROPY_HITS_PER_BODY,
+        "want the cap of {}",
+        crate::entropy::MAX_ENTROPY_HITS_PER_BODY
+    );
+    for pair in found.windows(2) {
+        assert!(
+            pair[0].entropy >= pair[1].entropy,
+            "capped findings are not ordered by entropy"
+        );
+    }
+}

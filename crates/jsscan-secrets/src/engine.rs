@@ -371,9 +371,11 @@ pub fn extract(body: &[u8], source_url: &str) -> Vec<Hit> {
     let mut decoded_budget = MAX_DECODED_BLOBS_PER_BODY;
 
     for (index, line) in lines.iter().enumerate() {
-        let lookahead = lines.get(index + 1).copied().unwrap_or("");
+        // A PEM header may put a blank line before its body (PGP armor does), so
+        // the body check needs a small window, not just the next line.
+        let lookahead = lines[index + 1..(index + 5).min(lines.len())].join("\n");
         for chunk in chunks(line) {
-            state.scan_chunk(chunk, index + 1, "", state.entropy_floor, lookahead, false);
+            state.scan_chunk(chunk, index + 1, "", state.entropy_floor, &lookahead, false);
 
             if decoded_budget == 0 {
                 continue;
@@ -418,7 +420,25 @@ pub fn extract(body: &[u8], source_url: &str) -> Vec<Hit> {
 
     state.merge();
     state.retag_supabase_service_role();
-    state.hits
+    cap_generic_hits(state.hits)
+}
+
+/// Keep the highest-entropy generic hits, as Go does. A minified bundle yields far
+/// more high-entropy strings than anyone will read; typed findings are never dropped.
+fn cap_generic_hits(hits: Vec<Hit>) -> Vec<Hit> {
+    let (mut generic, typed): (Vec<Hit>, Vec<Hit>) = hits.into_iter().partition(|hit| hit.generic);
+    if generic.len() > crate::entropy::MAX_ENTROPY_HITS_PER_BODY {
+        generic.sort_by(|left, right| {
+            right
+                .entropy
+                .partial_cmp(&left.entropy)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        generic.truncate(crate::entropy::MAX_ENTROPY_HITS_PER_BODY);
+    }
+    let mut out = typed;
+    out.extend(generic);
+    out
 }
 
 #[cfg(test)]
