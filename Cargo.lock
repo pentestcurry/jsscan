@@ -825,6 +825,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "jsscan-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "jsscan-correlate",
+ "jsscan-crawl",
+ "jsscan-enum",
+ "jsscan-net",
+ "jsscan-policy",
+ "jsscan-runner",
+ "jsscan-store",
+ "serde_json",
+]
+
+[[package]]
 name = "jsscan-core"
 version = "0.1.0"
 dependencies = [
