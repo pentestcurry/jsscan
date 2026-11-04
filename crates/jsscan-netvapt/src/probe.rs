@@ -12,6 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
 use crate::{binary_path, decode_events, DecodeError, Options, ScanResult};
 
 /// What the helper produced, and whether it was cut short.
@@ -78,6 +81,11 @@ pub fn probe_with_cancel(
 ) -> Result<ProbeOutcome, ProbeFailure> {
     let helper = binary_path().map_err(ProbeFailure::Missing)?;
     let mut command = Command::new(&helper);
+    // Own process group: the watchdog kill must reach the helper alone, and a
+    // cancelled run must not leave a forked child still sending — the same
+    // process_group(0) the nuclei spawner arms (no unsafe; std libc wrapper).
+    #[cfg(unix)]
+    command.process_group(0);
     command
         .arg("--iface")
         .arg(&opts.iface)

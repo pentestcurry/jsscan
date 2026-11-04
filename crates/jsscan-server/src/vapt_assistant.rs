@@ -569,7 +569,9 @@ fn device_signals(host: &HostEvidence) -> Vec<String> {
         let now = now_rfc3339_nano();
         if let Some(local) = now.get(0..4).and_then(|value| value.parse::<i32>().ok()) {
             if year < local - 1 || year > local + 1 {
-                out.push(format!("clock skew: HTTP Date year {year} vs local {local}"));
+                out.push(format!(
+                    "clock skew: HTTP Date year {year} vs local {local}"
+                ));
             }
         }
     }
@@ -710,9 +712,10 @@ fn features(host: &HostEvidence) -> Features {
         }
     }
     if !host.vendor.trim().is_empty() {
-        features
-            .identity
-            .insert(format!("vendor:{}", host.vendor.trim().to_ascii_lowercase()));
+        features.identity.insert(format!(
+            "vendor:{}",
+            host.vendor.trim().to_ascii_lowercase()
+        ));
     }
     if !host.os.trim().is_empty() {
         features
@@ -754,8 +757,8 @@ fn similarity(left: &Features, right: &Features) -> f64 {
     if shared_ports < 2 && shared_identity == 0 {
         return 0.0;
     }
-    let mut score = 0.5 * jaccard(&left.ports, &right.ports)
-        + 0.3 * jaccard(&left.services, &right.services);
+    let mut score =
+        0.5 * jaccard(&left.ports, &right.ports) + 0.3 * jaccard(&left.services, &right.services);
     let mut weight = 0.8;
     if !left.identity.is_empty() || !right.identity.is_empty() {
         score += 0.2 * jaccard(&left.identity, &right.identity);
@@ -1074,9 +1077,7 @@ fn probe_score(
 fn select_next_probe(hypotheses: &[Hypothesis], cohorts: &CohortReport) -> Option<Value> {
     let mut outcomes: HashMap<&str, (i32, i32)> = HashMap::new();
     for hypothesis in hypotheses {
-        let entry = outcomes
-            .entry(hypothesis.fingerprint.as_str())
-            .or_default();
+        let entry = outcomes.entry(hypothesis.fingerprint.as_str()).or_default();
         match hypothesis.status.as_str() {
             "confirmed" => entry.0 += 1,
             "dismissed" => entry.1 += 1,
@@ -1302,7 +1303,11 @@ fn port_coverage(hosts: &[HostEvidence], hypotheses: &[Hypothesis]) -> Vec<Value
             hypothesis.proto.clone()
         };
         let entry = coverage
-            .entry((hypothesis.host.clone(), hypothesis.port as i32, proto.clone()))
+            .entry((
+                hypothesis.host.clone(),
+                hypothesis.port as i32,
+                proto.clone(),
+            ))
             .or_insert_with(|| PortCoverage {
                 service: hypothesis.service.clone(),
                 ..PortCoverage::default()
@@ -1318,9 +1323,7 @@ fn port_coverage(hosts: &[HostEvidence], hypotheses: &[Hypothesis]) -> Vec<Value
                 entry.safe += 1;
                 if hypothesis.check_status == "done" {
                     entry.safe_ran += 1;
-                    if let Ok(result) =
-                        serde_json::from_str::<Value>(&hypothesis.check_result)
-                    {
+                    if let Ok(result) = serde_json::from_str::<Value>(&hypothesis.check_result) {
                         match result["verdict"].as_str().unwrap_or("") {
                             "confirmed" => entry.confirmed += 1,
                             "negative" => entry.negative += 1,
@@ -1434,8 +1437,7 @@ fn analyze_engagement(
         for service in open_services(host) {
             let names = service_names(service);
             let port_has_safe = approaches.iter().any(|rule| {
-                rule.ports.contains(&service.port)
-                    && crate::knowledge::check_class(rule) == "safe"
+                rule.ports.contains(&service.port) && crate::knowledge::check_class(rule) == "safe"
             });
             for rule in approaches {
                 if !rule_matches(rule, service, &names) {
@@ -2049,6 +2051,10 @@ fn engagement_response(store: &Store, engagement: &Engagement) -> Response {
         .collect();
     let mut engagement_json = engagement_view(engagement);
     engagement_json["hypothesis_count"] = json!(hypotheses.len());
+    // Live chain progress (phase/tested/findings/failed) while the background
+    // assess worker runs; null once nothing is in flight.
+    engagement_json["assess_progress"] =
+        assess_progress(&engagement.id).unwrap_or(serde_json::Value::Null);
     Response::json(
         200,
         json!({
@@ -2113,33 +2119,47 @@ pub fn create(store: Option<&Store>, request: &Request) -> Response {
     if run_id.is_empty() {
         return Response::json(400, json!({ "error": "run_id is required" }));
     }
+    match create_for_run(store, run_id, body["authorization"].as_str().unwrap_or("")) {
+        Ok((engagement, created, cache_hits, context_tokens)) => Response::json(
+            201,
+            json!({
+                "id": engagement.id,
+                "hypotheses_created": created,
+                "cache_hits": cache_hits,
+                "context_tokens": context_tokens,
+                "run_id": run_id,
+            }),
+        ),
+        Err(error) => Response::json(500, json!({ "error": error })),
+    }
+}
+
+/// Create an engagement from a completed discovery run and compile the first
+/// hypothesis set. Extracted from `create` so the discovery completion path can
+/// call it directly — the flow does not need the operator to press the button.
+pub fn create_for_run(
+    store: &Store,
+    run_id: &str,
+    authorization: &str,
+) -> Result<(Engagement, usize, i64, i64), String> {
     let run = match store.get_net_run(run_id) {
         Ok(Some(run)) => run,
-        Ok(None) => return Response::json(404, json!({ "error": "net run not found" })),
-        Err(error) => return Response::json(500, json!({ "error": error.to_string() })),
+        Ok(None) => return Err("net run not found".to_string()),
+        Err(error) => return Err(error.to_string()),
     };
     if !run.engagement_id.is_empty() {
-        return Response::json(
-            409,
-            json!({
-                "error": "run already belongs to an engagement",
-                "engagement_id": run.engagement_id,
-            }),
-        );
+        // Already linked: return the existing engagement rather than duplicating.
+        if let Ok(Some(existing)) = store.get_engagement(&run.engagement_id) {
+            return Ok((existing, 0, 0, 0));
+        }
+        return Err("run belongs to a missing engagement".to_string());
     }
-    let name = body["name"]
-        .as_str()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .unwrap_or(&run.cidr)
-        .to_string();
-    let authorization = body["authorization"].as_str().unwrap_or("").to_string();
     let engagement = Engagement {
         id: new_id("eng"),
-        name,
+        name: run.cidr.clone(),
         cidr: run.cidr.clone(),
         iface: run.iface.clone(),
-        authorization,
+        authorization: authorization.to_string(),
         token_budget: DEFAULT_TOKEN_BUDGET,
         tokens_used: 0,
         cache_hits: 0,
@@ -2153,25 +2173,15 @@ pub fn create(store: Option<&Store>, request: &Request) -> Response {
         output_tokens: 0,
         context_tokens: 0,
     };
-    if let Err(error) = store.create_engagement(&engagement) {
-        return Response::json(500, json!({ "error": error.to_string() }));
-    }
-    if let Err(error) = store.set_net_run_engagement(run_id, &engagement.id) {
-        return Response::json(500, json!({ "error": error.to_string() }));
-    }
-    match analyze_engagement(store, &engagement, &std::collections::HashSet::new()) {
-        Ok((created, cache_hits, context_tokens)) => Response::json(
-            201,
-            json!({
-                "id": engagement.id,
-                "hypotheses_created": created,
-                "cache_hits": cache_hits,
-                "context_tokens": context_tokens,
-                "run_id": run_id,
-            }),
-        ),
-        Err(error) => Response::json(500, json!({ "error": error })),
-    }
+    store
+        .create_engagement(&engagement)
+        .map_err(|error| error.to_string())?;
+    store
+        .set_net_run_engagement(run_id, &engagement.id)
+        .map_err(|error| error.to_string())?;
+    let (created, cache_hits, context_tokens) =
+        analyze_engagement(store, &engagement, &std::collections::HashSet::new())?;
+    Ok((engagement, created, cache_hits, context_tokens))
 }
 
 /// `GET /api/m/netvapt/engagements`
@@ -2519,14 +2529,13 @@ fn interpret_smb(claim: &str, output: &str) -> CheckOutcome {
         || lower.contains("smb-protocols")
         || lower.contains("smb2")
         || lower.contains("smb 2");
-    let smb1 = lower.contains("nt lm 0.12")
-        || (lower.contains("smb1") && lower.contains("1.0"));
+    let smb1 = lower.contains("nt lm 0.12") || (lower.contains("smb1") && lower.contains("1.0"));
     let share_names = smb_share_names(output);
     let shares = !share_names.is_empty();
     let admin = share_names.iter().any(|name| name.ends_with('$'));
-    let sysvol = share_names.iter().any(|name| {
-        name.eq_ignore_ascii_case("sysvol") || name.eq_ignore_ascii_case("netlogon")
-    });
+    let sysvol = share_names
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case("sysvol") || name.eq_ignore_ascii_case("netlogon"));
     let encryption = lower.contains("encryption");
     let compression = lower.contains("compression");
     let multichannel = lower.contains("multi-channel") || lower.contains("multi_channel");
@@ -3060,7 +3069,10 @@ fn interpret(check_id: &str, _port: i32, output: &str) -> CheckOutcome {
                 || lower.contains("no peer certificate")
                 || lower.contains("connect:")
             {
-                negative(output, "The management endpoint did not complete a TLS handshake.")
+                negative(
+                    output,
+                    "The management endpoint did not complete a TLS handshake.",
+                )
             } else {
                 unclear(output)
             }
@@ -3099,13 +3111,7 @@ fn interpret(check_id: &str, _port: i32, output: &str) -> CheckOutcome {
                         "medium",
                     )
                 };
-                let mut outcome = positive(
-                    "msrpc-rpcdump",
-                    title,
-                    &summary,
-                    severity,
-                    output,
-                );
+                let mut outcome = positive("msrpc-rpcdump", title, &summary, severity, output);
                 outcome.details = json!({
                     "endpoints": endpoints,
                     "hostname": hostname,
@@ -3251,7 +3257,10 @@ fn interpret(check_id: &str, _port: i32, output: &str) -> CheckOutcome {
                 .map(|(name, _)| *name)
                 .collect();
                 if missing.is_empty() {
-                    negative(relevant, "The HTTP response carried the common security headers.")
+                    negative(
+                        relevant,
+                        "The HTTP response carried the common security headers.",
+                    )
                 } else {
                     positive(
                         "http-headers",
@@ -3294,8 +3303,7 @@ fn interpret(check_id: &str, _port: i32, output: &str) -> CheckOutcome {
             } else {
                 let mut outcome = unclear(relevant);
                 outcome.summary =
-                    "No HTTP, TLS or banner response identified this unnamed service."
-                        .to_string();
+                    "No HTTP, TLS or banner response identified this unnamed service.".to_string();
                 outcome
             }
         }
@@ -3563,21 +3571,9 @@ fn unidentified_probe(host: &str, port: i32) -> Result<(String, String), String>
                 Err(error) => output.push_str(&format!("\n[{label}] {error}\n")),
             }
         };
-    collect(
-        "tcp-banner",
-        tcp_probe(host, port, None),
-        &mut commands,
-    );
-    collect(
-        "http",
-        http_get(host, port, "http", "/"),
-        &mut commands,
-    );
-    collect(
-        "https",
-        http_get(host, port, "https", "/"),
-        &mut commands,
-    );
+    collect("tcp-banner", tcp_probe(host, port, None), &mut commands);
+    collect("http", http_get(host, port, "http", "/"), &mut commands);
+    collect("https", http_get(host, port, "https", "/"), &mut commands);
     let args = vec![
         "s_client".to_string(),
         "-connect".to_string(),
@@ -3612,9 +3608,7 @@ fn udp_ntp(host: &str, port: i32) -> Result<(String, String), String> {
         .map_err(|error| error.to_string())?;
     let mut request = [0u8; 48];
     request[0] = 0x1b;
-    socket
-        .send(&request)
-        .map_err(|error| error.to_string())?;
+    socket.send(&request).map_err(|error| error.to_string())?;
     let mut buffer = [0u8; 512];
     let read = socket
         .recv(&mut buffer)
@@ -3680,9 +3674,7 @@ fn udp_snmp(host: &str, port: i32, community: &str) -> Result<(String, String), 
     socket
         .connect(SocketAddr::from((ip, port as u16)))
         .map_err(|error| error.to_string())?;
-    socket
-        .send(&message)
-        .map_err(|error| error.to_string())?;
+    socket.send(&message).map_err(|error| error.to_string())?;
     let mut buffer = [0u8; 2048];
     let read = socket
         .recv(&mut buffer)
@@ -3702,11 +3694,8 @@ fn udp_snmp(host: &str, port: i32, community: &str) -> Result<(String, String), 
             }
         }
     }
-    let command =
-        format!("udp snmpget v2c community={community} {host}:{port} 1.3.6.1.2.1.1.1.0");
-    let output = format!(
-        "SNMP v2c response bytes={read} sysDescr={sys_descr:?}"
-    );
+    let command = format!("udp snmpget v2c community={community} {host}:{port} 1.3.6.1.2.1.1.1.0");
+    let output = format!("SNMP v2c response bytes={read} sysDescr={sys_descr:?}");
     Ok((command, output))
 }
 
@@ -3751,12 +3740,11 @@ fn smb_evidence(host: &str, port: i32) -> Result<(String, String), String> {
         "ls".to_string(),
     ];
     let ipc_command = format!("smbclient //{host}/IPC$ -N -p {port} -c \"ls\"");
-    let ipc_output = run_command("smbclient", &ipc_args, Duration::from_secs(30)).unwrap_or_default();
+    let ipc_output =
+        run_command("smbclient", &ipc_args, Duration::from_secs(30)).unwrap_or_default();
     Ok((
         format!("{nmap_command}; {smb_command}; {ipc_command}"),
-        format!(
-            "{nmap_output}\n[smbclient -L]\n{smb_output}\n[smbclient IPC$]\n{ipc_output}"
-        ),
+        format!("{nmap_output}\n[smbclient -L]\n{smb_output}\n[smbclient IPC$]\n{ipc_output}"),
     ))
 }
 
@@ -3891,7 +3879,8 @@ fn check_view(check: &EngagementCheck) -> Value {
 
 fn is_observation_finding(finding: &EngagementFinding) -> bool {
     finding.kind == "observation"
-        || (finding.kind.is_empty() && finding_kind(&finding.title, &finding.severity) == "observation")
+        || (finding.kind.is_empty()
+            && finding_kind(&finding.title, &finding.severity) == "observation")
 }
 
 fn finding_endpoint(finding: &EngagementFinding) -> String {
@@ -3946,26 +3935,6 @@ fn finding_view(finding: &EngagementFinding) -> Value {
         "created_at": finding.created_at,
         "updated_at": finding.updated_at,
     })
-}
-
-/// `POST /api/m/netvapt/engagements/{id}/authorization` - record the engagement's
-/// authorisation. Active checks refuse to run until this is non-empty.
-pub fn set_authorization(store: Option<&Store>, id: &str, request: &Request) -> Response {
-    let Some(store) = store else {
-        return Response::json(500, json!({ "error": "no store configured" }));
-    };
-    let body: Value = match serde_json::from_slice(&request.body) {
-        Ok(body) => body,
-        Err(_) => return Response::json(400, json!({ "error": "invalid JSON body" })),
-    };
-    let authorization = body["authorization"].as_str().unwrap_or("").trim();
-    if authorization.chars().count() > 4000 {
-        return Response::json(400, json!({ "error": "authorization is too long" }));
-    }
-    if let Err(error) = store.set_engagement_authorization(id, authorization) {
-        return Response::json(500, json!({ "error": error.to_string() }));
-    }
-    Response::json(200, json!({ "authorization": authorization }))
 }
 
 /// `POST /api/m/netvapt/engagements/{id}/hypotheses/{hypothesis}/run` - run one
@@ -4233,9 +4202,8 @@ fn deep_discovery(host: &str) -> Result<(String, String), String> {
         "-".to_string(),
         host.to_string(),
     ];
-    let tcp_command = format!(
-        "nmap -Pn -n -p- -sV --version-light --max-retries 1 --max-rate 1000 -oG - {host}"
-    );
+    let tcp_command =
+        format!("nmap -Pn -n -p- -sV --version-light --max-retries 1 --max-rate 1000 -oG - {host}");
     let tcp_output = run_command("nmap", &tcp_args, Duration::from_secs(300))?;
     let udp_args = vec![
         "-Pn".to_string(),
@@ -4328,15 +4296,20 @@ fn add_deep_hypotheses(
         } else {
             "deep-service"
         };
-        if existing.iter().any(|row| {
-            row.host == host && row.port == port && row.check_id == check_id
-        }) {
+        if existing
+            .iter()
+            .any(|row| row.host == host && row.port == port && row.check_id == check_id)
+        {
             continue;
         }
         let service_label = format!(
             "{}/{}",
             proto,
-            if service.is_empty() { "unknown" } else { service }
+            if service.is_empty() {
+                "unknown"
+            } else {
+                service
+            }
         );
         let check_action = if proto == "udp" {
             format!("nmap -Pn -n -sU -p{port} -sV --version-light {host}")
@@ -4361,7 +4334,9 @@ fn add_deep_hypotheses(
             engagement_id: engagement.id.clone(),
             host: host.to_string(),
             claim: format!("{proto} {service} on {host}:{port} needs validation"),
-            rationale: "A deep discovery sweep found this endpoint; validate it with a read-only probe.".to_string(),
+            rationale:
+                "A deep discovery sweep found this endpoint; validate it with a read-only probe."
+                    .to_string(),
             confidence: "medium".to_string(),
             severity: "info".to_string(),
             status: "proposed".to_string(),
@@ -4374,7 +4349,11 @@ fn add_deep_hypotheses(
             service: service_label.clone(),
             check_id: check_id.to_string(),
             check_class: "safe".to_string(),
-            check_status: if filtered { "done".to_string() } else { "none".to_string() },
+            check_status: if filtered {
+                "done".to_string()
+            } else {
+                "none".to_string()
+            },
             check_result,
         };
         store
@@ -4403,9 +4382,10 @@ fn add_deep_hypotheses(
             });
             if !has_named_safe {
                 let vuln_id = "deep-vuln";
-                if existing.iter().any(|row| {
-                    row.host == host && row.port == port && row.check_id == vuln_id
-                }) {
+                if existing
+                    .iter()
+                    .any(|row| row.host == host && row.port == port && row.check_id == vuln_id)
+                {
                     continue;
                 }
                 let vuln_action =
@@ -4476,14 +4456,23 @@ fn add_deep_hypotheses(
                 && row.check_class == "safe"
                 && row.check_id != "deep-service"
                 && row.check_id != "service-exposed"
-        }) || existing.iter().any(|row| {
-            row.host == host && row.port == port && row.check_id == "deep-vuln"
-        }) {
+        }) || existing
+            .iter()
+            .any(|row| row.host == host && row.port == port && row.check_id == "deep-vuln")
+        {
             continue;
         }
-        let service_label = format!("tcp/{}", if service.is_empty() { "unknown" } else { service });
-        let vuln_action =
-            format!("nmap -Pn -n -p{port} -sV --script \"safe and not broadcast and not external\" {host}");
+        let service_label = format!(
+            "tcp/{}",
+            if service.is_empty() {
+                "unknown"
+            } else {
+                service
+            }
+        );
+        let vuln_action = format!(
+            "nmap -Pn -n -p{port} -sV --script \"safe and not broadcast and not external\" {host}"
+        );
         let vuln_fp = fingerprint(port as i32, "deep-vuln", &service_label, "");
         let vuln_stamp = now_rfc3339_nano();
         let vuln = Hypothesis {
@@ -4537,13 +4526,21 @@ fn add_deep_hypotheses(
         if value["proto"].as_str().unwrap_or("tcp") != "udp" {
             continue;
         }
-        if existing.iter().any(|row| {
-            row.host == host && row.port == port && row.check_id == "udp-vuln"
-        }) {
+        if existing
+            .iter()
+            .any(|row| row.host == host && row.port == port && row.check_id == "udp-vuln")
+        {
             continue;
         }
         let service = value["service"].as_str().unwrap_or("").trim();
-        let service_label = format!("udp/{}", if service.is_empty() { "unknown" } else { service });
+        let service_label = format!(
+            "udp/{}",
+            if service.is_empty() {
+                "unknown"
+            } else {
+                service
+            }
+        );
         let vuln_action = format!(
             "nmap -Pn -n -sU -p{port} -sV --script \"safe and not broadcast and not external\" --script-timeout 20s {host}"
         );
@@ -4606,11 +4603,7 @@ fn add_deep_hypotheses(
         }
         let service = value["service"].as_str().unwrap_or("").trim();
         let (check_id, action, severity) = match service {
-            "ntp" => (
-                "ntp-info",
-                format!("udp ntp client {host}:{port}"),
-                "info",
-            ),
+            "ntp" => ("ntp-info", format!("udp ntp client {host}:{port}"), "info"),
             "snmp" => (
                 "snmp-info",
                 format!("udp snmpget v2c -c public {host}:{port} 1.3.6.1.2.1.1.1.0"),
@@ -4618,9 +4611,10 @@ fn add_deep_hypotheses(
             ),
             _ => continue,
         };
-        if existing.iter().any(|row| {
-            row.host == host && row.port == port as i64 && row.check_id == check_id
-        }) {
+        if existing
+            .iter()
+            .any(|row| row.host == host && row.port == port as i64 && row.check_id == check_id)
+        {
             continue;
         }
         let fp = fingerprint(port as i32, check_id, service, "");
@@ -4630,7 +4624,9 @@ fn add_deep_hypotheses(
             engagement_id: engagement.id.clone(),
             host: host.to_string(),
             claim: format!("UDP {service} on {host}:{port} needs a safe protocol check"),
-            rationale: "Deep discovery identified this UDP service; use its read-only protocol probe.".to_string(),
+            rationale:
+                "Deep discovery identified this UDP service; use its read-only protocol probe."
+                    .to_string(),
             confidence: "medium".to_string(),
             severity: severity.to_string(),
             status: "proposed".to_string(),
@@ -4676,21 +4672,30 @@ fn add_deep_hypotheses(
         if value["proto"].as_str().unwrap_or("tcp") != "tcp" {
             continue;
         }
-        if existing.iter().any(|row| {
-            row.host == host && row.port == port && row.check_id == "dynamic-service"
-        }) {
+        if existing
+            .iter()
+            .any(|row| row.host == host && row.port == port && row.check_id == "dynamic-service")
+        {
             continue;
         }
         let service = value["service"].as_str().unwrap_or("").trim();
         if !service.is_empty() && service != "unknown" {
             continue;
         }
-        if existing.iter().any(|row| {
-            row.host == host && row.port == port && row.check_id == "unidentified-probe"
-        }) {
+        if existing
+            .iter()
+            .any(|row| row.host == host && row.port == port && row.check_id == "unidentified-probe")
+        {
             continue;
         }
-        let service_label = format!("tcp/{}", if service.is_empty() { "unknown" } else { service });
+        let service_label = format!(
+            "tcp/{}",
+            if service.is_empty() {
+                "unknown"
+            } else {
+                service
+            }
+        );
         let action = format!("read-only banner + HTTP/HTTPS + TLS probe on {host}:{port}");
         let fp = fingerprint(port as i32, "unidentified-probe", &service_label, "");
         let stamp = now_rfc3339_nano();
@@ -4775,9 +4780,10 @@ fn add_followup_hypotheses(
         }
     }
     for (check_id, port, proto, service, action) in followups {
-        if existing.iter().any(|row| {
-            row.host == host && row.port == port && row.check_id == check_id
-        }) {
+        if existing
+            .iter()
+            .any(|row| row.host == host && row.port == port && row.check_id == check_id)
+        {
             continue;
         }
         let action = if action.is_empty() {
@@ -4803,7 +4809,9 @@ fn add_followup_hypotheses(
             engagement_id: engagement.id.clone(),
             host: host.to_string(),
             claim: format!("{check_id} follow-up on {host}:{port}"),
-            rationale: "A completed check produced enough protocol context to unlock this follow-up.".to_string(),
+            rationale:
+                "A completed check produced enough protocol context to unlock this follow-up."
+                    .to_string(),
             confidence: "medium".to_string(),
             severity: "low".to_string(),
             status: "proposed".to_string(),
@@ -4886,21 +4894,13 @@ fn reconcile_deep_hypotheses(
         };
         if !current.contains(&(row.port, proto)) {
             let _ = store.set_hypothesis_status(&row.id, "dismissed");
-            let _ = store.resolve_findings_for_hypothesis(
-                &engagement.id,
-                &row.id,
-                "resolved",
-            );
+            let _ = store.resolve_findings_for_hypothesis(&engagement.id, &row.id, "resolved");
         }
     }
     Ok(())
 }
 
-fn seed_deep_discovery(
-    store: &Store,
-    engagement: &Engagement,
-    host: &str,
-) -> Result<(), String> {
+fn seed_deep_discovery(store: &Store, engagement: &Engagement, host: &str) -> Result<(), String> {
     let existing = store
         .hypotheses(&engagement.id)
         .map_err(|error| error.to_string())?;
@@ -5026,9 +5026,10 @@ fn add_dynamic_hypotheses(
 }
 
 fn method_row(check_id: &str) -> Option<&'static crate::knowledge::Row> {
-    crate::knowledge::load().rows.iter().find(|row| {
-        row.id == check_id || row.legacy_id == check_id || row.interpreter == check_id
-    })
+    crate::knowledge::load()
+        .rows
+        .iter()
+        .find(|row| row.id == check_id || row.legacy_id == check_id || row.interpreter == check_id)
 }
 
 fn fact_set(hosts: &[HostEvidence], hypotheses: &[Hypothesis]) -> BTreeSet<String> {
@@ -5131,113 +5132,75 @@ fn chain_score(hypothesis: &Hypothesis) -> i32 {
     score
 }
 
-pub fn assess(store: Option<&Store>, engagement_id: &str, deep: bool) -> Response {
-    let Some(store) = store else {
-        return Response::json(500, json!({ "error": "no store configured" }));
-    };
-    let Some(engagement) = store.get_engagement(engagement_id).ok().flatten() else {
-        return Response::json(404, json!({ "error": "engagement not found" }));
-    };
-    let hosts = match collect_evidence(store, &engagement) {
-        Ok(hosts) => hosts,
-        Err(error) => return Response::json(500, json!({ "error": error })),
-    };
-    let hypotheses = match store.hypotheses(engagement_id) {
-        Ok(rows) => rows,
-        Err(error) => return Response::json(500, json!({ "error": error.to_string() })),
-    };
-    let mut false_positives = 0usize;
-    let mut tested = 0usize;
-    let mut findings = 0usize;
-    let mut failed = 0usize;
-    let mut manual = 0usize;
-    let mut skipped = 0usize;
-    let queue_running = crate::vapt_queue::is_running(engagement_id);
-    for hypothesis in &hypotheses {
-        if matches!(hypothesis.status.as_str(), "confirmed" | "dismissed") {
-            skipped += 1;
-            continue;
-        }
-        if let Some(reason) = false_positive_reason(hypothesis, &hosts) {
-            let result = json!({
-                "verdict": "false-positive",
-                "summary": reason,
-                "evidence": "",
-            })
-            .to_string();
-            let _ = store.set_hypothesis_check(&hypothesis.id, "done", &result);
-            let _ = store.set_hypothesis_status(&hypothesis.id, "dismissed");
-            let _ = store.resolve_findings_for_hypothesis(
-                engagement_id,
-                &hypothesis.id,
-                "resolved",
-            );
-            false_positives += 1;
-            continue;
-        }
-        if hypothesis.check_class == "retired" {
-            skipped += 1;
-            continue;
-        }
-        if hypothesis.check_class != "safe" || hypothesis.check_id.is_empty() {
-            manual += 1;
-            continue;
-        }
-        if hypothesis.check_status != "none" {
-            skipped += 1;
-        }
-    }
+/// Assess progress, stored on the engagement so the UI can poll while the
+/// chain runs in the background. The store write is the progress record.
+fn store_assess_progress(
+    engagement_id: &str,
+    phase: &str,
+    tested: usize,
+    findings: usize,
+    failed: usize,
+) {
+    ASSESS_PROGRESS
+        .get_or_init(std::sync::Mutex::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(
+            engagement_id.to_string(),
+            json!({
+                "phase": phase,
+                "tested": tested,
+                "findings": findings,
+                "failed": failed,
+            }),
+        );
+}
 
-    if deep {
-        for host in &hosts {
-            if !host.excluded {
-                let _ = seed_deep_discovery(store, &engagement, &host.ip);
-            }
-        }
+pub fn assess_progress(engagement_id: &str) -> Option<Value> {
+    ASSESS_PROGRESS
+        .get_or_init(std::sync::Mutex::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(engagement_id)
+        .cloned()
+}
+
+static ASSESS_PROGRESS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Value>>> =
+    std::sync::OnceLock::new();
+
+static ASSESS_ACTIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+/// Spawn the background best-first safe-check chain for `engagement`, unless one
+/// is already running. Returns false when a chain is already active — the caller
+/// turns that into a 409 rather than double-spawning two workers racing over the
+/// same hypotheses.
+fn spawn_chain_worker(store: &Store, engagement: &Engagement) -> bool {
+    let mut active = ASSESS_ACTIVE
+        .get_or_init(std::sync::Mutex::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !active.insert(engagement.id.clone()) {
+        return false;
     }
-    for hypothesis in &hypotheses {
-        if hypothesis.check_status != "done" {
-            continue;
-        }
-        if let Ok(result) = serde_json::from_str::<Value>(&hypothesis.check_result) {
-            if let Some(details) = result.get("details") {
-                let _ = add_followup_hypotheses(
-                    store,
-                    &engagement,
-                    &hypothesis.host,
-                    hypothesis.port,
-                    details,
-                );
-            }
-        }
-        if hypothesis.check_id == "deep-discovery" {
-            if let Ok(result) = serde_json::from_str::<Value>(&hypothesis.check_result) {
-                if let Some(details) = result.get("details") {
-                    let _ = add_deep_hypotheses(store, &engagement, &hypothesis.host, details);
-                }
-            }
-        }
-    }
-    // Seed follow-ups already advertised by a completed rpcdump, then run a
-    // best-first chain: after every check, reload the hypotheses so newly
-    // unlocked methods compete on the next iteration.
-    for hypothesis in &hypotheses {
-        if hypothesis.check_status == "done"
-            && method_unlocks(&hypothesis.check_id, "dynamic-service")
-        {
-            if let Ok(result) = serde_json::from_str::<Value>(&hypothesis.check_result) {
-                if let Some(details) = result.get("details") {
-                    let _ = add_dynamic_hypotheses(store, &engagement, &hypothesis.host, details);
-                }
-            }
-        }
-    }
-    if !queue_running {
-        let mut budget = 25usize;
+    drop(active);
+    let worker_store = store.clone();
+    let worker_engagement = engagement.clone();
+    let worker_id = engagement.id.clone();
+    std::thread::spawn(move || {
+        store_assess_progress(&worker_id, "chain", 0, 0, 0);
+        let mut tested = 0usize;
+        let mut findings = 0usize;
+        let mut failed = 0usize;
+        let mut budget = 100usize;
         while budget > 0 {
-            let rows = match store.hypotheses(engagement_id) {
+            let rows = match worker_store.hypotheses(&worker_id) {
                 Ok(rows) => rows,
-                Err(error) => return Response::json(500, json!({ "error": error.to_string() })),
+                Err(_) => break,
+            };
+            let hosts = match collect_evidence(&worker_store, &worker_engagement) {
+                Ok(hosts) => hosts,
+                Err(_) => break,
             };
             let facts = fact_set(&hosts, &rows);
             let candidate = rows
@@ -5257,7 +5220,7 @@ pub fn assess(store: Option<&Store>, engagement_id: &str, deep: bool) -> Respons
             let check_id = hypothesis.check_id.clone();
             let host = hypothesis.host.clone();
             let port = hypothesis.port;
-            let response = run_check(Some(store), engagement_id, &id);
+            let response = run_check(Some(&worker_store), &worker_id, &id);
             budget -= 1;
             if response.status != 200 {
                 failed += 1;
@@ -5265,16 +5228,23 @@ pub fn assess(store: Option<&Store>, engagement_id: &str, deep: bool) -> Respons
             }
             tested += 1;
             let parsed = serde_json::from_slice::<Value>(&response.body).unwrap_or(Value::Null);
-            if parsed["finding"].is_object() {
+            let found = parsed["finding"].is_object();
+            if found {
                 findings += 1;
             }
+            store_assess_progress(&worker_id, "chain", tested, findings, failed);
             if method_unlocks(&check_id, "dynamic-service") {
                 if let Some(result) = parsed["hypothesis"]["check_result"]
                     .as_str()
                     .and_then(|text| serde_json::from_str::<Value>(text).ok())
                 {
                     if let Some(details) = result.get("details") {
-                        let _ = add_dynamic_hypotheses(store, &engagement, &host, details);
+                        let _ = add_dynamic_hypotheses(
+                            &worker_store,
+                            &worker_engagement,
+                            &host,
+                            details,
+                        );
                     }
                 }
             }
@@ -5284,7 +5254,8 @@ pub fn assess(store: Option<&Store>, engagement_id: &str, deep: bool) -> Respons
                     .and_then(|text| serde_json::from_str::<Value>(text).ok())
                 {
                     if let Some(details) = result.get("details") {
-                        let _ = add_deep_hypotheses(store, &engagement, &host, details);
+                        let _ =
+                            add_deep_hypotheses(&worker_store, &worker_engagement, &host, details);
                     }
                 }
             }
@@ -5293,20 +5264,183 @@ pub fn assess(store: Option<&Store>, engagement_id: &str, deep: bool) -> Respons
                 .and_then(|text| serde_json::from_str::<Value>(text).ok())
             {
                 if let Some(details) = result.get("details") {
-                    let _ = add_followup_hypotheses(store, &engagement, &host, port, details);
+                    let _ = add_followup_hypotheses(
+                        &worker_store,
+                        &worker_engagement,
+                        &host,
+                        port,
+                        details,
+                    );
                 }
+            }
+        }
+        store_assess_progress(&worker_id, "done", tested, findings, failed);
+        ASSESS_ACTIVE
+            .get_or_init(std::sync::Mutex::default)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&worker_id);
+    });
+    true
+}
+
+/// `POST /api/m/netvapt/engagements/{id}/authorization` — record the operator's
+/// authorisation for this engagement. Recording it is what unblocks the safe-check
+/// chain: an engagement created by the automated discovery flow starts its chain
+/// here rather than at assess time, because no check may run unauthorised.
+pub fn set_authorization(store: Option<&Store>, id: &str, request: &Request) -> Response {
+    let Some(store) = store else {
+        return Response::json(500, json!({ "error": "no store configured" }));
+    };
+    let body: Value = match serde_json::from_slice(&request.body) {
+        Ok(body) => body,
+        Err(_) => return Response::json(400, json!({ "error": "invalid JSON body" })),
+    };
+    let authorization = body["authorization"].as_str().unwrap_or("").trim();
+    if authorization.chars().count() > 4000 {
+        return Response::json(400, json!({ "error": "authorization is too long" }));
+    }
+    if let Err(error) = store.set_engagement_authorization(id, authorization) {
+        return Response::json(500, json!({ "error": error.to_string() }));
+    }
+    // A fresh authorisation on an idle engagement starts the automated chain:
+    // this is the step the discovery-completion flow waits on.
+    let mut chain = "idle";
+    if !authorization.is_empty() {
+        if let Ok(Some(engagement)) = store.get_engagement(id) {
+            if spawn_chain_worker(store, &engagement) {
+                store_assess_progress(&engagement.id, "chain", 0, 0, 0);
+                chain = "started";
+            } else {
+                chain = "already running";
             }
         }
     }
     Response::json(
         200,
+        json!({ "authorization": authorization, "assess": chain }),
+    )
+}
+
+/// `POST /api/m/netvapt/engagements/{id}/assess` — the gate and seeding run on the
+/// request thread, the safe-check chain moves to a background worker. An engagement
+/// without a recorded authorisation parks in "awaiting_authorization": no check may
+/// run unauthorised, and recording the authorisation (set_authorization) is what
+/// starts the chain.
+pub fn assess(store: Option<&Store>, engagement_id: &str, deep: bool) -> Response {
+    let Some(store) = store else {
+        return Response::json(500, json!({ "error": "no store configured" }));
+    };
+    let Some(engagement) = store.get_engagement(engagement_id).ok().flatten() else {
+        return Response::json(404, json!({ "error": "engagement not found" }));
+    };
+    let engagement_id = engagement.id.clone();
+
+    // The gate and seeding are fast (no network): run them on the request thread
+    // so the caller gets the counts immediately. The chain loop moves to a
+    // background thread — 25+ safe checks at 20 s each would hold the HTTP
+    // connection for minutes.
+    let hosts = match collect_evidence(store, &engagement) {
+        Ok(hosts) => hosts,
+        Err(error) => return Response::json(500, json!({ "error": error })),
+    };
+    let hypotheses = match store.hypotheses(&engagement_id) {
+        Ok(rows) => rows,
+        Err(error) => return Response::json(500, json!({ "error": error.to_string() })),
+    };
+    let mut false_positives = 0usize;
+    let mut skipped = 0usize;
+    for hypothesis in &hypotheses {
+        if matches!(hypothesis.status.as_str(), "confirmed" | "dismissed") {
+            skipped += 1;
+            continue;
+        }
+        if let Some(reason) = false_positive_reason(hypothesis, &hosts) {
+            let result = json!({
+                "verdict": "false-positive",
+                "summary": reason,
+                "evidence": "",
+            })
+            .to_string();
+            let _ = store.set_hypothesis_check(&hypothesis.id, "done", &result);
+            let _ = store.set_hypothesis_status(&hypothesis.id, "dismissed");
+            let _ =
+                store.resolve_findings_for_hypothesis(&engagement_id, &hypothesis.id, "resolved");
+            false_positives += 1;
+            continue;
+        }
+        if hypothesis.check_class == "retired" {
+            skipped += 1;
+            continue;
+        }
+    }
+
+    if deep {
+        for host in &hosts {
+            if !host.excluded {
+                let _ = seed_deep_discovery(store, &engagement, &host.ip);
+            }
+        }
+    }
+
+    // Seed follow-ups already advertised by completed checks.
+    let hypotheses = match store.hypotheses(&engagement_id) {
+        Ok(rows) => rows,
+        Err(error) => return Response::json(500, json!({ "error": error.to_string() })),
+    };
+    for hypothesis in &hypotheses {
+        if hypothesis.check_status != "done" {
+            continue;
+        }
+        if let Ok(result) = serde_json::from_str::<Value>(&hypothesis.check_result) {
+            if let Some(details) = result.get("details") {
+                let _ = add_followup_hypotheses(
+                    store,
+                    &engagement,
+                    &hypothesis.host,
+                    hypothesis.port,
+                    details,
+                );
+            }
+            if hypothesis.check_id == "deep-discovery" {
+                if let Ok(result) = serde_json::from_str::<Value>(&hypothesis.check_result) {
+                    if let Some(details) = result.get("details") {
+                        let _ = add_deep_hypotheses(store, &engagement, &hypothesis.host, details);
+                    }
+                }
+            }
+        }
+    }
+
+    // No authorisation, no chain: run_check refuses every check (403) and the
+    // worker would burn its budget on refusals. Parking here is honest — the UI
+    // shows the phase and recording the authorisation starts the chain.
+    if engagement.authorization.trim().is_empty() {
+        store_assess_progress(&engagement_id, "awaiting_authorization", 0, 0, 0);
+        return Response::json(
+            202,
+            json!({
+                "engagement_id": engagement_id,
+                "false_positives": false_positives,
+                "skipped": skipped,
+                "status": "awaiting authorization — record the engagement authorization to start the safe-check chain",
+            }),
+        );
+    }
+    if !spawn_chain_worker(store, &engagement) {
+        return Response::json(
+            409,
+            json!({ "error": "assess is already running for this engagement" }),
+        );
+    }
+    store_assess_progress(&engagement_id, "chain", 0, 0, 0);
+    Response::json(
+        202,
         json!({
+            "engagement_id": engagement_id,
             "false_positives": false_positives,
-            "tested": tested,
-            "findings": findings,
-            "failed": failed,
-            "manual": manual,
             "skipped": skipped,
+            "status": "assess started — poll the engagement for progress",
         }),
     )
 }
@@ -5665,7 +5799,11 @@ pub fn report(store: Option<&Store>, id: &str, request: &Request) -> Response {
         md.push_str(&format!(
             "| `{}` | {} | {} | {} | {} |\n",
             host.ip,
-            if host.excluded { "excluded" } else { "in scope" },
+            if host.excluded {
+                "excluded"
+            } else {
+                "in scope"
+            },
             device_type(host),
             services
                 .iter()
@@ -5697,51 +5835,51 @@ pub fn report(store: Option<&Store>, id: &str, request: &Request) -> Response {
 
     if mode != ReportMode::Findings {
         md.push_str("## Assessment\n\n");
-    let mut findings_by_host: HashMap<&str, usize> = HashMap::new();
-    for finding in &actionable_findings {
-        *findings_by_host.entry(finding.host.as_str()).or_default() += 1;
-    }
-    md.push_str(
-        "| Device | Type | Firewall | Open | High+ | Medium | Low/Info | Findings | Risks |\n",
-    );
-    md.push_str("|---|---|---|---:|---:|---:|---:|---:|---|\n");
-    for host in &hosts {
-        let open = open_services(host).count();
-        let mut high = 0usize;
-        let mut medium = 0usize;
-        let mut low = 0usize;
-        for hypothesis in hypotheses
-            .iter()
-            .filter(|hypothesis| hypothesis.host == host.ip)
-        {
-            match hypothesis.severity.as_str() {
-                "critical" | "high" => high += 1,
-                "medium" => medium += 1,
-                _ => low += 1,
-            }
+        let mut findings_by_host: HashMap<&str, usize> = HashMap::new();
+        for finding in &actionable_findings {
+            *findings_by_host.entry(finding.host.as_str()).or_default() += 1;
         }
-        let (firewall, filtered) = firewall_state(host);
-        md.push_str(&format!(
-            "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} |\n",
-            host.ip,
-            device_type(host),
-            if firewall.is_empty() {
-                "none".to_string()
-            } else {
-                format!("{firewall} ({filtered})")
-            },
-            open,
-            high,
-            medium,
-            low,
-            findings_by_host.get(host.ip.as_str()).copied().unwrap_or(0),
-            if risks(host).is_empty() {
-                "-".to_string()
-            } else {
-                risks(host).join(", ")
+        md.push_str(
+            "| Device | Type | Firewall | Open | High+ | Medium | Low/Info | Findings | Risks |\n",
+        );
+        md.push_str("|---|---|---|---:|---:|---:|---:|---:|---|\n");
+        for host in &hosts {
+            let open = open_services(host).count();
+            let mut high = 0usize;
+            let mut medium = 0usize;
+            let mut low = 0usize;
+            for hypothesis in hypotheses
+                .iter()
+                .filter(|hypothesis| hypothesis.host == host.ip)
+            {
+                match hypothesis.severity.as_str() {
+                    "critical" | "high" => high += 1,
+                    "medium" => medium += 1,
+                    _ => low += 1,
+                }
             }
-        ));
-    }
+            let (firewall, filtered) = firewall_state(host);
+            md.push_str(&format!(
+                "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                host.ip,
+                device_type(host),
+                if firewall.is_empty() {
+                    "none".to_string()
+                } else {
+                    format!("{firewall} ({filtered})")
+                },
+                open,
+                high,
+                medium,
+                low,
+                findings_by_host.get(host.ip.as_str()).copied().unwrap_or(0),
+                if risks(host).is_empty() {
+                    "-".to_string()
+                } else {
+                    risks(host).join(", ")
+                }
+            ));
+        }
 
         md.push_str("\n## Per-port coverage\n\n");
         md.push_str("| Host | Port | Proto | Service | Safe | Ran | Confirmed | Negative | Opaque | Manual | Status |\n");
@@ -5815,146 +5953,141 @@ pub fn report(store: Option<&Store>, id: &str, request: &Request) -> Response {
     }
 
     if mode != ReportMode::Findings {
-    let cell = |value: &str| value.replace('|', "\\|").replace('\n', " ");
-    let mut hypothesis_counts: std::collections::HashMap<(String, i32), usize> =
-        std::collections::HashMap::new();
-    for hypothesis in &hypotheses {
-        if hypothesis.port > 0 {
-            *hypothesis_counts
-                .entry((hypothesis.host.clone(), hypothesis.port as i32))
-                .or_default() += 1;
+        let cell = |value: &str| value.replace('|', "\\|").replace('\n', " ");
+        let mut hypothesis_counts: std::collections::HashMap<(String, i32), usize> =
+            std::collections::HashMap::new();
+        for hypothesis in &hypotheses {
+            if hypothesis.port > 0 {
+                *hypothesis_counts
+                    .entry((hypothesis.host.clone(), hypothesis.port as i32))
+                    .or_default() += 1;
+            }
         }
-    }
-    md.push_str("## Devices\n\n");
-    for host in &hosts {
-        let (firewall, filtered) = firewall_state(host);
-        md.push_str(&format!(
-            "### `{}` - {}{}\n\n",
-            host.ip,
-            if host.names.is_empty() {
-                "no name".to_string()
-            } else {
-                host.names.join(", ")
-            },
-            if host.excluded { " (excluded)" } else { "" }
-        ));
-        let host_hypotheses = hypotheses
-            .iter()
-            .filter(|hypothesis| hypothesis.host == host.ip)
-            .count();
-        md.push_str(&format!(
-            "- Type: {} | OS: {} | Vendor: {} | Firewall: {} | Hypotheses: {}\n\n",
-            device_type(host),
-            if host.os.is_empty() {
-                "no OS hint".to_string()
-            } else {
-                host.os.clone()
-            },
-            if host.vendor.is_empty() {
-                "no vendor".to_string()
-            } else {
-                host.vendor.clone()
-            },
-            if firewall.is_empty() {
-                "none observed".to_string()
-            } else {
-                format!("{firewall} ({filtered} filtered)")
-            },
-            host_hypotheses
-        ));
-        let services: Vec<&ServiceEvidence> = open_services(host).collect();
-        if services.is_empty() {
-            md.push_str("No open services.\n\n");
-            continue;
-        }
-        md.push_str("| Port | Service | Product | Version | CPE | Hypotheses | Method |\n");
-        md.push_str("|---:|---|---|---|---|---:|---|\n");
-        for service in services {
-            let count = hypothesis_counts
-                .get(&(host.ip.clone(), service.port))
-                .copied()
-                .unwrap_or(0);
+        md.push_str("## Devices\n\n");
+        for host in &hosts {
+            let (firewall, filtered) = firewall_state(host);
             md.push_str(&format!(
-                "| {} | {} | {} | {} | {} | {} | {} |\n",
-                service.port,
-                cell(&service.service),
-                cell(&service.product),
-                cell(&service.version),
-                cell(&service.cpe.join(", ")),
-                count,
-                if service.method.is_empty() {
-                    "catalog".to_string()
+                "### `{}` - {}{}\n\n",
+                host.ip,
+                if host.names.is_empty() {
+                    "no name".to_string()
                 } else {
-                    cell(&service.method)
-                }
+                    host.names.join(", ")
+                },
+                if host.excluded { " (excluded)" } else { "" }
             ));
-        }
-        md.push('\n');
-    }
-    md.push_str("\n## Hypotheses\n\n");
-    for row in &hypotheses {
-        md.push_str(&format!(
-            "- [{} / {}] {} (`{}`) - {}\n",
-            row.severity, row.status, row.claim, row.host, row.check_action
-        ));
-        if !row.check_result.is_empty() {
+            let host_hypotheses = hypotheses
+                .iter()
+                .filter(|hypothesis| hypothesis.host == host.ip)
+                .count();
             md.push_str(&format!(
-                "  - Last check: {}\n",
-                clip(&row.check_result, 300)
+                "- Type: {} | OS: {} | Vendor: {} | Firewall: {} | Hypotheses: {}\n\n",
+                device_type(host),
+                if host.os.is_empty() {
+                    "no OS hint".to_string()
+                } else {
+                    host.os.clone()
+                },
+                if host.vendor.is_empty() {
+                    "no vendor".to_string()
+                } else {
+                    host.vendor.clone()
+                },
+                if firewall.is_empty() {
+                    "none observed".to_string()
+                } else {
+                    format!("{firewall} ({filtered} filtered)")
+                },
+                host_hypotheses
             ));
+            let services: Vec<&ServiceEvidence> = open_services(host).collect();
+            if services.is_empty() {
+                md.push_str("No open services.\n\n");
+                continue;
+            }
+            md.push_str("| Port | Service | Product | Version | CPE | Hypotheses | Method |\n");
+            md.push_str("|---:|---|---|---|---|---:|---|\n");
+            for service in services {
+                let count = hypothesis_counts
+                    .get(&(host.ip.clone(), service.port))
+                    .copied()
+                    .unwrap_or(0);
+                md.push_str(&format!(
+                    "| {} | {} | {} | {} | {} | {} | {} |\n",
+                    service.port,
+                    cell(&service.service),
+                    cell(&service.product),
+                    cell(&service.version),
+                    cell(&service.cpe.join(", ")),
+                    count,
+                    if service.method.is_empty() {
+                        "catalog".to_string()
+                    } else {
+                        cell(&service.method)
+                    }
+                ));
+            }
+            md.push('\n');
         }
-    }
-    md.push_str("\n## Check audit\n\n");
-    if checks.is_empty() {
-        md.push_str("No checks executed.\n");
-    } else {
-        for check in &checks {
+        md.push_str("\n## Hypotheses\n\n");
+        for row in &hypotheses {
             md.push_str(&format!(
-                "- {} | `{}` | {} | {} | {}\n",
-                check.started_at, check.action, check.status, check.host, check.command
+                "- [{} / {}] {} (`{}`) - {}\n",
+                row.severity, row.status, row.claim, row.host, row.check_action
             ));
+            if !row.check_result.is_empty() {
+                md.push_str(&format!(
+                    "  - Last check: {}\n",
+                    clip(&row.check_result, 300)
+                ));
+            }
         }
-    }
+        md.push_str("\n## Check audit\n\n");
+        if checks.is_empty() {
+            md.push_str("No checks executed.\n");
+        } else {
+            for check in &checks {
+                md.push_str(&format!(
+                    "- {} | `{}` | {} | {} | {}\n",
+                    check.started_at, check.action, check.status, check.host, check.command
+                ));
+            }
+        }
 
-    md.push_str("\n## Method chain\n\n");
-    for row in &coverage {
-        let ip = row["ip"].as_str().unwrap_or("");
-        let port = row["port"].as_i64().unwrap_or(0);
-        md.push_str(&format!(
-            "### `{}:{}` — {}\n\n",
-            ip,
-            port,
-            row["service"].as_str().unwrap_or("")
-        ));
-        let mut any = false;
-        for hypothesis in hypotheses
-            .iter()
-            .filter(|hypothesis| {
-                hypothesis.host == ip
-                    && hypothesis.port == port
-                    && hypothesis.check_class == "safe"
-            })
-        {
-            any = true;
-            let result = serde_json::from_str::<Value>(&hypothesis.check_result)
-                .unwrap_or(Value::Null);
-            let verdict = result["verdict"]
-                .as_str()
-                .unwrap_or(hypothesis.check_status.as_str());
-            let summary = result["summary"].as_str().unwrap_or("");
+        md.push_str("\n## Method chain\n\n");
+        for row in &coverage {
+            let ip = row["ip"].as_str().unwrap_or("");
+            let port = row["port"].as_i64().unwrap_or(0);
             md.push_str(&format!(
-                "- `{}` → **{}** — {}\n",
-                hypothesis.check_id, verdict, summary
+                "### `{}:{}` — {}\n\n",
+                ip,
+                port,
+                row["service"].as_str().unwrap_or("")
+            ));
+            let mut any = false;
+            for hypothesis in hypotheses.iter().filter(|hypothesis| {
+                hypothesis.host == ip && hypothesis.port == port && hypothesis.check_class == "safe"
+            }) {
+                any = true;
+                let result =
+                    serde_json::from_str::<Value>(&hypothesis.check_result).unwrap_or(Value::Null);
+                let verdict = result["verdict"]
+                    .as_str()
+                    .unwrap_or(hypothesis.check_status.as_str());
+                let summary = result["summary"].as_str().unwrap_or("");
+                md.push_str(&format!(
+                    "- `{}` → **{}** — {}\n",
+                    hypothesis.check_id, verdict, summary
+                ));
+            }
+            if !any {
+                md.push_str("- No safe method has run on this port.\n");
+            }
+            md.push_str(&format!(
+                "- Manual/other rows: {}\n\n",
+                row["manual"].as_u64().unwrap_or(0)
             ));
         }
-        if !any {
-            md.push_str("- No safe method has run on this port.\n");
-        }
-        md.push_str(&format!(
-            "- Manual/other rows: {}\n\n",
-            row["manual"].as_u64().unwrap_or(0)
-        ));
-    }
     }
 
     Response {
@@ -6181,6 +6314,7 @@ mod tests {
             params: Vec::new(),
             body: Vec::new(),
             query: vec![("mode".to_string(), value.to_string())],
+            headers: Vec::new(),
         };
         assert_eq!(report_mode(&request("findings")), ReportMode::Findings);
         assert_eq!(report_mode(&request("tests")), ReportMode::Tests);
@@ -6222,8 +6356,7 @@ mod tests {
         let mut lead = test_hypothesis(445, "proposed", "none");
         lead.check_class = "version".to_string();
         lead.check_id.clear();
-        lead.claim =
-            "Apache HTTP Server may match CVE-2021-41773 / CVE-2021-42013".to_string();
+        lead.claim = "Apache HTTP Server may match CVE-2021-41773 / CVE-2021-42013".to_string();
         assert!(false_positive_reason(&lead, &[host.clone()]).is_some());
 
         let mut manual = test_hypothesis(445, "proposed", "none");

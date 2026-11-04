@@ -23,7 +23,7 @@ prerequisite, and it is not part of any phase.
 **No CI exists in this repo.** The plan mentions a CI job; there is none to extend. Gates run
 locally via `scripts/parity.sh` plus the four cargo commands below.
 
-## Current status (2026-10-31)
+## Current status (2026-11-04)
 
 Measured on the tree, not against the plan. The wave log below is the history; this section is
 the state.
@@ -38,6 +38,7 @@ the state.
 | Route gate | 33/34 value-identical, 0 differing, 1 deferred (`/api/debug/goroutines`). `/export` measured in release: **Rust 3.3s, Go 7.4s** on the largest scan — the gate's `missing` line is its own short timeout |
 | Stress suite | **115/115** API checks and the dashboard smoke green against the Rust server; the browser clicker **214/214** — on both servers, after the instrument repairs recorded in wave 46 |
 | Mutation gate | **15 requests, all value-identical** |
+| VAPT flow | discovery → engagement → safe-check chain runs itself: auto-created on run completion (212 hypotheses on the live LAN), gated on recorded authorisation, background worker with live progress in the API and UI (wave 47) |
 | Sweep | `cargo fmt`, `clippy -D warnings`, `cargo test --workspace` all pass |
 
 ### The scanner now does
@@ -2237,6 +2238,48 @@ link, the header tool-switcher now tracking the open module (with the first-boot
 the minimal-DOM guard the smoke caught), and delete-while-running (probe cancellation +
 kill-and-delete with the in-flight slot released before the delete answers) with batch
 deletion in the runs list.
+
+## Wave 47 — the VAPT flow runs itself (2026-11-04)
+
+The operator's ask: the discovery-to-assessment flow should not need a button between
+"scan finished" and "findings on screen". The flow is now:
+
+**discovery run completes → engagement auto-created with hypotheses compiled → assess
+gates and seeds on the request thread → the safe-check chain runs in a background worker
+→ the engagement page polls live progress.**
+
+- **`create_for_run`** — engagement creation extracted from the HTTP handler so the
+  discovery-completion path (after `set_net_run_status(run_id, "done")`) can auto-create
+  without an operator request. The run row records the `engagement_id`.
+- **`assess` is two-phase.** The false-positive gate, dismissal and follow-up seeding run
+  synchronously (fast, no network) and the request answers 202 with the counts. The
+  best-first safe-check chain moved to a background worker with its own 100-check budget
+  — 25+ checks at 20 s each no longer hold the HTTP connection for minutes.
+- **The authorisation gate is where it belongs.** The first end-to-end run burned the
+  chain's whole budget on 403 refusals: the auto-created engagement has no recorded
+  authorisation, and `run_check` refuses every check until one exists — by design. The
+  chain now refuses to even start: an unauthorised assess parks the engagement in
+  `awaiting_authorization` (visible in the API and the UI), and recording the
+  authorisation (`POST /engagements/{id}/authorization`) is what starts it. A
+  double-start is a 409 (an `ASSESS_ACTIVE` set guards the worker), and the UI's lab-mode
+  stamp records the authorisation the moment the operator opens the page.
+- **Progress is observable.** The chain worker tracks `{phase, tested, findings, failed}`
+  per engagement; the detail response carries `assess_progress`, and the page shows a
+  live line ("Automated assess running: N checked · M finding(s)") that refreshes once on
+  completion. A page opened on a finished engagement cannot loop on its own refresh.
+- **Verified on the live LAN, before and after.** A routed /24 probe that found 0 hosts
+  (the laptop had left that subnet — the scanner answered honestly) produced a correct
+  empty engagement; a probe on the current LAN found 2 hosts, auto-created an engagement
+  with **212 hypotheses** (21 dismissed by the gate), and after the authorisation stamp
+  the chain produced **high findings on its own**: anonymous SMB sessions accepted on both
+  hosts and SMB signing not required on the gateway. A second engagement's chain,
+  watched in the browser, showed the progress line ticking while nmap deep checks ran.
+- **Suite state**: `cargo test --workspace` green, clippy `-D warnings` clean, dashboard
+  smoke all green. The stress UI harness reports 25/32 on this host — all 7 failures are
+  `ERR_CONNECTION_REFUSED` at the scan-creation step (enumeration toolchain saturating
+  the WSL NAT path while a VAPT chain runs nmap concurrently), reproducible on a server
+  binary that predates every wave-47 change; the smoke suite that does not create scans
+  passes clean.
 
 ## Wave 44 — the archived-bundle pass (2026-10-29)
 

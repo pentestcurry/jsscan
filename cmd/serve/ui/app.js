@@ -80,6 +80,7 @@
 
   const LAB_AUTHORIZATION = "Lab mode — authorized test network";
   let engagementQueueTimer = null;
+  let engagementAssessTimer = null;
   // Which section of an engagement is open. Keyed by engagement id so a
   // re-render after a check keeps the operator where they were.
   const engagementTabs = new Map();
@@ -1212,6 +1213,10 @@
       clearTimeout(engagementQueueTimer);
       engagementQueueTimer = null;
     }
+    if (engagementAssessTimer) {
+      clearTimeout(engagementAssessTimer);
+      engagementAssessTimer = null;
+    }
     const { preserveScroll = false, focusHypothesis = "" } = options;
     if (!preserveScroll) {
       app.innerHTML = `<section class="netvapt"><p class="muted">Loading engagement…</p></section>`;
@@ -1704,6 +1709,7 @@
           <button type="button" class="btn" id="eng-refresh" title="Recompile hypotheses from the linked runs. This does not scan the network or execute checks.">Recompile hypotheses</button>
           <button type="button" class="btn secondary" id="eng-assess" title="Dismiss hypotheses the evidence no longer supports, then run every safe unchecked check and record confirmations as findings.">Assess automatically</button>
           <button type="button" class="btn ghost small" id="eng-deep-assess" title="Full TCP 1–65535 plus top-100 UDP discovery, then the safe chain. Slower; rate-limited.">Deep assess</button>
+          <span class="muted" id="eng-assess-status"></span>
           <span class="muted" id="eng-queue-status">Preparing safe checks…</span>
           <button type="button" class="btn ghost small" id="eng-queue-stop" hidden>Stop after current</button>
           <a class="btn secondary" href="/api/m/netvapt/engagements/${encodeURIComponent(id)}/report?mode=findings" title="Scope, identified ports and confirmed findings only">Report: findings</a>
@@ -1885,11 +1891,8 @@
         const result = await api(`/api/m/netvapt/engagements/${encodeURIComponent(id)}/assess?deep=1`, {
           method: "POST",
         });
-        showToast(
-          `Deep: false positives ${result.false_positives} · tested ${result.tested} · findings ${result.findings} · manual ${result.manual}`,
-          "ok",
-        );
-        renderEngagement(id, { preserveScroll: true });
+        showToast(`Deep assess: ${result.status || "started"} · ${result.false_positives} false positive(s) dismissed`, "ok");
+        pollAssessProgress();
       } catch (err) {
         btn.disabled = false;
         btn.textContent = "Deep assess";
@@ -1905,11 +1908,8 @@
         const result = await api(`/api/m/netvapt/engagements/${encodeURIComponent(id)}/assess`, {
           method: "POST",
         });
-        showToast(
-          `False positives ${result.false_positives} · tested ${result.tested} · findings ${result.findings} · manual ${result.manual}`,
-          "ok",
-        );
-        renderEngagement(id, { preserveScroll: true });
+        showToast(`Assess: ${result.status || "started"} · ${result.false_positives} false positive(s) dismissed`, "ok");
+        pollAssessProgress();
       } catch (err) {
         btn.disabled = false;
         btn.textContent = "Assess automatically";
@@ -1917,12 +1917,59 @@
       }
     });
 
+    // The automated chain runs in a server-side worker: this page only shows
+    // its progress line and refreshes once when it reports done.
+    const assessStatusEl = document.getElementById("eng-assess-status");
+    const assessLine = (progress) =>
+      `${progress.tested} checked · ${progress.findings} finding(s)${progress.failed ? ` · ${progress.failed} failed` : ""}`;
+    let sawActiveAssess = false;
+    const pollAssessProgress = async () => {
+      if (!document.getElementById("eng-assess-status")) return;
+      let data;
+      try {
+        data = await api(`/api/m/netvapt/engagements/${encodeURIComponent(id)}`);
+      } catch {
+        engagementAssessTimer = setTimeout(pollAssessProgress, 3000);
+        return;
+      }
+      const progress = data.engagement && data.engagement.assess_progress;
+      if (!progress || progress.phase === "done") {
+        // Re-render only after this poll session watched the chain run, so a
+        // page opened on a finished engagement cannot loop on its own refresh.
+        if (sawActiveAssess) {
+          if (progress && progress.phase === "done") {
+            showToast(`Automated assess finished: ${assessLine(progress)}`, "ok");
+          }
+          renderEngagement(id, { preserveScroll: true });
+          return;
+        }
+        if (assessStatusEl) {
+          assessStatusEl.textContent = "";
+        }
+        return;
+      }
+      sawActiveAssess = true;
+      if (progress.phase === "awaiting_authorization") {
+        if (assessStatusEl) {
+          assessStatusEl.textContent = "Automated assess is waiting for the engagement authorization — opening this page records it.";
+        }
+        engagementAssessTimer = setTimeout(pollAssessProgress, 2500);
+        return;
+      }
+      if (assessStatusEl) {
+        assessStatusEl.textContent = `Automated assess running: ${assessLine(progress)}`;
+      }
+      engagementAssessTimer = setTimeout(pollAssessProgress, 2000);
+    };
+    pollAssessProgress();
+
     if (!auth) {
       try {
         await api(`/api/m/netvapt/engagements/${encodeURIComponent(id)}/authorization`, {
           method: "POST",
           body: JSON.stringify({ authorization: LAB_AUTHORIZATION }),
         });
+        pollAssessProgress();
       } catch {}
     }
 

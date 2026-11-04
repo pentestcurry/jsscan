@@ -68,10 +68,7 @@ pub fn local_attribution() -> Response {
         Ok(Value::Array(listeners)) => {
             Response::json(200, json!({ "available": true, "listeners": listeners }))
         }
-        Ok(value) => Response::json(
-            200,
-            json!({ "available": true, "listeners": [value] }),
-        ),
+        Ok(value) => Response::json(200, json!({ "available": true, "listeners": [value] })),
         Err(error) => Response::json(
             200,
             json!({
@@ -1603,6 +1600,33 @@ fn run_probe(
                 "run counts",
             );
             note_status(store.set_net_run_status(run_id, "done", ""), "run status");
+            // The discovery is done: auto-create the engagement and start the first
+            // assess pass so the operator does not have to wire the flow by hand.
+            // A background thread because the hypothesis compilation and the safe
+            // check chain take minutes; the run's status is already "done".
+            let auto_store = store.clone();
+            let auto_run = run_id.to_string();
+            std::thread::spawn(move || {
+                match crate::vapt_assistant::create_for_run(&auto_store, &auto_run, "") {
+                    Ok((engagement, created, _cache, _ctx)) => {
+                        eprintln!(
+                            "netvapt: auto-created engagement {} for run {auto_run} ({created} hypotheses)",
+                            engagement.id
+                        );
+                        // Start the first assess pass — non-blocking, the chain
+                        // runs in its own thread inside assess.
+                        let response =
+                            crate::vapt_assistant::assess(Some(&auto_store), &engagement.id, false);
+                        eprintln!(
+                            "netvapt: auto-assess for {} → {}",
+                            engagement.id, response.status
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!("netvapt: auto-create engagement for {auto_run}: {error}");
+                    }
+                }
+            });
         }
         Err(message) => {
             note_status(

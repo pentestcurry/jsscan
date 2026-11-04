@@ -328,7 +328,11 @@ impl Store {
                 port.run_id,
                 port.ip,
                 port.port,
-                if port.proto.is_empty() { "tcp" } else { port.proto.as_str() },
+                if port.proto.is_empty() {
+                    "tcp"
+                } else {
+                    port.proto.as_str()
+                },
                 port.state,
                 port.service,
                 port.product,
