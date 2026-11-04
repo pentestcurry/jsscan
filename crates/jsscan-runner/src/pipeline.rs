@@ -1,0 +1,1143 @@
+//! The scan pipeline: crawl, post-crawl passes, and the terminal status.
+//!
+//! Split out of `lib.rs`; the pipeline is one function on purpose, and this file is
+//! where its order of operations lives.
+
+use super::auth_stage::prepare_auth;
+use super::stages::{
+    allowed_by_robots, replay_auth, report_timing, rules_for, same_host, scan_and_store, seed_item,
+    store_candidate_url, store_url, store_url_as, timed_fetch, Sample,
+};
+use super::*;
+
+// The pipeline's knobs are flat on purpose: a context struct would move the same list
+// one indirection away and make each wrapper build it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_pipeline<F, P>(
+    store: &Store,
+    scan_id: &str,
+    options: &ScanOptions,
+    seeds: &[String],
+    hub: Option<&hub::Hub>,
+    resolve: &(dyn Fn(&str) -> Vec<String> + Send + Sync),
+    cancel: Arc<AtomicBool>,
+    mut fetch: F,
+    post: P,
+) -> anyhow_like::Result<ScanReport>
+where
+    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched> + Send,
+    P: Fn(&str, &str, &[(String, String)], &[u8]) -> std::io::Result<Fetched>
+        + Send
+        + Sync
+        + 'static,
+{
+    // Options carries many fields the runner does not set; serde fills the rest with
+    // the same defaults the Go request decoder applies.
+    let model_options: Options = serde_json::from_value(json!({
+        "domain": options.domain,
+        "sources": ["crawl"],
+    }))
+    .map_err(|error| error.to_string())?;
+    // The row may already exist: `POST /api/scans` creates it, then hands the id to the
+    // queue. Creating it twice hits the `scans.id` primary key, so creation is a
+    // check-then-act here rather than an unconditional insert.
+    if !store.scan_exists(scan_id).unwrap_or(false) {
+        store
+            .create_scan(scan_id, &model_options)
+            .map_err(|error| error.to_string())?;
+    }
+
+    // The identity the crawl presents. A form login runs here — before robots and the
+    // crawl — and its cookies/bearer ride every request; a refresh thread keeps the
+    // bearer current. With no auth config this is exactly `options.auth_headers`.
+    let post = Arc::new(post);
+    let identity: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+        Arc::new(std::sync::Mutex::new(options.auth_headers.clone()));
+    let _refresh_guard = prepare_auth(store, scan_id, Arc::clone(&identity), Arc::clone(&post));
+
+    // Progress is persisted at most once a second and fanned out to any subscriber. The
+    // first frame is emitted before the crawl so a dashboard that connected while the row
+    // was queued paints movement immediately.
+    let publisher = hub::Publisher::new(store, hub, scan_id);
+    publisher.emit(
+        "crawling",
+        5,
+        &format!("crawling {} in-scope host(s)", seeds.len()),
+    );
+
+    // A host's stated policy, fetched before anything else and applied to every
+    // discovered link and every source-map fetch — **per host**. One policy shared
+    // across a multi-host scan would apply one site's rules to another, which is the
+    // direction of that mistake that actually breaks a promise.
+    //
+    // The robots request is counted against the cap below: a "500 request" scan that
+    // quietly sends 501 is the kind of arithmetic that makes a budget meaningless.
+    let mut rules_by_host: std::collections::HashMap<String, Vec<jsscan_crawl::robots::Rule>> =
+        std::collections::HashMap::new();
+    let mut robots_requests: u64 = 0;
+
+    for seed in seeds {
+        let Ok(parsed) = url::Url::parse(seed) else {
+            continue;
+        };
+        let Some(host) = parsed.host_str() else {
+            continue;
+        };
+        if rules_by_host.contains_key(host) {
+            continue;
+        }
+
+        robots_requests += 1;
+        let origin = format!("{}://{host}", parsed.scheme());
+        let identity_for_robots = identity
+            .lock()
+            .map(|headers| headers.clone())
+            .unwrap_or_default();
+        let rules = match fetch(&format!("{origin}/robots.txt"), &identity_for_robots) {
+            Ok(response) if response.status == 200 => {
+                jsscan_crawl::robots::parse_policy(&String::from_utf8_lossy(&response.body))
+            }
+            _ => Vec::new(),
+        };
+        rules_by_host.insert(host.to_string(), rules);
+    }
+
+    // Enumeration is opt-in: it spends four API calls before the crawl starts, and a
+    // scan that did not ask for it should not pay for them.
+    //
+    // The bodies are fetched *first*, then handed to the parsers, because the parsers
+    // take an `Fn` while the scan's fetch is `FnMut`. Pre-fetching four URLs keeps the
+    // borrowing trivial and has the side benefit that a source that fails costs nothing
+    // extra: its body is simply absent from the map.
+    let mut seeds: Vec<String> = seeds.to_vec();
+    let seed_prefix_len = seeds.len();
+    if options.enumerate && !options.domain.is_empty() {
+        type Parse =
+            fn(&str, &str, &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result<Vec<String>, String>;
+        let sources: [(&str, &str, Parse); 6] = [
+            (
+                "hackertarget",
+                jsscan_enum::sources::hackertarget::DEFAULT_ENDPOINT,
+                jsscan_enum::sources::hackertarget::collect,
+            ),
+            (
+                "wayback",
+                jsscan_enum::sources::wayback::DEFAULT_ENDPOINT,
+                jsscan_enum::sources::wayback::collect,
+            ),
+            (
+                "anubis",
+                jsscan_enum::sources::anubis::DEFAULT_ENDPOINT,
+                jsscan_enum::sources::anubis::collect,
+            ),
+            (
+                "urlscan",
+                jsscan_enum::sources::urlscan::DEFAULT_ENDPOINT,
+                jsscan_enum::sources::urlscan::collect,
+            ),
+            (
+                "ct",
+                jsscan_enum::sources::ct::DEFAULT_ENDPOINT,
+                jsscan_enum::sources::ct::collect,
+            ),
+            (
+                "certspotter",
+                jsscan_enum::sources::certspotter::DEFAULT_ENDPOINT,
+                jsscan_enum::sources::certspotter::collect,
+            ),
+        ];
+
+        let mut bodies: std::collections::HashMap<String, Vec<u8>> =
+            std::collections::HashMap::new();
+        for (_, endpoint, _) in sources {
+            let url = jsscan_enum::sources::build_url(endpoint, &options.domain);
+            if let Ok(page) = fetch(&url, &[]) {
+                if page.status == 200 {
+                    bodies.insert(url.clone(), page.body);
+                }
+            }
+        }
+
+        // GitHub's search needs a bearer token, so its body is prefetched with the
+        // headers and parsed through the same lookup as the unsigned sources. Without a
+        // token there is no request at all — a missing credential is not a failure.
+        let github_entry = if std::env::var("JSSCAN_GITHUB_TOKEN")
+            .map(|token| !token.trim().is_empty())
+            .unwrap_or(false)
+        {
+            let url = jsscan_enum::sources::github::search_url(&options.domain);
+            let headers = jsscan_enum::sources::github::request_headers();
+            if let Ok(page) = fetch(&url, &headers) {
+                if page.status == 200 {
+                    bodies.insert(url.clone(), page.body);
+                }
+            }
+            Some(url)
+        } else {
+            None
+        };
+
+        let lookup = |url: &str| -> Result<Vec<u8>, String> {
+            bodies
+                .get(url)
+                .cloned()
+                .ok_or_else(|| format!("not fetched: {url}"))
+        };
+
+        let mut discovered = 0usize;
+        let mut name_sources: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut source_raw_counts: BTreeMap<String, usize> = BTreeMap::new();
+        if github_entry.is_some() {
+            let signed = |url: &str, _headers: &[(String, String)]| lookup(url);
+            if let Ok(names) = jsscan_enum::sources::github::collect(&options.domain, &signed) {
+                for name in names {
+                    if let Some(record) = jsscan_enum::normalize_subdomain(&name) {
+                        if record.wildcard_parent.is_none() {
+                            name_sources
+                                .entry(record.name.clone())
+                                .or_default()
+                                .insert("github".to_string());
+                            *source_raw_counts.entry("github".to_string()).or_default() += 1;
+                            seeds.push(format!("https://{}/", record.name));
+                            discovered += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for (source, endpoint, parse) in sources {
+            if let Ok(names) = parse(&options.domain, endpoint, &lookup) {
+                for name in names {
+                    if let Some(record) = jsscan_enum::normalize_subdomain(&name) {
+                        if record.wildcard_parent.is_none() {
+                            name_sources
+                                .entry(record.name.clone())
+                                .or_default()
+                                .insert(source.to_string());
+                            *source_raw_counts.entry(source.to_string()).or_default() += 1;
+                            seeds.push(format!("https://{}/", record.name));
+                            discovered += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // The external enumerators run concurrently with each other and are bounded
+        // per tool, so one slow or broken binary cannot hold up the rest. The list
+        // lives on the scan row (the request's options), not on this in-memory job.
+        let scan_row = jsscan_store::read_scan::load_scan_row(store, scan_id)
+            .ok()
+            .flatten();
+        let external_tools = scan_row
+            .as_ref()
+            .map(|scan| scan.options.tools.clone())
+            .unwrap_or_default();
+        let unlimited = scan_row
+            .as_ref()
+            .map(|scan| scan.options.unlimited)
+            .unwrap_or(false);
+        for (source, names) in crate::tools::run_selected(
+            &options.domain,
+            &external_tools,
+            std::time::Duration::from_secs(120),
+        ) {
+            let count = names.len();
+            for name in names {
+                if let Some(record) = jsscan_enum::normalize_subdomain(&name) {
+                    if record.wildcard_parent.is_none() {
+                        name_sources
+                            .entry(record.name.clone())
+                            .or_default()
+                            .insert(source.clone());
+                        *source_raw_counts.entry(source.clone()).or_default() += 1;
+                        seeds.push(format!("https://{}/", record.name));
+                        discovered += 1;
+                    }
+                }
+            }
+            eprintln!("enumeration: {source} contributed {count} name(s)");
+        }
+        // A source that generates names can inflate a run without bound. Only an
+        // authoritative NXDOMAIN drops a candidate; a timeout or an empty answer keeps
+        // it. `unlimited` lifts the pass, as in Go.
+        let mut filter_report = jsscan_enum::fabricate::FilterReport::default();
+        if !name_sources.is_empty() && !unlimited {
+            let names: Vec<jsscan_enum::resolve::Name> = name_sources
+                .iter()
+                .map(|(name, sources)| jsscan_enum::resolve::Name {
+                    name: name.clone(),
+                    sources: sources.iter().cloned().collect(),
+                })
+                .collect();
+            let (kept, report) = jsscan_enum::fabricate::filter_unresolvable(
+                &names,
+                &GuardedResolver,
+                &jsscan_enum::fabricate::FilterOptions::default(),
+            );
+            if report.dropped > 0 {
+                name_sources = kept
+                    .iter()
+                    .map(|name| {
+                        (
+                            name.name.clone(),
+                            name.sources.iter().cloned().collect::<BTreeSet<String>>(),
+                        )
+                    })
+                    .collect();
+                seeds.truncate(seed_prefix_len);
+                for name in &kept {
+                    seeds.push(format!("https://{}/", name.name));
+                }
+                let shapes: Vec<String> = report
+                    .families
+                    .iter()
+                    .take(3)
+                    .map(|family| format!("{} ×{}", family.template, family.size))
+                    .collect();
+                let warning = format!(
+                    "enum: dropped {} name(s) the resolver says do not exist ({} candidate(s) checked, {} unverified); shapes: {}",
+                    report.dropped,
+                    report.candidates,
+                    report.unverified,
+                    shapes.join(", ")
+                );
+                eprintln!("{warning}");
+                let mut existing = store.warnings(scan_id).unwrap_or_default();
+                if !existing.contains(&warning) {
+                    existing.push(warning);
+                    let _ = store.set_warnings(scan_id, Some(&existing));
+                }
+            }
+            filter_report = report;
+        }
+
+        if !name_sources.is_empty() {
+            let rows: Vec<(String, Vec<String>)> = name_sources
+                .iter()
+                .map(|(name, sources)| {
+                    (
+                        name.clone(),
+                        sources.iter().cloned().collect::<Vec<String>>(),
+                    )
+                })
+                .collect();
+            match jsscan_store::merge_names(store, scan_id, &rows) {
+                Ok(count) => eprintln!("enumeration: stored {count} name(s)"),
+                Err(error) => eprintln!("enumerated names not stored: {error}"),
+            }
+        }
+        // Duplicates are the crawl's problem, not the seed list's: the frontier
+        // normalises and dedupes, and doing it twice would hide how many sources agreed.
+        if discovered > 0 {
+            // Resolution is the stage that turns names into hosts. It does not filter
+            // here — a name that does not resolve is still worth crawling on a target
+            // that sits behind a split-horizon resolver — but the counts say what the
+            // list is made of, and `unverified` is deliberately separate from
+            // `unresolved`. Resolve the unique discovered names, not the duplicate seed
+            // list, so the budget is spent once per name.
+            let names: Vec<jsscan_enum::resolve::Name> = name_sources
+                .iter()
+                .map(|(name, sources)| jsscan_enum::resolve::Name {
+                    name: name.clone(),
+                    sources: sources.iter().cloned().collect(),
+                })
+                .collect();
+
+            let report = jsscan_enum::resolve::resolve_names(
+                &names,
+                &GuardedResolver,
+                &jsscan_enum::resolve::ResolveOptions::default(),
+            );
+            eprintln!(
+                "enumeration: {discovered} candidate names; {} resolve, {} do not, {} unverified",
+                report.resolved, report.unresolved, report.unverified
+            );
+
+            let mut source_name_counts: BTreeMap<String, usize> = BTreeMap::new();
+            let mut source_sole_counts: BTreeMap<String, usize> = BTreeMap::new();
+            let mut confirmed = 0usize;
+            let mut sole = 0usize;
+            for sources in name_sources.values() {
+                for source in sources {
+                    *source_name_counts.entry(source.clone()).or_default() += 1;
+                }
+                if sources.len() >= 2 {
+                    confirmed += 1;
+                } else if sources.len() == 1 {
+                    sole += 1;
+                    for source in sources {
+                        *source_sole_counts.entry(source.clone()).or_default() += 1;
+                    }
+                }
+            }
+            let mut summary = json!({
+                "wildcarded": false,
+                "counts": {
+                    "collected": discovered,
+                    "unique": name_sources.len(),
+                    "confirmed": confirmed,
+                    "sole": sole,
+                    "dropped_unresolvable": filter_report.dropped,
+                },
+                "source_counts": source_raw_counts,
+                "source_name_counts": source_name_counts,
+                "source_sole_counts": source_sole_counts,
+                "source_resolves": report.source_resolves,
+                "source_totals": report.source_totals,
+            });
+            if filter_report.candidates > 0 {
+                summary["dropped"] =
+                    serde_json::to_value(&filter_report).unwrap_or(serde_json::Value::Null);
+            }
+            if let Err(error) = jsscan_store::set_enum_summary(store, scan_id, &summary) {
+                eprintln!("enumeration summary not stored: {error}");
+            }
+        }
+    }
+
+    // Enumerators overlap heavily. Dedupe before liveness so the probe budget is spent
+    // once per name and the live stage does not warn about thousands of duplicate seeds.
+    seeds.sort();
+    seeds.dedup();
+
+    // The liveness stage runs before the crawl and writes the host rows: the crawl should
+    // visit names that answer, and a catch-all vhost must be excluded here rather than
+    // crawled and reported as hundreds of live pages.
+    publisher.emit(
+        "probing",
+        50,
+        &format!("live-checking {} hosts", seeds.len()),
+    );
+    let mut live_probes: u64 = 0;
+    let live = {
+        let mut probe = |url: &str| {
+            live_probes += 1;
+            fetch(url, &[])
+        };
+        let progress = |done: usize, total: usize| {
+            let pct: i64 = 50 + (done * 45).checked_div(total).unwrap_or(0) as i64;
+            publisher.emit("probing", pct, &format!("checked {done}/{total} hosts"));
+        };
+        crate::live::stage(
+            store,
+            scan_id,
+            &options.domain,
+            &seeds,
+            resolve,
+            &mut probe,
+            &cancel,
+            Some(&progress),
+            Some(&publisher),
+        )
+        .map_err(|error| error.to_string())?
+    };
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Err(error) = store.set_stopped_stage(scan_id, "probing") {
+            eprintln!("stopped stage not stored: {error}");
+        }
+        if let Err(error) = store.set_status(
+            scan_id,
+            Status::Stopped,
+            "stopped — partial live results kept",
+        ) {
+            eprintln!("scan status not stored: {error}");
+        }
+        publisher.stopped("stopped — partial live results kept");
+        return Ok(ScanReport {
+            scan_id: scan_id.to_string(),
+            ..Default::default()
+        });
+    }
+    publisher.emit(
+        "probing",
+        95,
+        &format!(
+            "alive={} dead={} no_http={}",
+            live.counts.get("alive").copied().unwrap_or(0),
+            live.counts.get("dead").copied().unwrap_or(0),
+            live.counts.get("no_http").copied().unwrap_or(0)
+        ),
+    );
+    let crawl_seeds: Vec<String> = if live.alive.is_empty() {
+        seeds.to_vec()
+    } else {
+        live.alive
+            .iter()
+            .map(|host| format!("https://{host}/"))
+            .collect()
+    };
+
+    let mut frontier = Frontier::new();
+    for seed in &crawl_seeds {
+        frontier.push(seed_item(seed)?);
+    }
+
+    let mut secrets = 0usize;
+    let mut urls = 0usize;
+    let mut route_rows = 0usize;
+    let mut param_rows = 0usize;
+    let mut finding_rows = 0usize;
+    let mut probe_requests = 0usize;
+    let mut source_names = 0usize;
+    // Header findings are per host; the map is shared across the crawl.
+    let mut signal_seen: std::collections::HashMap<String, ()> = std::collections::HashMap::new();
+    // Root responses feed the config-probe fingerprint; the crawl discards bodies, so
+    // this map is the only place the root's headers survive.
+    let mut root_fingerprints = config_stage::RootFingerprints::default();
+    // The module graph, joined after the crawl: an import can name a file the crawl has
+    // not fetched yet, so resolution waits until every module is in hand.
+    let mut module_exports: std::collections::HashMap<
+        String,
+        Vec<jsscan_crawl::module_binding::ModuleExport>,
+    > = std::collections::HashMap::new();
+    let mut module_imports: std::collections::HashMap<
+        String,
+        Vec<jsscan_crawl::module_binding::ModuleImport>,
+    > = std::collections::HashMap::new();
+    // The crawl's own host set: an absolute URL naming another host is a URL the
+    // application mentions, not one of its routes.
+    let scope_hosts: Vec<String> = seeds
+        .iter()
+        .filter_map(|seed| url::Url::parse(seed).ok())
+        .filter_map(|parsed| parsed.host_str().map(|host| host.to_string()))
+        .collect();
+    // Maps are fetched after the crawl rather than inside it: the loop owns `fetch` for
+    // its whole run, and a map is a second request that should not be able to change
+    // what the crawl visits.
+    let mut map_urls: Vec<String> = Vec::new();
+    // Lazy chunks named by the bundles, fetched after the crawl.
+    let mut chunk_urls: Vec<String> = Vec::new();
+    // Cross-host scripts discovery drops; the opt-in pass fetches a bounded set after
+    // the crawl has drained.
+    let external_candidates: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+    // JavaScript that names or answers like a GraphQL endpoint. The probe runs after
+    // the crawl, and only when the scan opted into active confirmation.
+    let graphql_urls: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+    // `JSSCAN_TIMING=1` prints where a real crawl spends its time. A standalone timing
+    // harness measures a fetch in isolation; only the crawl knows about the pages that
+    // are slow because of their size, their host, or their timeout.
+    let timing = std::env::var("JSSCAN_TIMING").is_ok();
+    let samples: std::cell::RefCell<Vec<Sample>> = std::cell::RefCell::new(Vec::new());
+    let crawl_identity = Arc::clone(&identity);
+    let outcome = jsscan_crawl::engine::run_with(
+        &mut frontier,
+        &BodyBudget::new(),
+        // What is left after the robots fetches: the cap counts every request the
+        // scanner makes, not just pages.
+        &Cap::new(
+            options
+                .max_requests
+                .saturating_sub(robots_requests + live_probes)
+                .max(1),
+        ),
+        &cancel,
+        &mut {
+            // The identity is read per request: a token refresh may replace the bearer
+            // mid-crawl, and the next page must carry the new one.
+            let mut timed = timed_fetch(&mut fetch, timing, &samples);
+            let identity = Arc::clone(&crawl_identity);
+            move |url: &str| {
+                let headers = identity
+                    .lock()
+                    .map(|headers| headers.clone())
+                    .unwrap_or_default();
+                timed(url, &headers)
+            }
+        },
+        |url, fetched| {
+            let rules = rules_for(&rules_by_host, url);
+            for candidate in jsscan_crawl::external::candidates(url, fetched) {
+                external_candidates.borrow_mut().push(candidate);
+            }
+            jsscan_crawl::discover(url, fetched, rules, 0)
+        },
+        |url, fetched| {
+            // Every page is scanned as it is fetched: the loop is the only holder of
+            // the body, so this is the one place a finding can be made — and the only
+            // place the response headers still exist, which is why the URL row is
+            // written here rather than from the visits afterwards.
+            root_fingerprints.observe(url, fetched);
+            urls += store_url(store, scan_id, url, fetched);
+            if jsscan_crawl::wasm::is_wasm_body(&fetched.body) {
+                let wasm = wasm_stage::scan(store, scan_id, url, &fetched.body);
+                secrets += wasm.secrets;
+                route_rows += wasm.routes;
+            } else {
+                secrets += scan_and_store(store, scan_id, url, &fetched.body);
+            }
+            // Passive: no extra request is issued, so this runs for every response.
+            finding_rows += crate::signals_stage::store_signals(
+                store,
+                scan_id,
+                url,
+                &fetched.headers,
+                &fetched.body,
+                &mut signal_seen,
+            );
+
+            let javascript = url.ends_with(".js")
+                || fetched
+                    .header("content-type")
+                    .unwrap_or("")
+                    .contains("javascript");
+            if javascript {
+                let body = String::from_utf8_lossy(&fetched.body);
+                if jsscan_crawl::is_graphql_endpoint(url)
+                    || jsscan_crawl::is_graphql_response(
+                        &body,
+                        fetched.header("content-type").unwrap_or(""),
+                    )
+                {
+                    graphql_urls.borrow_mut().push(url.to_string());
+                }
+                let map =
+                    jsscan_crawl::sourcemap::extract_source_map_url(&fetched.headers, &body, url);
+                if !map.is_empty() {
+                    map_urls.push(map);
+                }
+                // Routes the application names in its own code, stored unverified: the
+                // server confirms them, the bundle only declares them.
+                if let Some(host) = url::Url::parse(url)
+                    .ok()
+                    .and_then(|parsed| parsed.host_str().map(|host| host.to_string()))
+                {
+                    for chunk in crate::chunk_stage::collect_chunks(&body, url, &host) {
+                        chunk_urls.push(chunk);
+                    }
+                }
+                route_rows += crate::routes::store_routes(store, scan_id, url, &body, &scope_hosts);
+                param_rows += crate::params::store_params(store, scan_id, url, &body);
+                let (exports, imports) =
+                    jsscan_crawl::module_binding::extract(fetched.body.as_slice());
+                if !exports.is_empty() || !imports.is_empty() {
+                    module_exports.insert(url.to_string(), exports);
+                    module_imports.insert(url.to_string(), imports);
+                }
+            } else {
+                // Inline <script> blocks on a page are code the browser runs, and often
+                // hold the app's own API calls. The body is scanned as text for secrets
+                // already; this reads the scripts for routes, parameters and modules,
+                // attributed to the page that served them.
+                let is_html = fetched
+                    .header("content-type")
+                    .unwrap_or("")
+                    .contains("html");
+                if is_html {
+                    let body = String::from_utf8_lossy(&fetched.body);
+                    for script in jsscan_crawl::html::extract_inline_scripts(&body)
+                        .into_iter()
+                        .take(50)
+                    {
+                        route_rows +=
+                            crate::routes::store_routes(store, scan_id, url, &script, &scope_hosts);
+                        param_rows += crate::params::store_params(store, scan_id, url, &script);
+                        let (exports, imports) =
+                            jsscan_crawl::module_binding::extract(script.as_bytes());
+                        if !exports.is_empty() || !imports.is_empty() {
+                            module_exports.insert(url.to_string(), exports);
+                            module_imports.insert(url.to_string(), imports);
+                        }
+                    }
+                }
+            }
+        },
+    );
+
+    if timing {
+        report_timing(&samples.borrow());
+    }
+
+    // Evidence: what the target says about itself. Specs are probed after the crawl,
+    // so a probe cannot change what the crawl visited, and only for the seed's own
+    // origin — a spec belongs to the host that serves it.
+    let mut evidence_rows = 0usize;
+    if let Some(seed) = seeds.first() {
+        if let Ok(parsed) = url::Url::parse(seed) {
+            let base = format!(
+                "{}://{}",
+                parsed.scheme(),
+                parsed.host_str().unwrap_or_default()
+            );
+            let host = parsed.host_str().unwrap_or_default().to_string();
+
+            // Pre-fetch the probe paths, then hand the collector a pure lookup: its
+            // adapter must be `Fn`, while the scan's fetch is `FnMut`.
+            let mut bodies: std::collections::HashMap<String, (u16, Vec<u8>)> =
+                std::collections::HashMap::new();
+            for probe in jsscan_evidence::SPEC_PATHS {
+                let url = format!("{base}{probe}");
+                if let Ok(page) = fetch(&url, &[]) {
+                    bodies.insert(url, (page.status, page.body));
+                }
+            }
+            let mut adapter = |url: &str| -> Option<(u16, Vec<u8>)> { bodies.get(url).cloned() };
+            let collected = jsscan_evidence::collect_openapi(&base, &host, &mut adapter);
+
+            if !collected.rows.is_empty() {
+                let fetched_at = jsscan_core::timeutil::now_rfc3339_nano();
+                let rows: Vec<jsscan_store::write::EvidenceRow> = collected
+                    .rows
+                    .iter()
+                    .map(|row| jsscan_store::write::EvidenceRow {
+                        source: row.source.clone(),
+                        host: row.host.clone(),
+                        kind: row.kind.clone(),
+                        url: row.url.clone(),
+                        path: row.path.clone(),
+                        method: row.method.clone(),
+                        status_code: row.status_code as i64,
+                        title: row.title.clone(),
+                        detail: row.detail.clone(),
+                        note: row.note.clone(),
+                        fetched_at: fetched_at.clone(),
+                    })
+                    .collect();
+                evidence_rows = rows.len();
+                if let Err(error) = jsscan_store::write::insert_evidence(store, scan_id, &rows) {
+                    eprintln!("evidence rows not stored: {error}");
+                }
+            }
+        }
+    }
+
+    // Embedded originals. A map that carries `sourcesContent` hands over code that is
+    // not in the bundle at all, and the finding must cite the original file — the map
+    // URL is where we read it, not where it came from.
+    for map_url in map_urls.iter().take(50) {
+        let Ok(response) = fetch(map_url, &[]) else {
+            continue;
+        };
+        let Some(payload) = jsscan_crawl::sourcemap::parse_payload(&response.body) else {
+            continue;
+        };
+        // The original identifiers: a minified bundle calls everything a/b/c, and these
+        // are the names the source used.
+        if !payload.names.is_empty() {
+            let host = url::Url::parse(map_url)
+                .ok()
+                .and_then(|parsed| parsed.host_str().map(|host| host.to_string()))
+                .unwrap_or_default();
+            let names = jsscan_crawl::cap_source_names(&payload.names);
+            if let Err(error) =
+                jsscan_store::insert_source_names(store, scan_id, &host, map_url, &names)
+            {
+                eprintln!("source names not stored: {error}");
+            }
+            source_names = names.len();
+        }
+        for (index, name) in payload.sources.iter().enumerate() {
+            if let Some(content) = payload.content(index) {
+                // Embedded: no request needed, and the finding cites the original.
+                let original = jsscan_crawl::original_source_url(map_url, name);
+                secrets += scan_and_store(store, scan_id, &original, content.as_bytes());
+                route_rows +=
+                    crate::routes::store_routes(store, scan_id, &original, content, &scope_hosts);
+                param_rows += crate::params::store_params(store, scan_id, &original, content);
+                let (exports, imports) = jsscan_crawl::module_binding::extract(content.as_bytes());
+                if !exports.is_empty() || !imports.is_empty() {
+                    module_exports.insert(original.clone(), exports);
+                    module_imports.insert(original.clone(), imports);
+                }
+                continue;
+            }
+
+            // Not embedded. **Divergence from Go:** the Go crawl *enqueues* these as
+            // crawl items with source "original-source", so they can also yield further
+            // links; this fetches and scans them once, after the crawl. Same URLs, same
+            // scope checks, fewer follow-on edges — recorded, not hidden.
+            let reachable = jsscan_crawl::reachable_source_url(map_url, name);
+            if reachable.is_empty() || reachable == *map_url {
+                continue;
+            }
+            // Scope is checked here as well as inside `reachable_source_url`. The
+            // duplication is deliberate: this is the last gate before a request leaves,
+            // and "checked somewhere upstream" is how scope bugs happen.
+            if !same_host(map_url, &reachable) {
+                continue;
+            }
+            if !allowed_by_robots(&reachable, rules_for(&rules_by_host, &reachable)) {
+                continue;
+            }
+            let Ok(source) = fetch(&reachable, &[]) else {
+                continue;
+            };
+            if source.status == 200 {
+                secrets += scan_and_store(store, scan_id, &reachable, &source.body);
+                let text = String::from_utf8_lossy(&source.body).to_string();
+                route_rows +=
+                    crate::routes::store_routes(store, scan_id, &reachable, &text, &scope_hosts);
+                param_rows += crate::params::store_params(store, scan_id, &reachable, &text);
+                let (exports, imports) = jsscan_crawl::module_binding::extract(&source.body);
+                if !exports.is_empty() || !imports.is_empty() {
+                    module_exports.insert(reachable.clone(), exports);
+                    module_imports.insert(reachable.clone(), imports);
+                }
+            }
+        }
+    }
+
+    // Auth-diff: replay the scan's verified routes, once per identity. The crawl itself
+    // went out anonymously, so this is the first time a credential is used — which is
+    // exactly what makes the comparison mean something.
+    //
+    // The targets come from the store, not from this run's visits: a rescan skips pages it
+    // has already crawled, and the comparison should still cover them. Scoring happens
+    // before the cap, so an /admin route is never dropped in favour of a route that merely
+    // happened to be visited first.
+    let mut authdiff_rows = 0usize;
+    let auth_headers_now = identity
+        .lock()
+        .map(|headers| headers.clone())
+        .unwrap_or_default();
+    if !auth_headers_now.is_empty() && !outcome.visits.is_empty() {
+        let mut routes: Vec<jsscan_crawl::authdiff::Route> =
+            jsscan_store::load_urls(store, scan_id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|row| !row.out_of_scope && !row.url.ends_with("/robots.txt"))
+                .map(|row| jsscan_crawl::authdiff::Route {
+                    host: row.host,
+                    url: row.url,
+                    method: row.method,
+                    status_code: row.status_code,
+                    unverified: row.unverified,
+                })
+                .collect();
+        if routes.is_empty() {
+            // Nothing stored yet (the store write is batched): compare this run's pages so
+            // a first-ever scan is not silent just because its rows have not landed.
+            routes = outcome
+                .visits
+                .iter()
+                .filter(|visit| !visit.url.ends_with("/robots.txt"))
+                .map(|visit| jsscan_crawl::authdiff::Route {
+                    host: url::Url::parse(&visit.url)
+                        .ok()
+                        .and_then(|parsed| parsed.host_str().map(str::to_string))
+                        .unwrap_or_default(),
+                    url: visit.url.clone(),
+                    method: "GET".to_string(),
+                    status_code: 200,
+                    unverified: false,
+                })
+                .collect();
+        }
+
+        let unlimited = jsscan_store::read_scan::load_scan_row(store, scan_id)
+            .ok()
+            .flatten()
+            .map(|scan| scan.options.unlimited)
+            .unwrap_or(false);
+        let (targets, _replayable) = jsscan_crawl::authdiff::prioritise(
+            &routes,
+            jsscan_crawl::authdiff::auth_diff_limit(unlimited),
+        );
+
+        // The requester is the scan's own fetch, live: the confirmation step asks for a
+        // URL the sweep only learns after the create, so a pre-fetched lookup cannot serve
+        // it. The injected fetch is GET-only, which is why a write route's replay returns
+        // `None` rather than a body it never sent — recorded as a limitation, not hidden.
+        let mut requester =
+            |request: &jsscan_crawl::authdiff::ReplayRequest<'_>| -> jsscan_crawl::authdiff::Response {
+                if !request.method.eq_ignore_ascii_case("GET") {
+                    return None;
+                }
+                match fetch(request.url, request.headers) {
+                    Ok(page) => Some((
+                        page.status,
+                        page.header("content-type").unwrap_or("").to_string(),
+                        page.body,
+                    )),
+                    Err(_) => None,
+                }
+            };
+
+        authdiff_rows = replay_auth(
+            store,
+            scan_id,
+            &targets,
+            &auth_headers_now,
+            &options.second_headers,
+            &mut requester,
+        );
+    }
+
+    // A stop request is honoured at a stage boundary: the crawl loop notices its token,
+    // the partial data is already persisted, and the scan ends as stopped rather than
+    // failed. "Stopped with partial data" and "no page could be fetched" are different
+    // outcomes and must not share a status.
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Err(error) = jsscan_store::save_crawl_summary(store, scan_id, "mild") {
+            eprintln!("crawl summary not stored: {error}");
+        }
+        if let Err(error) = store.set_stopped_stage(scan_id, "crawling") {
+            eprintln!("stopped stage not stored: {error}");
+        }
+        if let Err(error) =
+            store.set_status(scan_id, Status::Stopped, "stopped — partial crawl kept")
+        {
+            eprintln!("scan status not stored: {error}");
+        }
+        publisher.stopped("stopped — partial crawl kept");
+        return Ok(ScanReport {
+            scan_id: scan_id.to_string(),
+            ..Default::default()
+        });
+    }
+
+    // A scan that fetched nothing has not established that there is nothing to find.
+    // Reporting it as done is the worst outcome available: it looks like good news.
+    if outcome.visits.is_empty() {
+        if let Some((url, message)) = outcome.errors.first() {
+            let detail = format!("no page could be fetched ({url}: {message})");
+            if let Err(error) = store.set_status(scan_id, Status::Error, &detail) {
+                eprintln!("scan status not stored: {error}");
+            }
+            // The terminal frame is the queue's to publish: it is the layer that knows
+            // whether this run was one of its jobs, and a second terminal frame would
+            // close a subscriber that is about to be told the same thing again.
+            return Err(detail);
+        }
+    }
+
+    // The lazy chunks the bundles named. One level only: a chunk is fetched and analysed,
+    // not followed further — a recorded divergence from Go, which enqueues them into the
+    // crawl itself.
+    let chunk_requests = if !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        let fetched_chunks = chunk_stage::run(store, scan_id, &chunk_urls, |url| fetch(url, &[]));
+        urls += fetched_chunks.urls;
+        secrets += fetched_chunks.secrets;
+        finding_rows += fetched_chunks.findings;
+        route_rows += fetched_chunks.routes;
+        param_rows += fetched_chunks.params;
+        fetched_chunks.requested
+    } else {
+        0
+    };
+
+    // The archived bundles, only when the scan opted in: the archive kept code the site
+    // removed, and a removed bundle is where a stale key still lives.
+    let archived_bundles = if options.archived_bundles
+        && !cancel.load(std::sync::atomic::Ordering::Relaxed)
+        && !options.domain.is_empty()
+    {
+        let mut get = |url: &str, headers: &[(String, String)]| -> Result<(u16, Vec<u8>), String> {
+            match fetch(url, headers) {
+                Ok(fetched) => Ok((fetched.status, fetched.body)),
+                Err(error) => Err(error.to_string()),
+            }
+        };
+        let run = archive_stage::run(store, scan_id, &options.domain, &mut get);
+        urls += run.urls;
+        secrets += run.secrets;
+        finding_rows += run.findings;
+        route_rows += run.routes;
+        param_rows += run.params;
+        for warning in &run.warnings {
+            eprintln!("archive: {warning}");
+        }
+        run.bundles
+    } else {
+        0
+    };
+
+    // The config-path probe runs after the crawl: nothing links to these files, so the
+    // crawl cannot reach them, and the responses are analysed exactly like a fetched page.
+    // Only a 200 is recorded — a 404 on `/.env` is not a finding.
+    if !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut probe_hosts: Vec<String> = Vec::new();
+        for visit in &outcome.visits {
+            if let Some(host) = url::Url::parse(&visit.url)
+                .ok()
+                .and_then(|parsed| parsed.host_str().map(|host| host.to_string()))
+            {
+                if !probe_hosts.contains(&host) {
+                    probe_hosts.push(host);
+                }
+            }
+        }
+        let probed = config_stage::run(store, scan_id, &probe_hosts, &root_fingerprints, |url| {
+            fetch(url, &[])
+        });
+        urls += probed.urls;
+        secrets += probed.secrets;
+        finding_rows += probed.findings;
+        route_rows += probed.routes;
+        param_rows += probed.params;
+        probe_requests = probed.requested;
+    }
+
+    // GraphQL: fingerprint first, introspect only a confirmed endpoint. The probe is
+    // active, so it runs only when the scan asked for active confirmation; the identity
+    // headers ride every request, so a credentialed endpoint answers.
+    let confirm_signals = jsscan_store::read_scan::load_scan_row(store, scan_id)
+        .ok()
+        .flatten()
+        .map(|scan| scan.options.confirm_signals)
+        .unwrap_or(false);
+    if confirm_signals && !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        let endpoints = graphql_urls.borrow().clone();
+        if !endpoints.is_empty() {
+            let identity_now = identity
+                .lock()
+                .map(|headers| headers.clone())
+                .unwrap_or_default();
+            let report = crate::graphql_stage::run(
+                store,
+                scan_id,
+                &endpoints,
+                &identity_now,
+                |method, url, headers, body| {
+                    post(method, url, headers, body)
+                        .map(|fetched| (fetched.status, fetched.body))
+                        .map_err(|error| error.to_string())
+                },
+            );
+            param_rows += report.params;
+            finding_rows += report.findings;
+            if !report.warnings.is_empty() {
+                let mut warnings = store.warnings(scan_id).unwrap_or_default();
+                warnings.extend(report.warnings);
+                let _ = store.set_warnings(scan_id, Some(&warnings));
+            }
+        }
+    }
+
+    // The cross-host scripts discovery recorded but never fetched. Off by default: another
+    // origin's assets are a wider blast radius than the target. The pass is bounded and,
+    // with an allow-list, only the hosts the operator named are requested. When the option
+    // is off the candidates are still recorded, so the URL list says what was seen.
+    let external_options = jsscan_store::read_scan::load_scan_row(store, scan_id)
+        .ok()
+        .flatten()
+        .map(|scan| scan.options)
+        .unwrap_or_default();
+    let external_targets = jsscan_crawl::external::select(
+        &external_candidates.borrow(),
+        &external_options.allowed_external_hosts,
+        external_options.unlimited,
+    );
+    if external_options.fetch_external_scripts && !cancel.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        for url in &external_targets {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            let Ok(page) = fetch(url, &[]) else {
+                continue;
+            };
+            if !jsscan_crawl::normalize::is_text_content(page.header("content-type").unwrap_or(""))
+            {
+                continue;
+            }
+            urls += store_url_as(store, scan_id, url, &page, "external-script", "js");
+            secrets += scan_and_store(store, scan_id, url, &page.body);
+            let body = String::from_utf8_lossy(&page.body);
+            route_rows += crate::routes::store_routes(store, scan_id, url, &body, &scope_hosts);
+            param_rows += crate::params::store_params(store, scan_id, url, &body);
+        }
+    } else if !external_targets.is_empty() {
+        for url in &external_targets {
+            urls += store_candidate_url(store, scan_id, url);
+        }
+    }
+
+    // The post-crawl vulnerability pass runs over the scan's whole stored URL set, not just
+    // this run's crawl output: a rescan skips pages it already has, and the scan can still
+    // hold thousands of URLs worth testing. Off unless the process enabled it.
+    // A scan can opt out of the vulnerability pass without losing its crawl.
+    let skip_nuclei = jsscan_store::read_scan::load_scan_row(store, scan_id)
+        .ok()
+        .flatten()
+        .map(|scan| scan.options.skip_nuclei)
+        .unwrap_or(false);
+    let nuclei_rows = if nuclei_stage_enabled() && !skip_nuclei {
+        nuclei::run_nuclei_pass(store, scan_id)
+    } else {
+        0
+    };
+
+    if let Err(error) = jsscan_store::save_crawl_summary(store, scan_id, "mild") {
+        eprintln!("crawl summary not stored: {error}");
+    }
+
+    let mut report = ScanReport {
+        scan_id: scan_id.to_string(),
+        ..Default::default()
+    };
+    report.pages = outcome.visits.len();
+    report.secrets = secrets;
+    report.evidence = evidence_rows;
+    report.authdiff = authdiff_rows;
+    report.urls = urls;
+    report.routes = route_rows;
+    report.params = param_rows;
+    report.findings = finding_rows;
+    report.probes = probe_requests;
+    report.source_names = source_names;
+    report.chunks = chunk_requests;
+    report.archived = archived_bundles;
+
+    // The one-hop export→import bindings the crawl resolved. They are facts the modules
+    // stated, so they persist even when the run stopped early and the crawl is partial.
+    let bindings = jsscan_crawl::module_binding::resolve(&module_exports, &module_imports);
+    if !bindings.is_empty() {
+        let rows: Vec<jsscan_store::ModuleExportRow> = bindings
+            .iter()
+            .map(|binding| jsscan_store::ModuleExportRow {
+                host: url::Url::parse(&binding.source_url)
+                    .ok()
+                    .and_then(|parsed| parsed.host_str().map(|host| host.to_string()))
+                    .unwrap_or_default(),
+                source_url: binding.source_url.clone(),
+                module_id: binding.module_id.clone(),
+                exported_symbol: binding.exported_symbol.clone(),
+                ref_url: binding.ref_url.clone(),
+            })
+            .collect();
+        if let Err(error) = jsscan_store::insert_module_exports(store, scan_id, &rows) {
+            eprintln!("module bindings not stored: {error}");
+        } else {
+            report.module_bindings = rows.len();
+        }
+    }
+    report.nuclei = nuclei_rows;
+
+    // Bodies are re-fetched? No: the loop discards them after extracting links, so the
+    // scan runs over the visits' hashes only until the engine keeps the body. See the
+    // debt note in docs/RUST_PORT.md — this is a real gap, not an omission in prose.
+    let writer = jsscan_store::BatchWriter::new(store.clone(), scan_id, 0, Duration::ZERO);
+
+    writer.flush().map_err(|error| error.to_string())?;
+
+    // Opt-in active verification runs after the writes are flushed and before the
+    // terminal status, so the dashboard paints the final state in one frame. The switch
+    // lives in the scan row, which is where the toggle writes it — see
+    // `verify::verify_if_requested` for why it is not read from `options`.
+    match verify::verify_if_requested(
+        store,
+        scan_id,
+        &mut jsscan_crawl::probe::Prober::new(),
+        &mut verify::GuardDialer,
+    ) {
+        Ok(checked) => report.verified = checked,
+        // A failed probe pass is logged, not fatal: the scan's findings are already
+        // stored, and "verification could not run" must not hide them.
+        Err(error) => eprintln!("verify secrets {scan_id}: {error}"),
+    }
+
+    publisher.emit(
+        "crawling",
+        95,
+        &format!(
+            "urls={} js={} pages={} secrets={}",
+            report.urls, report.pages, report.pages, report.secrets
+        ),
+    );
+
+    store
+        .set_status(scan_id, Status::Done, "")
+        .map_err(|error| error.to_string())?;
+    publisher.done("");
+    Ok(report)
+}

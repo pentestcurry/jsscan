@@ -1,0 +1,377 @@
+//! The crawl's persistence and replay helpers, split out of `lib.rs`.
+
+use super::*;
+
+/// One fetch, as the timing report sees it.
+#[derive(Debug, Clone)]
+pub(crate) struct Sample {
+    pub url: String,
+    pub duration: std::time::Duration,
+    pub size: usize,
+    pub ok: bool,
+    /// True when this request reused a pooled connection. A slow *reuse* means the
+    /// pool is churning; a slow *open* is just a cold connection.
+    pub reused: bool,
+}
+
+/// Wrap a fetch so each call's duration and size are recorded when timing is on.
+pub(crate) fn timed_fetch<'a, F>(
+    fetch: &'a mut F,
+    timing: bool,
+    samples: &'a std::cell::RefCell<Vec<Sample>>,
+) -> impl FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched> + 'a
+where
+    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched> + Send,
+{
+    move |url: &str, headers: &[(String, String)]| {
+        let start = std::time::Instant::now();
+        let result = fetch(url, headers);
+        if timing {
+            let elapsed = start.elapsed();
+            samples.borrow_mut().push(Sample {
+                url: url.to_string(),
+                duration: elapsed,
+                size: result.as_ref().map(|page| page.body.len()).unwrap_or(0),
+                ok: result.is_ok(),
+                reused: jsscan_crawl::session::last_was_reuse(),
+            });
+        }
+        result
+    }
+}
+
+/// Print the distribution: mean, p50, p95, and the slowest five.
+pub(crate) fn report_timing(samples: &[Sample]) {
+    if samples.is_empty() {
+        eprintln!("timing: no fetches");
+        return;
+    }
+
+    let mut durations: Vec<std::time::Duration> =
+        samples.iter().map(|sample| sample.duration).collect();
+    durations.sort();
+
+    let total: std::time::Duration = durations.iter().sum();
+    let mean = total / durations.len() as u32;
+    let p50 = durations[durations.len() / 2];
+    let p95 = durations[(durations.len() * 95 / 100).min(durations.len() - 1)];
+    let failures = samples.iter().filter(|sample| !sample.ok).count();
+    let bytes: usize = samples.iter().map(|sample| sample.size).sum();
+    let reuses = samples.iter().filter(|sample| sample.reused).count();
+
+    eprintln!(
+        "timing: {} fetches ({reuses} reused), {} failures, {:.1} MiB, mean {:?}, p50 {:?}, p95 {:?}, max {:?}",
+        samples.len(),
+        failures,
+        bytes as f64 / (1024.0 * 1024.0),
+        mean,
+        p50,
+        p95,
+        durations[durations.len() - 1]
+    );
+
+    let mut slowest: Vec<&Sample> = samples.iter().collect();
+    slowest.sort_by_key(|sample| std::cmp::Reverse(sample.duration));
+    for sample in slowest.iter().take(5) {
+        eprintln!(
+            "  {:>9.1?}  {:>8} bytes  ok={}  {}  {}",
+            sample.duration,
+            sample.size,
+            sample.ok,
+            if sample.reused { "reuse" } else { "open " },
+            sample.url
+        );
+    }
+}
+
+/// The policy for a URL's host, or an empty one.
+pub(crate) fn rules_for<'a>(
+    rules_by_host: &'a std::collections::HashMap<String, Vec<jsscan_crawl::robots::Rule>>,
+    url: &str,
+) -> &'a [jsscan_crawl::robots::Rule] {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(|host| host.to_string()))
+        .and_then(|host| rules_by_host.get(&host))
+        .map(|rules| rules.as_slice())
+        .unwrap_or(&[])
+}
+
+/// Does the policy allow this URL's path?
+pub(crate) fn allowed_by_robots(url: &str, rules: &[jsscan_crawl::robots::Rule]) -> bool {
+    match url::Url::parse(url) {
+        Ok(parsed) => jsscan_crawl::robots::allowed(parsed.path(), rules),
+        // An unparseable URL is never requested, so the answer is immaterial.
+        Err(_) => false,
+    }
+}
+
+/// Do two URLs share a host?
+pub(crate) fn same_host(left: &str, right: &str) -> bool {
+    match (url::Url::parse(left), url::Url::parse(right)) {
+        (Ok(left), Ok(right)) => left.host_str() == right.host_str(),
+        _ => false,
+    }
+}
+
+pub(crate) fn seed_item(seed: &str) -> anyhow_like::Result<FrontierItem> {
+    let url = url::Url::parse(seed).map_err(|error| error.to_string())?;
+    Ok(FrontierItem {
+        url: url.to_string(),
+        host: url.host_str().unwrap_or_default().to_string(),
+        scheme: url.scheme().to_string(),
+        source: "seed".to_string(),
+        depth: 0,
+        priority: 20,
+    })
+}
+
+/// Replay verified routes as two identities and store the verdicts.
+///
+/// The requester is injected, so this stage does not care how a request is made. Two rules
+/// kept from the classifier's design: an empty primary identity produces nothing
+/// (anonymous-vs-anonymous would flag the whole site), and a URL whose replays fail
+/// produces nothing ("could not ask" is not "exposed").
+///
+/// A `potential_bac` is confirmed here by mutating its identifier, and the create/read
+/// sweep runs after the pair loop. Both need the requester to answer requests the stage
+/// only learns at runtime, which is why the caller must pass a live one rather than a
+/// pre-fetched lookup.
+pub fn replay_auth(
+    store: &Store,
+    scan_id: &str,
+    targets: &[jsscan_crawl::authdiff::Route],
+    auth_headers: &[(String, String)],
+    second_headers: &[(String, String)],
+    request: &mut jsscan_crawl::authdiff::Requester<'_>,
+) -> usize {
+    use jsscan_crawl::authdiff::{
+        compare_with_confirmation, create_read_sweep, Replay, SweepContext, SECONDARY_IDENTITY,
+        UNAUTHENTICATED,
+    };
+
+    if auth_headers.is_empty() || targets.is_empty() {
+        return 0;
+    }
+
+    let second_identity = if second_headers.is_empty() {
+        UNAUTHENTICATED
+    } else {
+        SECONDARY_IDENTITY
+    };
+    let observed = jsscan_crawl::observed::ObservedValues::collect(
+        targets.iter().map(|route| route.url.as_str()),
+    );
+
+    let mut rows = Vec::new();
+    for route in targets {
+        let method = normalize_method(&route.method);
+        let replay = Replay {
+            url: route.url.clone(),
+            method,
+            ..Replay::default()
+        };
+
+        let Some(row) = compare_with_confirmation(
+            &replay,
+            auth_headers,
+            second_headers,
+            second_identity,
+            &observed,
+            request,
+        ) else {
+            // No pair is not a finding; "could not ask" is deliberately not a row.
+            continue;
+        };
+        if row.verdict.is_empty() {
+            continue;
+        }
+        rows.push(authdiff_row(&row, &route.host));
+    }
+
+    // The object-shaped check: create as A, read as B. Without a recorded body-shape
+    // inventory the sweep sends `{}`, which is what Go does for an unknown shape; a
+    // multipart route is skipped because its boundary cannot be invented.
+    let shapes = std::collections::BTreeMap::new();
+    let types = std::collections::BTreeMap::new();
+    let context = SweepContext {
+        auth_headers,
+        second_headers,
+        second_identity,
+        observed: &observed,
+        body_shapes: &shapes,
+        body_types: &types,
+    };
+    let (sweep_rows, _stats) = create_read_sweep(targets, &context, request);
+    for row in &sweep_rows {
+        let fallback = targets
+            .iter()
+            .find(|route| route.url == row.url)
+            .map(|route| route.host.as_str())
+            .unwrap_or_default();
+        rows.push(authdiff_row(row, fallback));
+    }
+
+    if rows.is_empty() {
+        return 0;
+    }
+    if let Err(error) = jsscan_store::write::insert_authdiff(store, scan_id, &rows) {
+        eprintln!("authdiff rows not stored: {error}");
+    }
+    rows.len()
+}
+
+fn normalize_method(method: &str) -> String {
+    let trimmed = method.trim();
+    if trimmed.is_empty() || trimmed == "?" {
+        "GET".to_string()
+    } else {
+        trimmed.to_uppercase()
+    }
+}
+
+fn authdiff_row(
+    row: &jsscan_crawl::authdiff::DiffRow,
+    fallback_host: &str,
+) -> jsscan_store::write::AuthDiffRow {
+    jsscan_store::write::AuthDiffRow {
+        host: if row.host.is_empty() {
+            fallback_host.to_string()
+        } else {
+            row.host.clone()
+        },
+        url: row.url.clone(),
+        method: row.method.clone(),
+        auth_status: row.auth_status as i64,
+        unauth_status: row.unauth_status as i64,
+        verdict: row.verdict.to_string(),
+        note: row.note.clone(),
+        second_id: row.second_id.clone(),
+    }
+}
+
+/// Record one visited URL. The row is what the dashboard lists, so a crawl that does
+/// not write it is a scan with no pages as far as every reader is concerned.
+pub fn store_url(store: &Store, scan_id: &str, url: &str, fetched: &Fetched) -> usize {
+    store_url_as(store, scan_id, url, fetched, "crawl", "page")
+}
+
+/// Record one fetched URL with an explicit source and kind.
+pub fn store_url_as(
+    store: &Store,
+    scan_id: &str,
+    url: &str,
+    fetched: &Fetched,
+    source: &str,
+    kind: &str,
+) -> usize {
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(|host| host.to_string()))
+        .unwrap_or_default();
+
+    let Ok(row) = serde_json::from_value::<jsscan_core::model::UrlRow>(json!({
+        "host": host,
+        "url": url,
+        "status_code": fetched.status,
+        "content_type": fetched.header("content-type").unwrap_or(""),
+        "kind": kind,
+        "source": source,
+    })) else {
+        return 0;
+    };
+
+    let writer = jsscan_store::BatchWriter::new(store.clone(), scan_id, 0, Duration::ZERO);
+    if let Err(error) = writer.add_url(row) {
+        eprintln!("page row not queued: {error}");
+        return 0;
+    }
+    if let Err(error) = writer.flush() {
+        eprintln!("page row not stored: {error}");
+        return 0;
+    }
+    1
+}
+
+/// Record a cross-host script that was seen but not fetched.
+pub(crate) fn store_candidate_url(store: &Store, scan_id: &str, url: &str) -> usize {
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(|host| host.to_string()))
+        .unwrap_or_default();
+    let Ok(row) = serde_json::from_value::<jsscan_core::model::UrlRow>(json!({
+        "host": host,
+        "url": url,
+        "status_code": 0,
+        "content_type": "",
+        "kind": "js",
+        "source": "external-script",
+    })) else {
+        return 0;
+    };
+    let writer = jsscan_store::BatchWriter::new(store.clone(), scan_id, 0, Duration::ZERO);
+    if let Err(error) = writer.add_url(row) {
+        eprintln!("external-script row not queued: {error}");
+        return 0;
+    }
+    if let Err(error) = writer.flush() {
+        eprintln!("external-script row not stored: {error}");
+        return 0;
+    }
+    1
+}
+
+/// Scan one body and write its findings. Separated from `run_scan` so the write path
+/// can be tested directly while the loop keeps its own tests.
+pub fn scan_and_store(store: &Store, scan_id: &str, url: &str, body: &[u8]) -> usize {
+    let hits = scan_body(url, body);
+    if hits.is_empty() {
+        return 0;
+    }
+    let writer = jsscan_store::BatchWriter::new(store.clone(), scan_id, 0, Duration::ZERO);
+    let mut written = 0;
+    let mut suppressed = 0usize;
+    for hit in &hits {
+        // A value that cannot authenticate (a publishable Stripe/Mapbox key, the
+        // GA4 measurement secret) is not a finding. It still counts, so the
+        // operator sees what the gate removed.
+        if jsscan_secrets::is_public_by_design(hit.type_name, &hit.value).is_some() {
+            suppressed += 1;
+            continue;
+        }
+        let Ok(row) = serde_json::from_value::<SecretRow>(json!({
+            "type": hit.type_name,
+            "value": hit.value,
+            "context": hit.context,
+            "source_url": url,
+            "line_number": hit.line_number,
+            "severity": hit.severity,
+            "description": hit.description,
+            "entropy": hit.entropy,
+            "confidence": hit.confidence,
+            // Advisory only: a publishable or test key is meant to be in the
+            // bundle, so the row says so. Severity is left exactly as detected.
+            "note": jsscan_secrets::note_for(hit.type_name, &hit.value),
+        })) else {
+            continue;
+        };
+        if writer.add_secret(row).is_ok() {
+            written += 1;
+        }
+    }
+    if let Err(error) = writer.flush() {
+        eprintln!("secret rows not stored for {url}: {error}");
+        return 0;
+    }
+    if suppressed > 0 {
+        let warning = format!(
+            "{suppressed} public-by-design value(s) not stored as findings (publishable / GA4 measurement)"
+        );
+        let mut existing = store.warnings(scan_id).unwrap_or_default();
+        if !existing.contains(&warning) {
+            existing.push(warning);
+            let _ = store.set_warnings(scan_id, Some(&existing));
+        }
+    }
+    written
+}

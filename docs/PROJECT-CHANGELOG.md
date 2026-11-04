@@ -5978,4 +5978,19 @@ fields are stored in `scan_params`, the raw schema is read by `signals::analyze_
 sensitive type/field findings, and the outcome (enabled / disabled / APQ / suggestions) lands in
 the scan warnings. Seven probe tests and three stage tests cover the rules and the budget.
 
+### 3.215 The three oversized files split (2026-11-04)
+
+Move-only, with no behaviour change. `internal/platform/runner.go` went from 2,595 lines to
+515: the crawl loop, resume path, nuclei pass, live stage, probes, findings, archive pass and
+enumeration helpers now live in `runner_{crawl,resume,nuclei,live,probes,findings,archive,enum}.go`
+inside the same package. A one-off AST mover kept every doc comment and filtered each file's
+imports, so the package builds and its tests pass unchanged.
+
+`crates/jsscan-runner/src/lib.rs` (3,339) keeps the public wrappers and tests; the pipeline
+moved to `pipeline.rs`, the persistence/replay helpers to `stages.rs`, and the login transport
+and refresh guard to `auth_stage.rs`. `crates/jsscan-server/src/app.rs` (3,254) keeps the
+router and constructors; the scan, VDP, agent and verify handlers moved to
+`app/routes_{scans,vdp,agent,verify}.rs` as `pub(super)` inherent methods, so the router calls
+them exactly as before. 82 runner and 150 server tests stay green.
+
 
