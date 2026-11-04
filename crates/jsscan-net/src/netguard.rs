@@ -21,13 +21,18 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 /// Prefixes that are not global unicast even though `Ipv4Addr::is_private` says
-/// otherwise: CGNAT, the documentation ranges, benchmarking, and the reserved block.
-const BLOCKED_V4: [([u8; 4], u8); 7] = [
+/// otherwise: this-network (0.0.0.0/8 — Linux treats any 0.0.0.x destination as
+/// local, so an `A 0.0.0.1` answer would reach the operator's own loopback
+/// services), CGNAT, the documentation ranges, benchmarking, 192.88.99.0/24 and
+/// the reserved block.
+const BLOCKED_V4: [([u8; 4], u8); 9] = [
+    ([0, 0, 0, 0], 8),       // 0.0.0.0/8 this-network
     ([100, 64, 0, 0], 10),   // 100.64.0.0/10 CGNAT
     ([192, 0, 0, 0], 24),    // 192.0.0.0/24
     ([192, 0, 2, 0], 24),    // 192.0.2.0/24 TEST-NET-1
     ([198, 18, 0, 0], 15),   // 198.18.0.0/15 benchmarking
     ([198, 51, 100, 0], 24), // 198.51.100.0/24 TEST-NET-2
+    ([192, 88, 99, 0], 24),  // 192.88.99.0/24 6to4 relay anycast (deprecated)
     ([203, 0, 113, 0], 24),  // 203.0.113.0/24 TEST-NET-3
     ([240, 0, 0, 0], 4),     // 240.0.0.0/4 reserved
 ];

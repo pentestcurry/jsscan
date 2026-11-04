@@ -544,9 +544,15 @@ pub fn validate(text: &str) -> Result<()> {
     if wire.restrictions.is_none() {
         return Err(anyhow!("policy restrictions must be an array"));
     }
-    // A wrong type for allow_scan_start fails the deserialise above; the field is read
-    // only for that check.
-    let _ = wire.allow_scan_start;
+    // A wrong type for allow_scan_start fails the deserialise above. The drafting
+    // path must never bless a self-starting policy: the operator flips that flag by
+    // hand in the file, and `--pi-auto-policy` re-acks whatever the approve endpoint
+    // wrote — so a `true` here would be loaded silently.
+    if wire.allow_scan_start == Some(true) {
+        return Err(anyhow!(
+            "allow_scan_start must be false or absent — the operator enables scan start by hand"
+        ));
+    }
     if wire.manual_only.is_none() {
         return Err(anyhow!("policy manual_only must be a boolean"));
     }

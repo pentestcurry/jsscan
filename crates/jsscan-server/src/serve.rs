@@ -110,7 +110,14 @@ fn serve_connection(mut stream: TcpStream, app: &App) -> io::Result<()> {
         Some(request) => {
             let head_only = request.method.eq_ignore_ascii_case("HEAD");
             head_only_issued = head_only;
-            let request = request.with_body(body);
+            let request = request.with_body(body).with_headers(&head);
+            // The access guard runs before anything else, including the live
+            // routes: a refused request never reaches a handler or a socket.
+            if let Some(refusal) = api::access_guard(&request.headers) {
+                stream.write_all(&api::to_bytes_for(&refusal, head_only))?;
+                stream.flush()?;
+                return Ok(());
+            }
             // The live routes keep the socket open and write frames as they arrive, so
             // they cannot go through the buffered response path.
             match app.stream(&request) {
@@ -145,6 +152,9 @@ fn write_stream(stream: &mut TcpStream, plan: api::StreamPlan) -> io::Result<()>
         plan.content_type
     );
     for (name, value) in &plan.headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    for (name, value) in api::SECURITY_HEADERS {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str("\r\n");
@@ -228,14 +238,27 @@ fn read_request(stream: &mut TcpStream) -> io::Result<(String, Vec<u8>)> {
 
 /// `GET /path HTTP/1.1` → a routed request.
 fn parse_request_line(head: &str) -> Option<api::Request> {
-    let line = head.lines().next()?;
+    let mut lines = head.lines();
+    let line = lines.next()?;
     let mut parts = line.split_whitespace();
     let method = parts.next()?;
     let path = parts.next()?;
     if !path.starts_with('/') {
         return None;
     }
-    Some(api::Request::new(method, path))
+    let mut request = api::Request::new(method, path);
+    for header in lines {
+        // The head ends at the first blank line; a trailing empty line is normal.
+        if header.trim().is_empty() {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':') {
+            request
+                .headers
+                .push((name.trim().to_lowercase(), value.trim().to_string()));
+        }
+    }
+    Some(request)
 }
 
 /// The declared body length, if the request says.

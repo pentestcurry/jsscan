@@ -18,7 +18,9 @@ use jsscan_crawl::proxy::send_through_proxy;
 /// The proxy must be loopback: a replay rides an intercepting proxy the operator
 /// controls on this machine, and a proxy address that resolves anywhere else would
 /// send the scan's own requests — credentials included — to a host nobody approved.
-fn validate_loopback(proxy_url: &str) -> Result<(String, u16), String> {
+/// The resolved socket address is returned rather than the name: a name re-resolved
+/// at dial time is a TOCTOU that ships the credentials to whoever answers DNS then.
+fn validate_loopback(proxy_url: &str) -> Result<(std::net::SocketAddr, u16), String> {
     let parsed = url::Url::parse(proxy_url).map_err(|error| format!("proxy URL parse: {error}"))?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err("proxy scheme must be http(s)".to_string());
@@ -28,27 +30,26 @@ fn validate_loopback(proxy_url: &str) -> Result<(String, u16), String> {
         .filter(|host| !host.is_empty())
         .ok_or_else(|| "proxy host required".to_string())?
         .to_string();
-    let addresses: Vec<std::net::IpAddr> =
-        (host.as_str(), parsed.port_or_known_default().unwrap_or(80))
-            .to_socket_addrs()
-            .map_err(|_| format!("proxy host {host:?} does not resolve"))?
-            .map(|address| address.ip())
-            .collect();
-    if addresses.is_empty() {
-        return Err(format!("proxy host {host:?} does not resolve"));
-    }
-    for address in &addresses {
-        if !address.is_loopback() {
-            return Err(format!(
-                "proxy host {host:?} resolves to {address} — only loopback proxies are accepted"
-            ));
-        }
-    }
     let port = parsed.port().unwrap_or_else(|| match parsed.scheme() {
         "https" => 443,
         _ => 80,
     });
-    Ok((host, port))
+    let addresses: Vec<std::net::SocketAddr> = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|_| format!("proxy host {host:?} does not resolve"))?
+        .collect();
+    if addresses.is_empty() {
+        return Err(format!("proxy host {host:?} does not resolve"));
+    }
+    for address in &addresses {
+        if !address.ip().is_loopback() {
+            return Err(format!(
+                "proxy host {host:?} resolves to {} — only loopback proxies are accepted",
+                address.ip()
+            ));
+        }
+    }
+    Ok((addresses[0], port))
 }
 
 /// One request the replay will send.
@@ -176,7 +177,7 @@ pub fn run(store: &jsscan_store::Store, scan_id: &str, body: &Value) -> Response
     let want_urls: Vec<String> = string_list(body.get("urls"));
     let want_skeletons: Vec<String> = string_list(body.get("skeletons"));
 
-    let (proxy_host, proxy_port) = match validate_loopback(&proxy_url) {
+    let (proxy_socket, _proxy_port) = match validate_loopback(&proxy_url) {
         Ok(pair) => pair,
         Err(error) => return Response2::bad_request(&error),
     };
@@ -307,8 +308,7 @@ pub fn run(store: &jsscan_store::Store, scan_id: &str, body: &Value) -> Response
     let mut errors: Vec<String> = Vec::new();
     for target in &targets {
         let outcome = send_through_proxy(
-            &proxy_host,
-            proxy_port,
+            proxy_socket,
             &target.method,
             &target.url,
             &target.body,

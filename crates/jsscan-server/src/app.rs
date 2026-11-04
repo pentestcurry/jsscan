@@ -169,9 +169,7 @@ impl App {
             "/api/m/netvapt/intel" => crate::vapt_intel::lookup(request),
             "/api/m/netvapt/interfaces" => crate::netvapt_module::interfaces(),
             "/api/m/netvapt/profiles" => crate::netvapt_module::profiles(),
-            "/api/m/netvapt/local-attribution" => {
-                crate::netvapt_module::local_attribution()
-            }
+            "/api/m/netvapt/local-attribution" => crate::netvapt_module::local_attribution(),
             "/api/m/netvapt/engagements" => {
                 if method == "POST" {
                     crate::vapt_assistant::create(self.store.as_ref(), request)
@@ -202,9 +200,10 @@ impl App {
             }
             "/api/m/netvapt/engagements/{}/assess" => {
                 if method == "POST" {
-                    let deep = request.query.iter().any(|(name, value)| {
-                        name == "deep" && (value == "1" || value == "true")
-                    });
+                    let deep = request
+                        .query
+                        .iter()
+                        .any(|(name, value)| name == "deep" && (value == "1" || value == "true"));
                     crate::vapt_assistant::assess(self.store.as_ref(), &params[0], deep)
                 } else {
                     Response::json(405, json!({ "error": "method not allowed" }))
@@ -1847,6 +1846,19 @@ impl App {
             .to_string();
         if domain.is_empty() {
             return Response::json(400, json!({ "error": "domain is required" }));
+        }
+        // The domain names files in exports (`{domain}.json`) and flows into
+        // response headers: CR/LF or a quote would split the header or inject a
+        // filename. Go lowercases at this door; this port also refuses everything
+        // outside the characters a hostname can carry.
+        if !domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+        {
+            return Response::json(
+                400,
+                json!({ "error": "domain contains invalid characters" }),
+            );
         }
 
         let id = format!("scan-{}", next_id());

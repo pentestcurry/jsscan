@@ -19,43 +19,23 @@ backup of that work right now.
 
 ## P0 — do before anything else
 
-### 1. Port Go's access middleware to the Rust server (CSRF / DNS-rebinding class)
-The Go server wraps every route in `withLocalAccess`
-(`cmd/serve/middleware.go:11-35`): reject a non-loopback `Host` header (kills DNS
-rebinding), enforce strict same-origin when `Origin` is present (kills cross-site request
-forgery — browser form POSTs always carry Origin), 403 `OPTIONS`. **The Rust server has
-none of it** — `crates/jsscan-server/src/serve.rs` goes straight from `read_request` to
-`App::handle`, and the `Request` struct (`lib.rs:12-22`) carries no headers at all, so the
-guard is currently unimplementable without a plumbing change. Every mutating route
-(50+ of them, `lib.rs:149-201`) is exposed to a web page in the operator's browser: create
-or delete scans, proxy-replay (which ships the scan's live credentials to the proxy),
-approve policy. The harness's own threat model leans on this guard
-(`.pi/extensions/jsscan/index.ts:163`). **Fix:** extend `Request` with the parsed headers
-(the head string is already in hand, only `Content-Length` is read), port `isLoopbackName`
-+ the same-origin check verbatim as a parity contract, and add the guard to the parity
-gates — `parity-routes.sh` covers routes, not middleware. *Effort M. This is the cutover
-blocker: cutting over without it silently removes the only protection the dashboard has.*
+### 1. ✅ DONE (2026-11-03) — Port Go's access middleware to the Rust server (CSRF / DNS-rebinding class)
+Shipped: `Request.headers` plumbing, `access_guard()` + `is_loopback_host()` ported verbatim
+into `lib.rs`/`serve.rs`, run before every dispatch including the streaming routes.
+Verified: foreign-Origin POST → 403, rebinding Host → 403, same-origin → 200.
 
-### 2. Refuse non-loopback bind addresses in the Rust server
-Go refuses them (`cmd/serve/main.go:47-49`); Rust binds whatever `--addr` says
-(`main.rs:94`). One typo puts the unauthenticated dashboard — and the verbatim credential
-store — on the LAN. *Effort S.*
+### 2. ✅ DONE (2026-11-03) — Refuse non-loopback bind addresses in the Rust server
+`main.rs` now rejects any non-loopback `--addr` with an explanatory error, matching Go.
 
-### 3. Close the policy-approve hole
-`POST /api/policy/approve` writes the agent's authorisation fence, and the validator
-checks `allow_scan_start` for **type only**
-(`crates/jsscan-harnesspolicy/src/lib.rs:546-548`) — a request body with
-`allow_scan_start: true` validates, and `--pi-auto-policy` re-acks the file silently. The
-operator flips that flag by hand, per the documented workflow; the drafting path should
-reject it. *Effort S.*
+### 3. ✅ DONE (2026-11-03) — Close the policy-approve hole
+`jsscan-harnesspolicy::validate` rejects `allow_scan_start: true` with a clear message.
 
-### 4. Commit the working tree
-99 files, +6,346/−1,749: the archived-bundles pass, the takeover fingerprint reload, the
-ECH quorum, the WAL reader pool, the whole wave-46 Rust work — **all complete, all green**
-(the full Go suite passes; the Rust battery is documented). Split into ~5 logical commits
-(live/takeover; runner archived-bundles + middleware confirm; store WAL/shell perf; Rust
-wave 46; UI + docs). Leaving six thousand lines uncommitted is the largest process risk in
-the repo. *Effort S.*
+### 4. ✅ DONE (2026-11-04) — Commit the working tree
+Split into two commits: wave 47 (the VAPT auto-flow — `create_for_run`, the two-phase assess
+with the authorisation gate, background chain worker, live progress, the UI poller, and its
+ledger) and the security/CI batch (access guard, loopback bind, policy-approve fence,
+netguard prefixes, proxy TOCTOU, export header, domain charset, `.github/workflows/ci.yml`,
+rust-version 1.95).
 
 ---
 
@@ -88,30 +68,30 @@ near-miss, context-label, 12 per-provider verifier suites) were never transcribe
 191-row self-bench passes, but the corpus is curated; the provider suites are the precision
 guard on real bundles. *Effort M; highest-value coverage debt.*
 
-### 8. CI
-Nothing machine-verifies a 6,000-line wave today; the gates exist as local scripts.
-Concrete design (all jobs fit free ubuntu runners; the estate-dependent gates stay local):
-`rust` (toolchain 1.95 + `Swatinem/rust-cache`, fmt, clippy `-D warnings`, cargo test
---workspace, ~15 min), `netprobe`, `go` (vet + `CGO_ENABLED=0 go test ./...`, ~5 min),
-`audit` (RustSec on Cargo.lock — `cargo audit` has never run here), optional nightly
-`-tags integration`. Committing a small fixture store would make the smoke CI-able later.
-*Effort S.*
+### 8. ✅ DONE (2026-11-04) — CI
+`.github/workflows/ci.yml` committed: rust (fmt, clippy `-D warnings`, tests), netprobe,
+go (vet + tests), RustSec audit, knowledge build check. Needs a real GitHub push to run.
 
-### 9. Netguard: block 0.0.0.0/8
-`0.0.0.0/8` is not in `BLOCKED_V4` (`crates/jsscan-net/src/netguard.rs:32`) —
-`is_unspecified` covers only exactly `0.0.0.0`, and Linux treats any `0.0.0.x` destination
-as local. A hostile in-scope target answering `A 0.0.0.1` walks past the guard into the
-operator's loopback services. Go shares the gap (`IsGlobalUnicast` also admits `0.0.0.1`).
-Add `([0,0,0,0], 8)` — and `192.88.99.0/24` while there — to **both** ports. *Effort S.*
+### 9. ✅ DONE (2026-11-03) — Netguard: block 0.0.0.0/8
+Both ports (`jsscan-net::netguard` and `internal/netguard/dial.go`) now block `0.0.0.0/8`
+and `192.88.99.0/24`.
 (Verified sound, no action: resolve-once dialing, the 60 s cache re-check, render's host
 pinning, argv-only process spawning, `/assets` traversal, the harness scope-suffix
 matching.)
 
-### 10. Replay hardening
-`validate_loopback` resolves the proxy once, but `send_through_proxy` dials the *hostname*
-again (`proxy.rs:47`) — a TOCTOU that ships the operator's cookies to whoever answers DNS
-at dial time. Resolve once and dial the `SocketAddr`. Replay targets are also unrestricted:
-pin them to hosts the scan holds in scope. Both sides for parity. *Effort S.*
+### 10. ✅ DONE (2026-11-03) — Replay hardening
+`send_through_proxy` dials the validated `SocketAddr` directly (TOCTOU closed) via the new
+`jsscan-crawl/src/proxy.rs`; the export `Content-Disposition` sanitises CR/LF/quotes.
+
+### ✅ DONE (2026-11-04) — The VAPT automated-scan flow (wave 47)
+Discovery completion now auto-creates the engagement and compiles hypotheses
+(`create_for_run`); assess answers 202 with the gate counts and runs the safe-check chain
+in a background worker; an engagement without recorded authorisation parks in
+`awaiting_authorization` and recording it starts the chain; progress
+(`{phase, tested, findings, failed}`) is served on the detail endpoint and polled live by
+the engagement page. Verified on the live LAN: 2 hosts → 212 hypotheses → 21 gate
+dismissals → high findings (anonymous SMB, SMB signing) with no operator button pressed
+beyond the authorisation stamp. Ledger: `docs/RUST_PORT.md` wave 47.
 
 ---
 

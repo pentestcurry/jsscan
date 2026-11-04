@@ -136,12 +136,7 @@ pub fn lookup(request: &Request) -> Response {
         .unwrap_or("");
     match normalize_key(raw) {
         Ok(Key::Cve(cve)) => enrich("cve", &cve, format!("nvd:cve:{cve}"), nvd_cve_url(&cve)),
-        Ok(Key::Cpe(cpe)) => enrich(
-            "cpe",
-            &cpe,
-            format!("nvd:cpe:{cpe}"),
-            nvd_cpe_url(&cpe),
-        ),
+        Ok(Key::Cpe(cpe)) => enrich("cpe", &cpe, format!("nvd:cpe:{cpe}"), nvd_cpe_url(&cpe)),
         Err(error) => Response::json(400, json!({ "error": error })),
     }
 }
@@ -310,8 +305,7 @@ fn epss_map(ids: &[String]) -> Result<(HashMap<String, f64>, Provenance), String
             .join(",")
     );
     if let Some(entry) = cache_get(&cache_key) {
-        let scores: HashMap<String, f64> =
-            serde_json::from_value(entry.value).unwrap_or_default();
+        let scores: HashMap<String, f64> = serde_json::from_value(entry.value).unwrap_or_default();
         return Ok((
             scores,
             Provenance {
@@ -376,10 +370,7 @@ fn parse_nvd(root: &Value) -> Vec<Cve> {
         }
         let description = cve["descriptions"]
             .as_array()
-            .and_then(|rows| {
-                rows.iter()
-                    .find(|row| row["lang"].as_str() == Some("en"))
-            })
+            .and_then(|rows| rows.iter().find(|row| row["lang"].as_str() == Some("en")))
             .and_then(|row| row["value"].as_str())
             .unwrap_or("")
             .to_string();
@@ -460,8 +451,7 @@ fn parse_epss(root: &Value) -> HashMap<String, f64> {
 fn encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b':' | b'*')
-        {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b':' | b'*') {
             out.push(byte as char);
         } else {
             out.push_str(&format!("%{byte:02X}"));

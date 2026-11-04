@@ -19,12 +19,29 @@ pub struct Request {
     pub body: Vec<u8>,
     /// Query parameters, decoded in order.
     pub query: Vec<(String, String)>,
+    /// Request headers as sent, lower-cased names, duplicates preserved in order.
+    /// The access guard reads `host` and `origin` from here.
+    pub headers: Vec<(String, String)>,
 }
 
 impl Request {
     /// Attach a body, as the listener does.
     pub fn with_body(mut self, body: Vec<u8>) -> Self {
         self.body = body;
+        self
+    }
+
+    /// Attach the parsed request headers, as the listener does.
+    pub fn with_headers(mut self, head: &str) -> Self {
+        for header in head.lines() {
+            if header.trim().is_empty() {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':') {
+                self.headers
+                    .push((name.trim().to_lowercase(), value.trim().to_string()));
+            }
+        }
         self
     }
 
@@ -39,7 +56,16 @@ impl Request {
             params: Vec::new(),
             body: Vec::new(),
             query,
+            headers: Vec::new(),
         }
+    }
+
+    /// The first value of a request header, case-insensitive by name.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
     }
 }
 
@@ -239,6 +265,91 @@ pub fn handle(request: &Request) -> Response {
     App::new(None).handle(request)
 }
 
+/// The security headers every response carries. The SPA loads no inline scripts,
+/// so `script-src 'self'` costs nothing; `frame-ancestors 'none'` closes
+/// clickjacking; the rest is baseline hygiene. `style-src` keeps the Google
+/// Fonts import and the inline style attributes the shell ships with.
+pub const SECURITY_HEADERS: &[(&str, &str)] = &[
+    (
+        "Content-Security-Policy",
+        "default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com 'unsafe-inline'; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+    ),
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "no-referrer"),
+];
+
+/// The access guard, ported from Go's `withLocalAccess` (`cmd/serve/middleware.go`):
+/// a `Host` that is not loopback is rejected (DNS rebinding), an `Origin` that is
+/// present must be same-origin and loopback (CSRF), and `OPTIONS` is refused
+/// (cross-origin preflight). Returns the 403 response when the request is refused.
+pub fn access_guard(headers: &[(String, String)]) -> Option<Response> {
+    let host = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("host"))
+        .map(|(_, value)| value.as_str())
+        .unwrap_or("127.0.0.1");
+    if !is_loopback_host(host) {
+        return Some(Response::text(403, "local access only\n"));
+    }
+    let origin = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("origin"))
+        .map(|(_, value)| value.as_str())
+        .unwrap_or("");
+    if !origin.is_empty() {
+        let refused = match url::Url::parse(origin) {
+            Ok(parsed) => {
+                parsed.username() != ""
+                    || parsed.host_str().map(str::is_empty).unwrap_or(true)
+                    || parsed.scheme() != "http"
+                    || !origin_host_matches(&parsed, host)
+                    || !parsed.host_str().map(is_loopback_host).unwrap_or(false)
+            }
+            Err(_) => true,
+        };
+        if refused {
+            return Some(Response::text(403, "same-origin requests only\n"));
+        }
+    }
+    None
+}
+
+/// Same-origin as Go reads it: the Origin's host-and-port equals the request's
+/// `Host` header, case-insensitively.
+fn origin_host_matches(origin: &url::Url, host_header: &str) -> bool {
+    let origin_host = match origin.port() {
+        Some(port) => format!("{}:{port}", origin.host_str().unwrap_or_default()),
+        None => origin.host_str().unwrap_or_default().to_string(),
+    };
+    origin_host.eq_ignore_ascii_case(host_header.trim())
+}
+
+/// Whether a Host/authority names loopback: `localhost`, a loopback IP after
+/// stripping the port and any IPv6 zone — the port of `isLoopbackName`.
+pub fn is_loopback_host(host_port: &str) -> bool {
+    let mut host = host_port.trim().to_lowercase();
+    // Strip the port when the tail after the last colon is numeric and the head
+    // is not a bare IPv6 literal (a bracketed IPv6 keeps its colons until here).
+    if let Some((head, tail)) = host.rsplit_once(':') {
+        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) && head.contains('.') {
+            host = head.to_string();
+        }
+    }
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = host.trim().trim_end_matches('.').to_string();
+    let host = match host.split_once('%') {
+        Some((host, _zone)) => host.to_string(),
+        None => host,
+    };
+    if host == "localhost" {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => false,
+    }
+}
+
 /// Serialise a response: status line, headers, body.
 pub fn to_bytes(response: &Response) -> Vec<u8> {
     to_bytes_for(response, false)
@@ -260,6 +371,9 @@ pub fn to_bytes_for(response: &Response, head_only: bool) -> Vec<u8> {
     );
     for (name, value) in &response.headers {
         head.push_str(&format!("{}: {value}\r\n", canonical_header_name(name)));
+    }
+    for (name, value) in SECURITY_HEADERS {
+        head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str("\r\n");
 

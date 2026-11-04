@@ -347,9 +347,16 @@ fn text_lines(lines: Vec<String>, filename: &str) -> Response {
 }
 
 fn attachment(mut response: Response, filename: &str) -> Response {
+    // The filename is built from scan-controlled fields; a CR/LF would split the
+    // response head and quotes would break the quoting. Headers cannot carry
+    // either, so they are stripped rather than escaped.
+    let safe: String = filename
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '"'))
+        .collect();
     response.headers.push((
         "content-disposition",
-        format!("attachment; filename=\"{filename}\""),
+        format!("attachment; filename=\"{safe}\""),
     ));
     response
 }

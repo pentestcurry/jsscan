@@ -101,6 +101,25 @@ fn main() -> std::io::Result<()> {
     // The port is settable so a gate can run this binary beside the operator's Go
     // dashboard instead of fighting it for 8080.
     let address = std::env::var("JSSCAN_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
+    // The dashboard carries verbatim credentials and controls scans: Go refuses
+    // non-loopback listen addresses and so does this port. A LAN-exposed dashboard
+    // is not a hardening item, it is a different threat model.
+    {
+        let host = address
+            .rsplit_once(':')
+            .map(|(head, _)| head)
+            .unwrap_or(&address);
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let loopback = match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => ip.is_loopback(),
+            Err(_) => host == "localhost",
+        };
+        if !loopback {
+            return Err(std::io::Error::other(format!(
+                "refusing to bind {host} — the dashboard serves verbatim credentials and only accepts loopback listen addresses"
+            )));
+        }
+    }
     let server = Server::bind(&address, 64, app)?;
     println!(
         "jsscan-server listening on http://{} (store: {path})",

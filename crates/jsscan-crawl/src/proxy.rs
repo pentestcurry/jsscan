@@ -29,8 +29,7 @@ use crate::tls::client_config;
 /// One request/response round trip through the proxy. The status is the outcome:
 /// the replay reports sends, not response bodies.
 pub fn send_through_proxy(
-    proxy_host: &str,
-    proxy_port: u16,
+    proxy_address: std::net::SocketAddr,
     method: &str,
     url: &str,
     body: &str,
@@ -44,8 +43,10 @@ pub fn send_through_proxy(
     let target_port = parsed.port_or_known_default().unwrap_or(80);
     let secure = parsed.scheme() == "https";
 
-    let socket = TcpStream::connect((proxy_host, proxy_port))
-        .map_err(|error| format!("proxy connect: {error}"))?;
+    // The validated loopback address, dialed directly: re-resolving the name at
+    // dial time would be a TOCTOU that ships the request to whoever answers DNS.
+    let socket =
+        TcpStream::connect(proxy_address).map_err(|error| format!("proxy connect: {error}"))?;
     let _ = socket.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = socket.set_write_timeout(Some(Duration::from_secs(10)));
 

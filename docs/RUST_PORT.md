@@ -20,8 +20,9 @@ but no Windows Rust build is verified in this environment. The Phase 0 gate is L
 If Windows builds matter, installing rustup + MSVC build tools on the Windows side is a
 prerequisite, and it is not part of any phase.
 
-**No CI exists in this repo.** The plan mentions a CI job; there is none to extend. Gates run
-locally via `scripts/parity.sh` plus the four cargo commands below.
+**CI is `.github/workflows/ci.yml`** (rustfmt, clippy `-D warnings`, the workspace tests, the
+netprobe crate, Go vet/tests, RustSec and the knowledge build check). The local gates remain
+`scripts/parity.sh` plus the four cargo commands below.
 
 ## Current status (2026-11-04)
 
