@@ -1420,3 +1420,192 @@ fn test_generic_entropy_is_capped_per_body() {
         );
     }
 }
+
+// ── the self-bench corpus ─────────────────────────────────────────────────────
+
+const SELF_BENCH_CSV: &str = include_str!("../testdata/bench_self.csv");
+const SELF_BENCH_PEM_BODY: &str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDk9x2LmQ\n\
+                                   pR3Kx7TqWv2LbF9mZ4cNi6YhJsEoU1DgXcv8zQW0mXa5";
+
+fn bench_body(context: &str, secret: &str) -> String {
+    match context {
+        "plain" => format!(r#"var k0 = "{secret}";"#),
+        "signcall" => format!(r#"jwt.sign(payload, "{secret}");"#),
+        "bearer" => format!(r#"headers = {{ Authorization: "Bearer {secret}" }}"#),
+        "envfall" => format!(r#"apiKey = process.env.API_KEY || "{secret}";"#),
+        "dburl" => format!(r#"conn = "{secret}";"#),
+        "inurl" => format!(r#"fetch("https://api.example.com/auth?{secret}")"#),
+        "kwsecret" => format!(r#"key_secret: "{secret}";"#),
+        "pem" => format!("{secret}\n{SELF_BENCH_PEM_BODY}"),
+        "pemheader" => secret.to_string(),
+        "pemplaceholder" => format!("{secret}\nXXXXXXXXXXXXXXXXXXXXXXXXXXXX"),
+        other if other.starts_with("kw:") => {
+            let keyword = &other[3..];
+            match keyword {
+                "npmrc" => format!("//registry.npmjs.org/:_authToken={secret}"),
+                "basicauth" => format!(r#"headers = {{ Authorization: "Basic {secret}" }}"#),
+                "monday" => format!(r#"mondayToken: "{secret}";"#),
+                "autodesksecret" => format!(r#"autodeskSecret: "{secret}";"#),
+                name => format!(r#"{name}: "{secret}";"#),
+            }
+        }
+        _ => panic!("unknown self-bench context {context:?}"),
+    }
+}
+
+fn parse_csv(text: &str) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut chars = text.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                field.push('"');
+                chars.next();
+            }
+            '"' => quoted = !quoted,
+            ',' if !quoted => {
+                row.push(std::mem::take(&mut field));
+            }
+            '\n' if !quoted => {
+                row.push(std::mem::take(&mut field));
+                if !(row.len() == 1 && row[0].is_empty()) {
+                    rows.push(std::mem::take(&mut row));
+                }
+                row.clear();
+            }
+            '\r' => {}
+            _ => field.push(character),
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    rows
+}
+
+struct BenchRow {
+    category: String,
+    context: String,
+    secret: String,
+    truth: bool,
+}
+
+fn load_self_bench() -> Vec<BenchRow> {
+    let records = parse_csv(SELF_BENCH_CSV);
+    let header = records.first().expect("corpus header");
+    let column = |name: &str| {
+        header
+            .iter()
+            .position(|cell| cell.trim().to_lowercase() == name)
+            .unwrap_or_else(|| panic!("corpus CSV missing column {name:?}"))
+    };
+    let (label, category, context, secret) = (
+        column("label"),
+        column("category"),
+        column("context"),
+        column("secret"),
+    );
+    let mut rows = Vec::new();
+    for record in records.iter().skip(1) {
+        if record.len() <= secret {
+            continue;
+        }
+        let value = record[secret].trim().to_string();
+        if value.is_empty() || value.len() > 2048 {
+            continue;
+        }
+        let is_true = record[label].trim().to_lowercase();
+        assert!(
+            is_true == "true" || is_true == "false",
+            "corpus label must be true/false, got {is_true:?}"
+        );
+        rows.push(BenchRow {
+            category: record[category].clone(),
+            context: record[context].trim().to_string(),
+            secret: value,
+            truth: is_true == "true",
+        });
+    }
+    rows
+}
+
+fn bench_value_match(found: &str, secret: &str) -> bool {
+    found == secret
+        || (found.len() >= 8 && secret.contains(found))
+        || (secret.len() >= 12 && found.contains(secret))
+}
+
+#[test]
+fn test_self_bench_corpus() {
+    let rows = load_self_bench();
+    assert!(rows.len() >= 10, "corpus degenerate: {} rows", rows.len());
+    assert!(
+        rows.len() >= 77,
+        "corpus shrank: {} rows, want at least 77",
+        rows.len()
+    );
+
+    let (mut tp, mut fp, mut fnn, mut tn) = (0usize, 0usize, 0usize, 0usize);
+    let mut failures: Vec<String> = Vec::new();
+    for row in &rows {
+        let body = bench_body(&row.context, &row.secret);
+        let found = scan(&body);
+        let reported = found
+            .iter()
+            .any(|hit| bench_value_match(&hit.value, &row.secret));
+        match (reported, row.truth) {
+            (true, true) => tp += 1,
+            (true, false) => {
+                fp += 1;
+                failures.push(format!(
+                    "FP [{} / {}]: {}",
+                    row.category, row.context, row.secret
+                ));
+            }
+            (false, true) => {
+                fnn += 1;
+                failures.push(format!(
+                    "FN [{} / {}]: {}",
+                    row.category, row.context, row.secret
+                ));
+            }
+            (false, false) => tn += 1,
+        }
+    }
+
+    let precision = if tp + fp > 0 {
+        tp as f64 / (tp + fp) as f64
+    } else {
+        1.0
+    };
+    let recall = if tp + fnn > 0 {
+        tp as f64 / (tp + fnn) as f64
+    } else {
+        1.0
+    };
+    eprintln!(
+        "rows={} TP={tp} FP={fp} FN={fnn} TN={tn} precision={precision:.4} recall={recall:.4}",
+        rows.len()
+    );
+    assert!(precision >= 0.85, "precision {precision:.4} below floor");
+    assert!(recall >= 0.90, "recall {recall:.4} below floor");
+    assert!(
+        failures.is_empty(),
+        "{} self-bench row(s) misclassified:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn test_secret_bench_wiring() {
+    let found = scan(r#"var k = "k83Kd92LmZqOs01AvTc4Wn5E";"#);
+    assert!(
+        !found.is_empty(),
+        "detector returns nothing on a plainly high-entropy value"
+    );
+}

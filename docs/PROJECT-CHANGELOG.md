@@ -6023,4 +6023,13 @@ The tests earned their keep by finding three real divergences:
    header and the base64, so a real PGP key was rejected. The body check now receives a
    four-line window.
 
+### 3.218 The self-bench corpus gate is ported (2026-11-04)
+
+The 193-row `bench_self.csv` corpus now lives under `crates/jsscan-secrets/testdata/` and runs
+as a Rust test, with the same contexts, value-match rule and 77-row floor as Go. The result on
+the port is **precision 1.0000, recall 1.0000** — TP 107, TN 86, zero false positives, zero
+false negatives. The wiring smoke (`k83Kd…`) is ported too. That brings the secrets port to
+57/128 tests with 96 tests green; the remaining suites are the context-label feature, the
+discipline exemption lists, knowledge and the per-provider verify tables.
+
 
