@@ -5,6 +5,11 @@
 
 *Companion file: [`03-bundle-credentials.md`](03-bundle-credentials.md) already holds the **shapes** of every credential family, the public-by-design deny list, the verification policy, and the false-positive discipline of gitleaks/trufflehog/detect-secrets. This file holds what only the **original studies** say: the method, the per-family counts, the browser-plausibility split, the miss list, and the DAST/SAST comparison. Where the two overlap, this file links to 03 rather than repeating it.*
 
+*Raw material moved beside the notes (2026-11-04): the Elicit comparison export is
+[`research/catalogues/elicit-secret-leakage-studies-2026.csv`](catalogues/elicit-secret-leakage-studies-2026.csv),
+and the two working reports are [`research/2026-10-23/codex_research.txt`](2026-10-23/codex_research.txt)
+and [`research/2026-10-23/notebook_llm_research.txt`](2026-10-23/notebook_llm_research.txt).*
+
 ---
 
 ## 0. The sources, and what each one actually is

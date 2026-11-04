@@ -34,7 +34,7 @@
     // §3.66: the scan payload is a shell — the two big row tables travel
     // through /secrets and /params when their tab opens, then live here keyed
     // by scan id, so tab chips and repaints never re-read the payload.
-    rowsCache: { id: null, params: null, secrets: null, paramsLoading: false, secretsLoading: false, sourcenames: null, moduleexports: null, sourcenamesLoading: false, moduleexportsLoading: false, hosts: null, hostsLoading: false, paramsShowAll: false, secretsShowAll: false, hostsShowAll: false, badges: null, badgesLoading: false },
+    rowsCache: { id: null, params: null, secrets: null, paramsLoading: false, secretsLoading: false, sourcenames: null, moduleexports: null, sourcenamesLoading: false, moduleexportsLoading: false, hosts: null, hostsLoading: false, paramsShowAll: false, secretsShowAll: false, hostsShowAll: false, sourcenamesShowAll: false, moduleexportsShowAll: false, badges: null, badgesLoading: false },
     currentScan: null,
     es: null,
     nucleiSeverity: "all",
@@ -5058,7 +5058,7 @@
     const scanID = typeof scanOrID === "string" ? scanOrID : scanOrID.id;
     if (state.rowsCache.id === scanID && (state.rowsCache[kind] || state.rowsCache[kind + "Loading"])) return;
     if (state.rowsCache.id !== scanID) {
-      state.rowsCache = { id: scanID, params: null, secrets: null, paramsLoading: false, secretsLoading: false, sourcenames: null, moduleexports: null, sourcenamesLoading: false, moduleexportsLoading: false, hosts: null, hostsLoading: false, paramsShowAll: false, secretsShowAll: false, hostsShowAll: false, badges: null, badgesLoading: false };
+      state.rowsCache = { id: scanID, params: null, secrets: null, paramsLoading: false, secretsLoading: false, sourcenames: null, moduleexports: null, sourcenamesLoading: false, moduleexportsLoading: false, hosts: null, hostsLoading: false, paramsShowAll: false, secretsShowAll: false, hostsShowAll: false, sourcenamesShowAll: false, moduleexportsShowAll: false, badges: null, badgesLoading: false };
     }
     state.rowsCache[kind + "Loading"] = true;
     try {
@@ -5123,32 +5123,34 @@
     const me = rowsFor(scan, "moduleexports");
     const maps = sn.rows || [];
     const bindings = me.rows || [];
-    const shownNames = (names) => names.length > 100
-      ? names.slice(0, 100).join(", ") + ` … (+${names.length - 100} more)`
-      : names.join(", ");
+    const mapsShowAll = !!state.rowsCache.sourcenamesShowAll;
+    const bindingsShowAll = !!state.rowsCache.moduleexportsShowAll;
+    const mapsListed = mapsShowAll ? maps : maps.slice(0, 500);
+    const bindingsListed = bindingsShowAll ? bindings : bindings.slice(0, 500);
     const mapsSection = sn.loading
       ? `<div class="muted">Loading source-map names…</div>`
       : maps.length === 0
         ? `<div class="muted">No source-map identifiers recorded — no crawled map carried a names[] array.</div>`
-        : maps.map((m) => `
+        : mapsListed.map((m) => `
           <details class="tls-host">
             <summary><strong>${esc(m.source_url)}</strong> — ${m.count} name(s)</summary>
-            <div class="muted" style="word-break: break-word;">${esc(shownNames(m.names || []))}</div>
-          </details>`).join("");
+            <div class="muted" style="word-break: break-word;">${esc((m.names || []).join(", "))}</div>
+          </details>`).join("")
+          + (!mapsShowAll && maps.length > 500 ? `<div class="muted" style="margin:0.5rem 0">Showing 500 of ${maps.length} source map(s) — <button type="button" class="secondary" data-expand-rows="sourcenames">Show all</button></div>` : "");
     const bindingsSection = me.loading
       ? `<div class="muted">Loading module bindings…</div>`
       : bindings.length === 0
         ? `<div class="muted">No module bindings recorded — the crawl did not resolve a webpack/vite module map on this estate.</div>`
         : `<div style="overflow:auto"><table>
             <thead><tr><th>Symbol</th><th>Defined in</th><th>Module</th><th>Imported by</th></tr></thead>
-            <tbody>${bindings.slice(0, 500).map((b) => `
+            <tbody>${bindingsListed.map((b) => `
               <tr>
                 <td><code>${esc(b.exported_symbol)}</code></td>
                 <td><a class="url" href="${esc(b.source_url)}" target="_blank" rel="noopener">${esc(b.source_url)}</a></td>
                 <td>${esc(b.module_id || "")}</td>
                 <td><a class="url" href="${esc(b.ref_url)}" target="_blank" rel="noopener">${esc(b.ref_url)}</a></td>
               </tr>`).join("")}</tbody>
-          </table>${bindings.length > 500 ? `<div class="muted">Showing 500 of ${bindings.length} binding(s).</div>` : ""}</div>`;
+          </table>${!bindingsShowAll && bindings.length > 500 ? `<div class="muted">Showing 500 of ${bindings.length} binding(s) — <button type="button" class="secondary" data-expand-rows="moduleexports">Show all</button></div>` : ""}</div>`;
     return `
       <section>
         <h3>Source-map identifiers</h3>
@@ -5271,7 +5273,7 @@
         : `<div style="overflow:auto">
         <table>
           <thead><tr>
-            <th>Type</th><th>Severity</th><th>Value</th><th class="hide-sm">Verified</th><th class="hide-sm">Entropy</th><th class="hide-sm" title="How sure the value is that credential. An unnamed high-entropy string has no such judgement — its entropy is in the column beside this one.">Confidence</th><th>Source</th>
+            <th>Type</th><th>Severity</th><th>Value</th><th class="hide-sm">Verified</th><th class="hide-sm">Entropy</th><th class="hide-sm" title="How sure the value is that credential. An unnamed high-entropy string has no such judgement — its entropy is in the column beside this one.">Confidence</th><th class="hide-sm" title="The symbol or module the value was found inside (triage metadata from the crawl).">Where</th><th>Source</th>
           </tr></thead>
           <tbody>
             ${groupByValue ? (showAllSecrets ? visibleDistinct : visibleDistinct.slice(0, 500)).map((s) => `
@@ -5281,6 +5283,7 @@
                 <td class="secret-value"><code>${esc(s.value)}</code></td>
                 <td class="hide-sm">${s.verified === true ? `<span class="badge sev-critical">live</span>` : s.verified === false ? `<span class="badge sev-low" title="${esc(s.verify_detail || "the check did not confirm the credential")}">not confirmed</span>` : `<span class="muted">—</span>`}</td>
                 <td class="hide-sm">${s.occurrences} place(s)</td>
+                <td class="hide-sm"></td>
                 <td class="hide-sm"></td>
                 <td class="url-col">${s.sources.map((u) => `<a class="url" href="${esc(u)}" target="_blank" rel="noopener">${esc(u)}</a>`).join("<br>")}</td>
               </tr>`).join("")
@@ -5296,6 +5299,7 @@
                     : `<span class="muted">—</span>`}</td>
                 <td class="hide-sm">${s.entropy ? Number(s.entropy).toFixed(2) : ""}</td>
                 <td class="hide-sm">${s.type === "high_entropy_string" ? "" : esc(s.confidence || "")}</td>
+                <td class="hide-sm">${esc(s.enclosing_symbol_path || s.webpack_module_id || "")}</td>
                 <td class="url-col"><a class="url" href="${esc(s.source_url)}" target="_blank" rel="noopener">${esc(s.source_url)}</a>${s.line_number ? `<span class="muted"> :${s.line_number}</span>` : ""}${s.occurrences > 1 ? `<span class="muted"> · seen in ${s.occurrences} place(s)</span>` : ""}</td>
               </tr>`).join("")}
           </tbody>

@@ -1,8 +1,12 @@
 #!/bin/bash
 set -euo pipefail
+# The store holds verbatim credentials: everything this launcher creates is
+# owner-only. On a DrvFS mount the mode is advisory; see the data/ trust boundary.
+umask 077
 export PATH="$HOME/go/bin:$PATH"
 cd "$(dirname "${BASH_SOURCE[0]}")"
-mkdir -p ./data
+mkdir -p -m 700 ./data
+chmod 700 ./data 2>/dev/null || true
 # OPT-IN since 2026-10-27: a .backup of a multi-GB store on DrvFS blocks the
 # launch for minutes — 856 MB measured at ~3 min to copy and ~4 min to hash on
 # /mnt/d — so this no longer runs by default. Set JSSCAN_SNAPSHOT=1 for the old
@@ -17,7 +21,7 @@ mkdir -p ./data
 if [ "${JSSCAN_SNAPSHOT:-0}" = "1" ] && [ -f ./data/scans.db ] && command -v sqlite3 >/dev/null 2>&1; then
   STAMP="$(date +%Y%m%d-%H%M%S)"
   SNAP="./data/backups/pre-restart-${STAMP}.db"
-  mkdir -p ./data/backups
+  mkdir -p -m 700 ./data/backups
   if sqlite3 ./data/scans.db ".backup '${SNAP}'" \
      && [ "$(sqlite3 "${SNAP}" 'PRAGMA integrity_check;')" = "ok" ] \
      && sha256sum "${SNAP}" > "${SNAP}.sha256"; then
@@ -40,7 +44,8 @@ echo "JS Scanner dashboard → http://127.0.0.1:8080"
 # `sqlite3 old/scans.db ".backup 'new/scans.db'"` while the server is stopped.
 # Default stays ./data so existing setups are untouched.
 DATA_DIR="${JSSCAN_DATA:-./data}"
-mkdir -p "$DATA_DIR"
+mkdir -p -m 700 "$DATA_DIR"
+chmod 700 "$DATA_DIR" 2>/dev/null || true
 # Pi supervisor: keeps one RPC-mode session alive (the Agent view) even though
 # no terminal is attached. --pi-auto-policy re-acks the operator-owned policy
 # file whenever it appears or changes; remove that flag to keep /jsscan-policy

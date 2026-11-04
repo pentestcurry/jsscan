@@ -108,13 +108,13 @@ beyond the authorisation stamp. Ledger: `docs/RUST_PORT.md` wave 47.
 | 17 | Pi model listing (159 lines) + **the headless Pi supervisor** | M | The supervisor is the real cutover dependency for `_start_serve.sh` — check it before CLI work |
 | 18 | Store-differential value gate (~3,550 lines) | M | Design: replay the stress suite's reads against a synthetic store + extend `parity-mutations.sh` to the scheduler/archive/blast paths |
 | 19 | Secrets capability slices from `docs/JS_SECRET_RESEARCH.md` | M each | P5 is the highest-value: verify public-by-design keys live (Firebase realtime/Firestore REST) — the verifier shape already exists; P6 (archived bundles) shipped in wave 44 |
-| 20 | The triage consumer: source-names + module-exports have readers and endpoints but no view | M | `docs/TRIAGE_PIPELINE.md`'s open consumer |
+| 20 | ✅ DONE (2026-11-04) — Modules tab caps at 500 with `data-expand-rows`, the source-map names render in full inside their details, and the Secrets tab shows the `Where` attribution (`enclosing_symbol_path`/`webpack_module_id`) | M | No new endpoint or store read; the data was already on the wire |
 | 21 | ✅ DONE (2026-11-04) — `rust-version = "1.95"` in the root Cargo.toml (oxc's floor) | S | CI pins the same toolchain |
 | 22 | Split the oversized files: `app.rs` 2,983, `runner/lib.rs` 2,524, `runner.go` 2,588 | S–M | `netvapt_module` split done (handlers / engines / enrich); the three named files remain |
-| 23 | Store posture: `JSSCAN_DATA` on ext4 as the recommended deployment + `umask 077` in the launcher + best-effort `chmod 600` after store creation (DrvFS ignores modes today — document `data/` as the trust boundary) | S | sqlcipher/keyring are the wrong tools; the store is the secret |
-| 24 | Hygiene batch: commit or delete `plan.md`, delete the stray `1` file, move tracked research scratch (`Elicit*.csv`, `codex_research.txt`, `notebook_llm_research.txt`, root `query_scans.go`) to `research/`, prune backup keep-count (three ~897 MB snapshots; `_attic/` is 12 GB) | S | Secrets-proliferation risk reduction, cheap |
+| 23 | ✅ DONE (2026-11-04) — Store posture: `umask 077` + `mkdir -m 700` in the launcher, `hardenModes()`/`harden_modes()` on the db and WAL sidecars in both stores | S | `data/` remains the trust boundary; DrvFS ignores modes, so ext4 via `JSSCAN_DATA` is the protected deployment |
+| 24 | ✅ DONE (2026-11-04) — Hygiene: `plan.md` archived to `docs/`, stale `query_scans.go` removed, the Elicit export and two research reports moved under `research/` and linked from note 15 | S | The stray `1`, `_attic` and the backup pile were already gone |
 | 25 | ✅ DONE (2026-11-04) — Rust netvapt spawn takes its own process group | S | A cancelled run cannot leave SYNs in flight |
-| 26 | `panic = "abort"` in release: one invariant slip kills the whole server. Consider `unwind` for the serve binary, or document the stance | S | ~119 non-test unwraps today, mostly justified const-regex expects |
+| 26 | ✅ DONE (2026-11-04) — `panic = "abort"` kept for release; a panic hook names the crash, netprobe states the same, and the stance is documented | S | Unwinding past the single SQLite writer is the worse failure; startup reconciliation covers the restart |
 
 **Deliberate divergences (2026-11-04).** The Rust netvapt module is the reference. The VAPT
 assistant/engagement flow is Rust-only until cutover, and the Rust external-engine path

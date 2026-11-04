@@ -13,6 +13,16 @@ use jsscan_server::{App, Server};
 use jsscan_store::Store;
 
 fn main() -> std::io::Result<()> {
+    // Release is panic=abort: unwinding past the single SQLite writer would leave
+    // the connection in an unknown transaction state, which is worse than a
+    // restart. The hook still runs before abort, so a release crash names itself.
+    std::panic::set_hook(Box::new(|info| {
+        eprintln!("jsscan-server panic: {info}");
+        if std::env::var_os("RUST_BACKTRACE").is_some() {
+            eprintln!("{}", std::backtrace::Backtrace::force_capture());
+        }
+    }));
+
     // The Go server's flags, honoured so a launcher works against either binary:
     // the store is the positional path, `--policy` is where the policy pen writes,
     // and `--addr` overrides the environment the way JSSCAN_ADDR does.

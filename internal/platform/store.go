@@ -61,7 +61,7 @@ func OpenStore(path string) (*Store, error) {
 		home := strings.TrimSpace(filepath.Base(path))
 		openPath = filepath.Join(workDir, home)
 	}
-	if err := os.MkdirAll(filepath.Dir(openPath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(openPath), 0o700); err != nil {
 		return nil, err
 	}
 	db, err := sql.Open("sqlite", openPath)
@@ -81,8 +81,19 @@ func OpenStore(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	// Migrations write, so the sidecars exist by now. Owner-only is the
+	// default; DrvFS ignores it, and there the Windows ACL is the boundary.
+	s.hardenModes()
 	s.openReader()
 	return s, nil
+}
+
+// hardenModes makes the store and its WAL sidecars owner-only where the
+// filesystem honours modes. Best-effort: a failure must not stop the server.
+func (s *Store) hardenModes() {
+	for _, path := range []string{s.path, s.path + "-wal", s.path + "-shm"} {
+		_ = os.Chmod(path, 0o600)
+	}
 }
 
 // readDB returns the handle the heavy read paths use: the WAL read-only pool
@@ -240,7 +251,7 @@ func (s *Store) Evacuate() error {
 	}
 	_, _ = s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
 	dir := filepath.Dir(s.finalPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	if err := os.Remove(s.finalPath + "-wal"); err != nil && !os.IsNotExist(err) {
@@ -252,7 +263,7 @@ func (s *Store) Evacuate() error {
 		return err
 	}
 	defer src.Close()
-	dst, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	dst, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
@@ -266,7 +277,11 @@ func (s *Store) Evacuate() error {
 		_ = os.Remove(tmp)
 		return dstErr
 	}
-	return os.Rename(tmp, s.finalPath)
+	if err := os.Rename(tmp, s.finalPath); err != nil {
+		return err
+	}
+	_ = os.Chmod(s.finalPath, 0o600)
+	return nil
 }
 
 // NewBatchWriter creates a new batched writer for the given scan.

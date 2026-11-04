@@ -2286,6 +2286,11 @@ deletion in the runs list.
   `internal/netvapt`, `internal/platform` and `cmd/serve`. The engagement flow stays
   Rust-only by decision; the dashboard shows the interfaces error and retries one 409
   delete.
+- **Release keeps `panic = "abort"`.** Unwinding past the single SQLite writer would
+  leave the connection in an unknown transaction state, which is worse than a restart;
+  startup reconciliation already turns the interrupted run into `error`/`cancelled`.
+  `main` installs a panic hook before abort, and netprobe now states `panic = "abort"`
+  explicitly. Debug tests never exercise abort semantics.
 
 Pins: `overlapping_networks_are_recognised_in_both_directions`,
 `overlapping_networks_cannot_run_at_once`,

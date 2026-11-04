@@ -76,6 +76,7 @@ impl Store {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)
                     .with_context(|| format!("create {}", parent.display()))?;
+                harden_directory(parent);
             }
         }
 
@@ -83,6 +84,7 @@ impl Store {
             .with_context(|| format!("open {}", open_path.display()))?;
         apply_pragmas(&conn, &open_path)?;
         migrate::migrate(&mut conn)?;
+        harden_modes(&open_path);
         let reader = open_reader(&conn, &open_path);
 
         Ok(Self {
@@ -156,9 +158,38 @@ impl Store {
         let tmp = sidecar(final_path, ".evac-tmp");
         fs::copy(&self.inner.path, &tmp)?;
         fs::rename(&tmp, final_path)?;
+        harden_modes(final_path);
         Ok(())
     }
 }
+
+/// The store holds verbatim credentials, so its directory and files are
+/// owner-only where the filesystem honours modes. Best-effort: a failure must
+/// not stop the server. On DrvFS the mode is advisory and the Windows ACL is
+/// the boundary, which is why `data/` is documented as the trust boundary.
+#[cfg(unix)]
+fn harden_directory(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn harden_directory(_path: &Path) {}
+
+#[cfg(unix)]
+fn harden_modes(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    for candidate in [
+        path.to_path_buf(),
+        sidecar(path, "-wal"),
+        sidecar(path, "-shm"),
+    ] {
+        let _ = fs::set_permissions(candidate, fs::Permissions::from_mode(0o600));
+    }
+}
+
+#[cfg(not(unix))]
+fn harden_modes(_path: &Path) {}
 
 /// A handle borrowed from the read pool or from the writer.
 pub enum Db<'a> {
@@ -324,6 +355,30 @@ fn open_reader(writer: &Connection, path: &Path) -> Option<ReadPool> {
 mod tests {
     use super::*;
     use jsscan_core::testtemp::TestDir;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_store_and_its_directory_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TestDir::new();
+        let path = dir.db_path();
+        let _store = Store::open(&path).expect("open");
+
+        let file = fs::metadata(&path).expect("metadata");
+        assert_eq!(file.permissions().mode() & 0o777, 0o600);
+        let parent = path.parent().expect("parent");
+        assert_eq!(
+            fs::metadata(parent).expect("dir").permissions().mode() & 0o777,
+            0o700
+        );
+        for suffix in ["-wal", "-shm"] {
+            let side = sidecar(&path, suffix);
+            if let Ok(meta) = fs::metadata(&side) {
+                assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{suffix}");
+            }
+        }
+    }
 
     #[test]
     fn work_dir_redirects_only_mnt_paths() {

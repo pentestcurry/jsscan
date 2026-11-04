@@ -281,7 +281,7 @@ CI: `.github/workflows/rust.yml` runs fmt + clippy (`-D warnings`) + tests on ch
 | `docs/JS_SECRET_RESEARCH.md` | What the secret scanner misses, ranked |
 | `docs/PLATFORM_MODULES_PLAN.md`, `PLATFORM_NETVAPT_PLAN.md` | Module and LAN plans |
 | `docs/IMPROVEMENT-ROADMAP.md` | Forward roadmap |
-| `plan.md` | Current execution plan and status |
+| `docs/plan-2026-10-23.md` | Archived execution plan and its progress log |
 | `research/knowledge/README.md` | Knowledge packs: authoring → compiled artifact → runtime |
 | `research/knowledge/schema.md`, `lifecycle.md` | Row contract and propose → retire lifecycle |
 | `harness/README.md` | Pi harness, tools, policy gate |

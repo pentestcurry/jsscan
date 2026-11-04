@@ -88,6 +88,10 @@ go test -race -tags integration ./...   # on Linux: integration tests are behind
   authorised engagement's safe-check chain resumes; `192.168.1.0/24` and `192.168.1.5/32`
   conflict. The VAPT assistant/engagement flow is Rust-only until cutover, and the Rust
   external-engine path requires the helper for the attachment gate.
+- **Release is `panic = "abort"` by decision.** Unwinding past the single SQLite writer
+  leaves an unknown transaction state; `main` installs a panic hook first, startup
+  reconciliation handles the restart, and netprobe matches. Debug tests never exercise
+  abort semantics.
 - **The Rust helper is a subprocess, never a cgo dependency.** `go build` stays
   `CGO_ENABLED=0`-clean; the helper speaks JSONL protocol v1
   (`netprobe/src/proto.rs` ↔ `internal/netvapt/probe.go`), and its
