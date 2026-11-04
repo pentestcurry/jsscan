@@ -1,0 +1,28 @@
+[package]
+name = "jsscan-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "jsscan-enum"
+path = "src/bin/enum.rs"
+
+[[bin]]
+name = "jsscan-triage"
+path = "src/bin/triage.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+serde_json.workspace = true
+jsscan-crawl = { path = "../jsscan-crawl" }
+jsscan-net = { path = "../jsscan-net" }
+jsscan-enum = { path = "../jsscan-enum" }
+jsscan-store = { path = "../jsscan-store" }
+jsscan-correlate = { path = "../jsscan-correlate" }
+jsscan-policy = { path = "../jsscan-policy" }
+jsscan-runner = { path = "../jsscan-runner" }

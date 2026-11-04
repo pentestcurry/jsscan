@@ -101,7 +101,7 @@ beyond the authorisation stamp. Ledger: `docs/RUST_PORT.md` wave 47.
 |---|---|---|---|
 | 11 | ✅ DONE (2026-11-04) — Security headers on every response: CSP (`script-src 'self'` is load-bearing and free — the SPA has no inline scripts), `frame-ancestors 'none'`, `nosniff`, `Referrer-Policy` | S | `SECURITY_HEADERS` applies on both the buffered and streaming paths |
 | 12 | ✅ DONE (2026-11-04) — Domain validation at scan creation and export-header sanitisation | S | Charset check at create; `attachment()` strips CR/LF/quotes |
-| 13 | Port the two CLIs | S–M each | Thin shells over ported libraries: `cmd/enum` = flags + enum/live calls + JSON out; `cmd/triage` = flags over the store (status/introspect/correlate/dossier/record — all the store pieces exist) |
+| 13 | ✅ DONE (2026-11-04) — `crates/jsscan-cli`: `jsscan-enum` (discover/compare/tools with `--out`/`--names`) and `jsscan-triage` (status/correlate/dossier/introspect/record) | S–M | `--live` probing stays the server stage; the CLI wraps the offline libraries and works on a store copy |
 | 14 | Crawl extras: GraphQL introspection probe (`graphqlTypenameProbe`/APQ/introspectGraphQLFull, `internal/crawl/graphql.go`) + cross-host external scripts | M | The GET-first fingerprint rule is already pinned in the ledger |
 | 15 | Form login + token refresh (~190 Go lines) | M | Cookies/CSRF extraction already ported; needs a client the runner owns and a refresh thread shape |
 | 16 | Enum fabrication rules (245 lines) | S | `FilterUnresolvable` + the lookup budget; closes a recorded divergence from the recommended-source path |
