@@ -2265,6 +2265,11 @@ deletion in the runs list.
   thread and the safe-check worker are spawned through `Builder`; a failure releases the
   segment claim, clears the `ASSESS_ACTIVE` marker and is recorded, instead of leaving a
   queued run or a permanent 409.
+- **The module is split.** `netvapt_module.rs` keeps the handlers, run lifecycle and
+  guard (~1,190 lines); `netvapt_module/engines.rs` owns the nmap/RustScan/Naabu runners
+  and their parsers, and `netvapt_module/enrich.rs` owns the Windows ARP/OUI/PTR pass.
+  Move only: `profiles` stays reachable as `netvapt_module::profiles`, pinned by the
+  existing router tests.
 
 Pins: `overlapping_networks_are_recognised_in_both_directions`,
 `overlapping_networks_cannot_run_at_once`,
