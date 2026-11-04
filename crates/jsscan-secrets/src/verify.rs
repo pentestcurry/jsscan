@@ -186,7 +186,7 @@ pub const FAILURE_FIXTURES: [(&str, &str); 6] = [
 /// four rows (DeepSeek, Vercel and Netlify too). The port lists all four, because the
 /// list exists to say why a row cannot claim rejection and three of them would otherwise
 /// have no reason at all.
-pub const UNPINNED_FAILURE_BODIES: [(&str, &str); 4] = [
+pub const UNPINNED_FAILURE_BODIES: [(&str, &str); 5] = [
     (
         "posthog_api_key",
         "note 26 names a PostHog error body but does not pin its shape",
@@ -203,6 +203,10 @@ pub const UNPINNED_FAILURE_BODIES: [(&str, &str); 4] = [
         "netlify_access_token",
         "the measured failure answer is a status, not a pinned body",
     ),
+    (
+        "firebase_database_url",
+        "no 401/403 body has been captured from RTDB; a status alone is inconclusive",
+    ),
 ];
 
 /// Rows whose provider reference URL the research does not pin.
@@ -212,7 +216,7 @@ pub const UNPINNED_DOC_URLS: [(&str, &str); 1] = [(
 )];
 
 /// Every type the pass may probe: the table's types plus the special shapes.
-pub const VERIFIABLE: [&str; 53] = [
+pub const VERIFIABLE: [&str; 54] = [
     "github_token",
     "slack_token",
     "stripe_secret_key",
@@ -266,6 +270,7 @@ pub const VERIFIABLE: [&str; 53] = [
     "clerk_secret_key",
     "pdfshift_api_key",
     "pdflayer_api_key",
+    "firebase_database_url",
 ];
 
 /// Is this detector type covered by the active verifier?
@@ -670,8 +675,25 @@ pub fn table() -> &'static [Check] {
             .bearer("Authorization")
             .failure(r#""message""#)
             .doc("https://grafana.com/docs/grafana/latest/administration/service-accounts/"),
+            Check::new(
+                &["firebase_database_url"],
+                Endpoint::FromValue(firebase_database_endpoint),
+            )
+            // A 200 means the database answered anonymously: the impact, not just
+            // the URL. No failure body is pinned yet, so a 401 stays inconclusive.
+            .failure_unpinned()
+            .doc("https://firebase.google.com/docs/database/rest/retrieve-data"),
         ]
     })
+}
+
+/// The RTDB read-only probe. The endpoint builder re-validates the host, so a
+/// crafted value can never aim the request at another address.
+fn firebase_database_endpoint(value: &str) -> String {
+    if !crate::patterns::core_mid::valid_firebase_database_url(value) {
+        return String::new();
+    }
+    format!("{}/.json?shallow=true", value.trim_end_matches('/'))
 }
 
 fn index() -> &'static HashMap<&'static str, usize> {
@@ -1759,6 +1781,45 @@ mod tests {
         let (verified, detail) = run_check(check, "key", &context, &mut fake);
         assert!(!verified);
         assert_eq!(detail, "inconclusive (failure body unpinned)");
+    }
+
+    #[test]
+    fn a_firebase_database_url_probes_only_an_rtdb_host() {
+        let check = verifier_for("firebase_database_url").expect("row");
+        let mut fake = Fake::new(|request: &ProbeRequest| {
+            assert!(
+                request.url.ends_with("/.json?shallow=true"),
+                "{}",
+                request.url
+            );
+            Some(ProbeResponse {
+                status: 200,
+                body: br#"{"users":true}"#.to_vec(),
+            })
+        });
+        let (verified, detail) = run_check(
+            check,
+            "https://acme-default-rtdb.firebaseio.com",
+            &Context::new(),
+            &mut fake,
+        );
+        assert!(verified, "{detail}");
+        assert_eq!(fake.requests.len(), 1);
+        assert_eq!(fake.requests[0].method, "GET");
+
+        let mut crafted = Fake::new(|_request: &ProbeRequest| ok(200));
+        let (verified, detail) = run_check(
+            check,
+            "https://acme.firebaseio.com.evil.test",
+            &Context::new(),
+            &mut crafted,
+        );
+        assert!(!verified);
+        assert_eq!(detail, "no endpoint");
+        assert!(
+            crafted.requests.is_empty(),
+            "a crafted host is never dialed"
+        );
     }
 
     #[test]

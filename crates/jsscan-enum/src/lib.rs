@@ -16,6 +16,7 @@ use url::Url;
 
 pub mod compare;
 pub mod discover;
+pub mod fabricate;
 pub mod resolve;
 pub mod sources;
 pub mod tools;

@@ -426,6 +426,31 @@ mod tests {
     use super::*;
     use base64::Engine as _;
 
+    #[test]
+    fn a_firebase_database_url_is_detected_and_a_crafted_host_is_not() {
+        let found = extract(
+            b"const url='https://acme-default-rtdb.firebaseio.com';",
+            "https://app.test/app.js",
+        );
+        assert!(
+            found
+                .iter()
+                .any(|hit| hit.type_name == "firebase_database_url"),
+            "{found:?}"
+        );
+
+        let crafted = extract(
+            b"const url='https://acme.firebaseio.com.evil.test';",
+            "https://app.test/app.js",
+        );
+        assert!(
+            !crafted
+                .iter()
+                .any(|hit| hit.type_name == "firebase_database_url"),
+            "the suffix must be the host's own"
+        );
+    }
+
     /// A Supabase-shaped JWT: three base64url segments, the payload carrying `role`.
     fn jwt(role: &str) -> String {
         let header = base64::engine::general_purpose::URL_SAFE_NO_PAD

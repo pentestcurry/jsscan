@@ -258,9 +258,9 @@ var verifierChecks = []Check{
 		DocURL:      "https://developer.okta.com/docs/guides/create-an-api-token/main/",
 	},
 	{
-		Types:               []string{"netlify_access_token"},
-		URLFunc:             func() string { return netlifyUserURL },
-		AuthHeader:          "Authorization", AuthPrefix: "Bearer ",
+		Types:      []string{"netlify_access_token"},
+		URLFunc:    func() string { return netlifyUserURL },
+		AuthHeader: "Authorization", AuthPrefix: "Bearer ",
 		FailureBodyUnpinned: true,
 		DocURL:              "https://open-api.netlify.com/",
 	},
@@ -356,6 +356,21 @@ var verifierChecks = []Check{
 		FailureBody: `"message"`,
 		DocURL:      "https://grafana.com/docs/grafana/latest/administration/service-accounts/",
 	},
+	{
+		Types: []string{"firebase_database_url"},
+		URLValue: func(v string) string {
+			// Re-validate the host here too: the detector's validator is the first
+			// line, this is the one that decides what gets dialed.
+			if !validFirebaseDatabaseURL(v) {
+				return ""
+			}
+			return strings.TrimSuffix(v, "/") + "/.json?shallow=true"
+		},
+		// A 200 means the database answered anonymously: the impact, not just the
+		// URL. No failure body is pinned, so a 401 stays inconclusive.
+		FailureBodyUnpinned: true,
+		DocURL:              "https://firebase.google.com/docs/database/rest/retrieve-data",
+	},
 }
 
 // failureFixtures are the decisive failure bodies. Each is the provider's own
@@ -376,7 +391,8 @@ var failureFixtures = map[string]string{
 // unpinnedFailureBodies are the rows whose provider error body the research has
 // not pinned. They must not claim "rejected" from an unverified shape.
 var unpinnedFailureBodies = map[string]string{
-	"posthog_api_key": "note 26 names a PostHog error body but does not pin its shape",
+	"posthog_api_key":       "note 26 names a PostHog error body but does not pin its shape",
+	"firebase_database_url": "no 401/403 body has been captured from RTDB; a status alone is inconclusive",
 }
 
 // unpinnedDocURLs are fixture rows whose provider reference the research does

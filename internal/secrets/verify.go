@@ -129,6 +129,7 @@ var verifiableTypes = map[string]bool{
 	"clerk_secret_key":            true,
 	"pdfshift_api_key":            true,
 	"pdflayer_api_key":            true,
+	"firebase_database_url":       true,
 	// Deliberately absent from the long tail: microsoft_teams_webhook (a
 	// webhook answers a GET with an error whether or not it is live, and the
 	// only way to know is to post, which the rules forbid), the keyword-

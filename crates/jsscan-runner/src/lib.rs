@@ -284,6 +284,7 @@ where
     // borrowing trivial and has the side benefit that a source that fails costs nothing
     // extra: its body is simply absent from the map.
     let mut seeds: Vec<String> = seeds.to_vec();
+    let seed_prefix_len = seeds.len();
     if options.enumerate && !options.domain.is_empty() {
         type Parse =
             fn(&str, &str, &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result<Vec<String>, String>;
@@ -398,11 +399,17 @@ where
         // The external enumerators run concurrently with each other and are bounded
         // per tool, so one slow or broken binary cannot hold up the rest. The list
         // lives on the scan row (the request's options), not on this in-memory job.
-        let external_tools = jsscan_store::read_scan::load_scan_row(store, scan_id)
+        let scan_row = jsscan_store::read_scan::load_scan_row(store, scan_id)
             .ok()
-            .flatten()
-            .map(|scan| scan.options.tools)
+            .flatten();
+        let external_tools = scan_row
+            .as_ref()
+            .map(|scan| scan.options.tools.clone())
             .unwrap_or_default();
+        let unlimited = scan_row
+            .as_ref()
+            .map(|scan| scan.options.unlimited)
+            .unwrap_or(false);
         for (source, names) in crate::tools::run_selected(
             &options.domain,
             &external_tools,
@@ -424,6 +431,60 @@ where
             }
             eprintln!("enumeration: {source} contributed {count} name(s)");
         }
+        // A source that generates names can inflate a run without bound. Only an
+        // authoritative NXDOMAIN drops a candidate; a timeout or an empty answer keeps
+        // it. `unlimited` lifts the pass, as in Go.
+        let mut filter_report = jsscan_enum::fabricate::FilterReport::default();
+        if !name_sources.is_empty() && !unlimited {
+            let names: Vec<jsscan_enum::resolve::Name> = name_sources
+                .iter()
+                .map(|(name, sources)| jsscan_enum::resolve::Name {
+                    name: name.clone(),
+                    sources: sources.iter().cloned().collect(),
+                })
+                .collect();
+            let (kept, report) = jsscan_enum::fabricate::filter_unresolvable(
+                &names,
+                &GuardedResolver,
+                &jsscan_enum::fabricate::FilterOptions::default(),
+            );
+            if report.dropped > 0 {
+                name_sources = kept
+                    .iter()
+                    .map(|name| {
+                        (
+                            name.name.clone(),
+                            name.sources.iter().cloned().collect::<BTreeSet<String>>(),
+                        )
+                    })
+                    .collect();
+                seeds.truncate(seed_prefix_len);
+                for name in &kept {
+                    seeds.push(format!("https://{}/", name.name));
+                }
+                let shapes: Vec<String> = report
+                    .families
+                    .iter()
+                    .take(3)
+                    .map(|family| format!("{} ×{}", family.template, family.size))
+                    .collect();
+                let warning = format!(
+                    "enum: dropped {} name(s) the resolver says do not exist ({} candidate(s) checked, {} unverified); shapes: {}",
+                    report.dropped,
+                    report.candidates,
+                    report.unverified,
+                    shapes.join(", ")
+                );
+                eprintln!("{warning}");
+                let mut existing = store.warnings(scan_id).unwrap_or_default();
+                if !existing.contains(&warning) {
+                    existing.push(warning);
+                    let _ = store.set_warnings(scan_id, Some(&existing));
+                }
+            }
+            filter_report = report;
+        }
+
         if !name_sources.is_empty() {
             let rows: Vec<(String, Vec<String>)> = name_sources
                 .iter()
@@ -483,14 +544,14 @@ where
                     }
                 }
             }
-            let summary = json!({
+            let mut summary = json!({
                 "wildcarded": false,
                 "counts": {
                     "collected": discovered,
                     "unique": name_sources.len(),
                     "confirmed": confirmed,
                     "sole": sole,
-                    "dropped_unresolvable": 0,
+                    "dropped_unresolvable": filter_report.dropped,
                 },
                 "source_counts": source_raw_counts,
                 "source_name_counts": source_name_counts,
@@ -498,6 +559,10 @@ where
                 "source_resolves": report.source_resolves,
                 "source_totals": report.source_totals,
             });
+            if filter_report.candidates > 0 {
+                summary["dropped"] =
+                    serde_json::to_value(&filter_report).unwrap_or(serde_json::Value::Null);
+            }
             if let Err(error) = jsscan_store::set_enum_summary(store, scan_id, &summary) {
                 eprintln!("enumeration summary not stored: {error}");
             }
@@ -1452,7 +1517,15 @@ pub fn scan_and_store(store: &Store, scan_id: &str, url: &str, body: &[u8]) -> u
     }
     let writer = jsscan_store::BatchWriter::new(store.clone(), scan_id, 0, Duration::ZERO);
     let mut written = 0;
+    let mut suppressed = 0usize;
     for hit in &hits {
+        // A value that cannot authenticate (a publishable Stripe/Mapbox key, the
+        // GA4 measurement secret) is not a finding. It still counts, so the
+        // operator sees what the gate removed.
+        if jsscan_secrets::is_public_by_design(hit.type_name, &hit.value).is_some() {
+            suppressed += 1;
+            continue;
+        }
         let Ok(row) = serde_json::from_value::<SecretRow>(json!({
             "type": hit.type_name,
             "value": hit.value,
@@ -1463,6 +1536,9 @@ pub fn scan_and_store(store: &Store, scan_id: &str, url: &str, body: &[u8]) -> u
             "description": hit.description,
             "entropy": hit.entropy,
             "confidence": hit.confidence,
+            // Advisory only: a publishable or test key is meant to be in the
+            // bundle, so the row says so. Severity is left exactly as detected.
+            "note": jsscan_secrets::note_for(hit.type_name, &hit.value),
         })) else {
             continue;
         };
@@ -1473,6 +1549,16 @@ pub fn scan_and_store(store: &Store, scan_id: &str, url: &str, body: &[u8]) -> u
     if let Err(error) = writer.flush() {
         eprintln!("secret rows not stored for {url}: {error}");
         return 0;
+    }
+    if suppressed > 0 {
+        let warning = format!(
+            "{suppressed} public-by-design value(s) not stored as findings (publishable / GA4 measurement)"
+        );
+        let mut existing = store.warnings(scan_id).unwrap_or_default();
+        if !existing.contains(&warning) {
+            existing.push(warning);
+            let _ = store.set_warnings(scan_id, Some(&existing));
+        }
     }
     written
 }
@@ -1561,6 +1647,31 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].source_url, "https://a.test/app.js");
         assert!(rows[0].value.starts_with("ghp_"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_publishable_key_is_gated_and_counted_not_stored() {
+        let (store, path) = temp_store("publishable");
+        let options: Options =
+            serde_json::from_value(json!({ "domain": "a.test" })).expect("options");
+        store.create_scan("scan-pub", &options).expect("create");
+
+        let body = b"const k = 'pk_live_0123456789abcdefghijklmn';";
+        let written = scan_and_store(&store, "scan-pub", "https://a.test/app.js", body);
+        assert_eq!(written, 0, "a publishable key cannot authenticate");
+        assert!(jsscan_store::load_secrets(&store, "scan-pub")
+            .expect("load")
+            .is_empty());
+        assert!(
+            store
+                .warnings("scan-pub")
+                .unwrap_or_default()
+                .iter()
+                .any(|warning| warning.contains("public-by-design")),
+            "the suppression is counted in a warning"
+        );
 
         let _ = std::fs::remove_file(&path);
     }

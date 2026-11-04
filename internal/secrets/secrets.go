@@ -389,6 +389,16 @@ var corePatterns = []pattern{
 		description: "Firebase API key",
 	},
 	{
+		// The impact value, not the web API key: a readable database URL is what
+		// makes a Firebase project a finding. The trailing boundary keeps a longer
+		// host from being reported as the provider domain.
+		regex:       regexp.MustCompile(`(https://[a-z0-9-]+\.(?:firebaseio\.com|firebasedatabase\.app))(?:[/"'\s]|$)`),
+		typeName:    "firebase_database_url",
+		severity:    "high",
+		description: "Firebase Realtime Database URL",
+		validator:   validFirebaseDatabaseURL,
+	},
+	{
 		regex:       regexp.MustCompile(`(?i)google[_-]?api[_-]?key["']?\s*[:=]\s*["']?([a-zA-Z0-9_\-]{30,})["']?`),
 		typeName:    "google_api_key",
 		severity:    "high",
@@ -1433,6 +1443,34 @@ func capDecodedSeverity(severity string) string {
 		return "medium"
 	}
 	return severity
+}
+
+// validFirebaseDatabaseURL accepts one lowercase label under one of the two
+// provider domains. The verifier reuses this before building the probe URL, so
+// a crafted value can never aim the request at another host.
+func validFirebaseDatabaseURL(value string) bool {
+	rest, ok := strings.CutPrefix(value, "https://")
+	if !ok {
+		return false
+	}
+	host := rest
+	if i := strings.IndexByte(host, '/'); i >= 0 {
+		host = host[:i]
+	}
+	label, ok := strings.CutSuffix(host, ".firebaseio.com")
+	if !ok {
+		label, ok = strings.CutSuffix(host, ".firebasedatabase.app")
+	}
+	if !ok || label == "" || len(label) > 63 {
+		return false
+	}
+	for i := 0; i < len(label); i++ {
+		c := label[i]
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+			return false
+		}
+	}
+	return label[0] != '-' && label[len(label)-1] != '-'
 }
 
 // ExtractSecrets finds the credentials in a body. It runs every detector,

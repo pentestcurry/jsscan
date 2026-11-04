@@ -126,6 +126,18 @@ pub fn core_mid_patterns() -> &'static [Pattern] {
                 "critical",
                 "Google service account credential",
             ),
+            {
+                // The impact value, not the web API key: a readable database URL is
+                // what makes a Firebase project a finding.
+                let mut pattern = plain(
+                    r#"(https://[a-z0-9-]+\.(?:firebaseio\.com|firebasedatabase\.app))(?:[/"'\s]|$)"#,
+                    "firebase_database_url",
+                    "high",
+                    "Firebase Realtime Database URL",
+                );
+                pattern.validate = Some(valid_firebase_database_url);
+                pattern
+            },
             plain(
                 r"https://hooks\.slack\.com/services/[A-Za-z0-9/]{20,}",
                 "slack_webhook",
@@ -160,6 +172,29 @@ pub fn core_mid_patterns() -> &'static [Pattern] {
             ),
         ]
     })
+}
+
+/// A Firebase RTDB host is one lowercase label under one of the two provider
+/// domains. The verifier reuses this check before it builds the probe URL, so a
+/// crafted value can never aim the request at another host.
+pub(crate) fn valid_firebase_database_url(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    let Some(label) = host
+        .strip_suffix(".firebaseio.com")
+        .or_else(|| host.strip_suffix(".firebasedatabase.app"))
+    else {
+        return false;
+    };
+    !label.is_empty()
+        && label.len() <= 63
+        && label
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        && !label.starts_with('-')
+        && !label.ends_with('-')
 }
 
 #[allow(clippy::expect_used)]
