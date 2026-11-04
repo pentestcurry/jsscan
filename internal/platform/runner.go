@@ -1845,6 +1845,9 @@ func (r *Runner) run(ctx context.Context, id string, opts Options) (bool, error)
 	r.emit(id, "enumerating", 45, fmt.Sprintf("found %d unique names", len(hostList)))
 
 	if !opts.Live {
+		// An enum-only scan is a legitimate mode, but a terminal row with zero
+		// hosts looked identical to a complete scan. Say so on the record.
+		r.persistWarnings(id, "live check skipped — this scan enumerated names only; no host was probed and nothing was crawled")
 		r.emit(id, "done", 100, "enumeration complete (live check skipped)")
 		return false, nil
 	}

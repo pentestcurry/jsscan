@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"testing"
+
+	"jsscan/internal/platform"
 )
 
 // Only the dashboard's start form opts into the harness-policy auto-draft.
@@ -65,5 +67,25 @@ func TestCreateScanAutoPolicyHeader(t *testing.T) {
 	}
 	if sc.Options.AutoPolicy {
 		t.Fatal("a JSON body field enabled auto_policy without the dashboard header")
+	}
+}
+
+// An omitted live key is the dashboard's checked default, not "skip probing".
+// An explicit false stays an intentional enum-only scan.
+func TestCreateScanDefaultsLiveWhenAbsent(t *testing.T) {
+	absent := applyScanDefaults(
+		platform.Options{Domain: "app.example.com"},
+		map[string]json.RawMessage{},
+	)
+	if !absent.Live {
+		t.Fatal("absent live must default to true")
+	}
+
+	explicit := applyScanDefaults(
+		platform.Options{Domain: "app.example.com"},
+		map[string]json.RawMessage{"live": json.RawMessage("false")},
+	)
+	if explicit.Live {
+		t.Fatal("an explicit live:false is an intentional enum-only scan")
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -71,11 +72,22 @@ func (s *server) scanExists(w http.ResponseWriter, id string) bool {
 }
 
 func (s *server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
-	var opts platform.Options
-	if err := json.NewDecoder(r.Body).Decode(&opts); err != nil {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid JSON body"))
 		return
 	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid JSON body"))
+		return
+	}
+	var opts platform.Options
+	if err := json.Unmarshal(body, &opts); err != nil {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid JSON body"))
+		return
+	}
+	opts = applyScanDefaults(opts, raw)
 	opts.Domain = strings.TrimSpace(strings.ToLower(opts.Domain))
 	if opts.Domain == "" {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("domain is required"))
@@ -94,6 +106,18 @@ func (s *server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 	}
 	s.runner.Start(context.Background(), id, opts)
 	writeJSON(w, http.StatusAccepted, map[string]any{"id": sc.ID, "status": sc.Status})
+}
+
+// applyScanDefaults fills the one field whose absence used to mean "enumerate
+// only". The dashboard's live checkbox is checked by default; before this, a
+// body that simply omitted the key stored live:false and the scan finished
+// "done" with 0 hosts. An explicit "live": false is still an intentional
+// enum-only run.
+func applyScanDefaults(opts platform.Options, raw map[string]json.RawMessage) platform.Options {
+	if _, present := raw["live"]; !present {
+		opts.Live = true
+	}
+	return opts
 }
 
 func (s *server) handleGetScan(w http.ResponseWriter, r *http.Request) {

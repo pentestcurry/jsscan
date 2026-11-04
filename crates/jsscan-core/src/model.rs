@@ -78,6 +78,10 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// What the UI/API posts to start a scan.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Options {
@@ -103,7 +107,10 @@ pub struct Options {
         serialize_with = "empty_vec_as_null"
     )]
     pub tools: Vec<String>,
-    #[serde(default)]
+    /// The dashboard's live checkbox is checked by default. An omitted key means
+    /// "probe", not "enumerate only"; an explicit false stays an enum-only scan.
+    /// (The Rust pipeline does not branch on this yet — recorded divergence.)
+    #[serde(default = "default_true")]
     pub live: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_config: Option<serde_json::Value>,
@@ -621,4 +628,21 @@ pub struct ScanListItem {
     pub progress: Option<Event>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub progress_at: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_omitted_live_key_deserialises_true() {
+        let omitted: Options =
+            serde_json::from_value(serde_json::json!({"domain": "a.test"})).expect("options");
+        assert!(omitted.live, "an absent key is the dashboard default");
+
+        let explicit: Options =
+            serde_json::from_value(serde_json::json!({"domain": "a.test", "live": false}))
+                .expect("options");
+        assert!(!explicit.live, "an explicit false stays enum-only");
+    }
 }
