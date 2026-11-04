@@ -952,6 +952,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_registered_worker_keeps_a_delete_waiting_until_it_unwinds() {
+        let id = "run-wait-unit";
+        let flag = register_cancel(id);
+        assert!(
+            !wait_stopped(id, std::time::Duration::from_millis(50)),
+            "a registered worker is still writing"
+        );
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        unregister_cancel(id);
+        assert!(
+            wait_stopped(id, std::time::Duration::from_millis(50)),
+            "the unwound worker is gone"
+        );
+    }
+
+    #[test]
     fn overlapping_networks_cannot_run_at_once() {
         let guard = RunGuard::default();
         let wide = jsscan_netvapt::validate_cidr("192.168.1.0/24").expect("wide");

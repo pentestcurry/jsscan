@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"jsscan/internal/netvapt"
 )
@@ -170,6 +171,21 @@ func TestBeginNetRunRejectsOverlap(t *testing.T) {
 	s.endNetRun("wide")
 	if _, ok := s.beginNetRun("narrow", narrow); !ok {
 		t.Fatal("the released claim must stop conflicting")
+	}
+}
+
+func TestWaitNetRunTimesOutWhileClaimed(t *testing.T) {
+	s := &server{}
+	prefix := netip.MustParsePrefix("192.168.1.0/24")
+	if _, ok := s.beginNetRun("wait-unit", prefix); !ok {
+		t.Fatal("claim failed")
+	}
+	if s.waitNetRun("wait-unit", 50*time.Millisecond) {
+		t.Fatal("a claimed run must not read as stopped")
+	}
+	s.endNetRun("wait-unit")
+	if !s.waitNetRun("wait-unit", 50*time.Millisecond) {
+		t.Fatal("a released run must read as stopped")
 	}
 }
 

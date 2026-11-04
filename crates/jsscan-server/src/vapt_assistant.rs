@@ -5313,7 +5313,7 @@ fn spawn_chain_worker(store: &Store, engagement: &Engagement) -> Result<bool, St
 /// Called once, before the listener binds, so a resumed worker cannot race a
 /// request that starts the same chain.
 pub fn resume_interrupted_chains(store: &Store) -> usize {
-    let engagements = match store.list_engagements(200) {
+    let engagements = match store.engagements_with_pending_checks() {
         Ok(engagements) => engagements,
         Err(error) => {
             eprintln!("netvapt: cannot list engagements for chain recovery: {error}");
@@ -5322,16 +5322,6 @@ pub fn resume_interrupted_chains(store: &Store) -> usize {
     };
     let mut resumed = 0;
     for engagement in engagements {
-        if engagement.authorization.trim().is_empty() {
-            continue;
-        }
-        let rows = match store.hypotheses(&engagement.id) {
-            Ok(rows) => rows,
-            Err(_) => continue,
-        };
-        if !has_pending_safe_check(&rows) {
-            continue;
-        }
         match spawn_chain_worker(store, &engagement) {
             Ok(true) => {
                 resumed += 1;
@@ -5348,18 +5338,6 @@ pub fn resume_interrupted_chains(store: &Store) -> usize {
         }
     }
     resumed
-}
-
-/// The chain's next step: a safe, unrun, non-dismissed hypothesis with a real
-/// check attached. Factored out so the resume predicate is testable without
-/// spawning a worker or touching the network.
-fn has_pending_safe_check(rows: &[Hypothesis]) -> bool {
-    rows.iter().any(|row| {
-        row.check_class == "safe"
-            && row.check_status == "none"
-            && !row.check_id.is_empty()
-            && !matches!(row.status.as_str(), "confirmed" | "dismissed")
-    })
 }
 
 /// `POST /api/m/netvapt/engagements/{id}/authorization` — record the operator's
@@ -6198,54 +6176,6 @@ pub fn report(store: Option<&Store>, id: &str, request: &Request) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_chain_resumes_only_on_a_pending_safe_check() {
-        let row = |status: &str, class: &str, check_status: &str, check_id: &str| Hypothesis {
-            id: "h".into(),
-            engagement_id: "e".into(),
-            host: "192.168.1.10".into(),
-            claim: String::new(),
-            rationale: String::new(),
-            confidence: "medium".into(),
-            severity: "high".into(),
-            status: status.into(),
-            fingerprint: "fp".into(),
-            check_action: String::new(),
-            created_at: String::new(),
-            updated_at: String::new(),
-            port: 445,
-            proto: "tcp".into(),
-            service: "microsoft-ds".into(),
-            check_id: check_id.into(),
-            check_class: class.into(),
-            check_status: check_status.into(),
-            check_result: String::new(),
-        };
-
-        assert!(has_pending_safe_check(&[row(
-            "proposed",
-            "safe",
-            "none",
-            "smb2-security-mode"
-        )]));
-        assert!(
-            !has_pending_safe_check(&[row("dismissed", "safe", "none", "smb2-security-mode")]),
-            "a dismissed hypothesis is not retried"
-        );
-        assert!(
-            !has_pending_safe_check(&[row("proposed", "manual", "none", "smb2-security-mode")]),
-            "manual checks never ride the automated chain"
-        );
-        assert!(
-            !has_pending_safe_check(&[row("proposed", "safe", "done", "smb2-security-mode")]),
-            "a finished check is not pending"
-        );
-        assert!(
-            !has_pending_safe_check(&[row("proposed", "safe", "none", "")]),
-            "a hypothesis without a check id has nothing to run"
-        );
-    }
 
     #[test]
     fn mobile_fingerprint_uses_names_and_lockdownd() {

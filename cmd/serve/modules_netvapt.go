@@ -25,12 +25,15 @@ import (
 type netvaptModule struct{ srv *server }
 
 func (m netvaptModule) Descriptor() module.Descriptor {
+	// The Go server implements discovery, scope and the runs list only. The
+	// engagement/assistant pages are Rust-reference; pointing Home at them would
+	// land on routes this server does not serve.
 	return module.Descriptor{
 		ID:       "netvapt",
-		Name:     "VAPT Assistant",
-		Summary:  "Engagement-first network VAPT: discover devices, set scope, run advanced recon, and reason over the evidence with hypotheses and a token budget.",
+		Name:     "Network Recon",
+		Summary:  "LAN discovery: passive-first device inventory, service/TLS identity, and the discovery hand-off.",
 		Category: "Network VAPT",
-		Home:     "#/m/netvapt/engagements",
+		Home:     "#/m/netvapt",
 	}
 }
 

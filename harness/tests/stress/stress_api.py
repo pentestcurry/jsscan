@@ -135,7 +135,7 @@ st, fp, _ = jreq("GET", f"/api/scans/{SCAN_ID}/fingerprint")
 check("GET /fingerprint", st == 200 and "urls" in fp and "secrets" in fp, f"{st} {fp}")
 check("the fingerprint's url count matches the endpoint", fp.get("urls") == len(url_rows), f"{fp.get('urls')} vs {len(url_rows)}")
 
-for path in ["/tls", "/nuclei", "/authdiff", "/events"]:
+for path in ["/tls", "/nuclei", "/authdiff", "/events", "/source-names", "/module-exports"]:
     st, body, _ = jreq("GET", f"/api/scans/{SCAN_ID}{path}")
     check(f"GET {path}", st == 200, f"{st} {str(body)[:120]}")
 
@@ -285,7 +285,7 @@ check("DELETE /api/agent/events (scoped)", st == 200, f"{st} {str(body)[:150]}")
 section("error surface")
 bogus = "00000000000000000000000000000000"
 for path in ["", "/urls", "/params", "/findings", "/fingerprint", "/report", "/tls",
-             "/nuclei", "/authdiff", "/events", "/evidence"]:
+             "/nuclei", "/authdiff", "/events", "/evidence", "/source-names", "/module-exports"]:
     st, body, _ = jreq("GET", f"/api/scans/{bogus}{path}")
     check(f"a bogus scan id on {path or '/'} is a 404", st == 404, f"{st} {str(body)[:100]}")
 

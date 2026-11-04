@@ -71,8 +71,8 @@ func TestModulesEndpointListsEveryToolWithOneDefault(t *testing.T) {
 	if m := seen["jsscan"]; !m.Default || m.Home != "#/scan" || m.Category != "Web / AppSec" {
 		t.Errorf("jsscan descriptor = %+v", m)
 	}
-	if m := seen["netvapt"]; m.Default || m.Name != "VAPT Assistant" ||
-		m.Home != "#/m/netvapt/engagements" || m.Category != "Network VAPT" {
+	if m := seen["netvapt"]; m.Default || m.Name != "Network Recon" ||
+		m.Home != "#/m/netvapt" || m.Category != "Network VAPT" {
 		t.Errorf("netvapt descriptor = %+v", m)
 	}
 }

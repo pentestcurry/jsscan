@@ -2119,7 +2119,15 @@ mod tests {
         let app = App::new(Some(store));
 
         for kind in [
-            "urls", "secrets", "params", "hosts", "names", "nuclei", "authdiff",
+            "urls",
+            "secrets",
+            "params",
+            "hosts",
+            "names",
+            "nuclei",
+            "authdiff",
+            "source-names",
+            "module-exports",
         ] {
             let response = app.handle(&Request::new("GET", &format!("/api/scans/s1/{kind}")));
             assert_eq!(

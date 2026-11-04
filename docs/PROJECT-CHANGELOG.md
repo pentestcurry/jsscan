@@ -5902,4 +5902,23 @@ The per-port coverage table now has a **Local owner** column fed by `local-attri
 Log svchost, `49668` `spoolsv`, and `49682` `services`. The static unresolved-port hint map was
 removed; the unresolved table now uses the runtime process owner instead of hardcoded guesses.
 
+### 3.210 Netvapt one-pass close-out (2026-11-04)
+
+The netvapt/VAPT module closed its remaining gaps in one pass. TLS identity travels end to
+end: the helper's certificate read (subject, issuer, not-after as RFC3339 from the DER
+timestamp) rides the optional protocol-v1 service event, both decoders merge it onto the
+port, both stores persist it, and the run view shows it. Interrupted safe checks are now
+requeued (`running → none`) instead of failed, so the resumed chain retries them; the spawn
+result distinguishes started / already-running / failed. On-link runs skip the Windows
+ARP/OUI pass and keep the bounded PTR batch. The Go module gained the same safety/TLS
+parity: startup recovery, the prefix-overlap guard, `POST /runs/{id}/stop`, cancel-and-wait
+delete (409 instead of orphan rows), identity/service/TLS fields and the full port view.
+The VAPT assistant/engagement flow remains Rust-only by decision.
+
+Startup resume no longer reads a 200-row list: `engagements_with_pending_checks()` selects
+authorised engagements with an unrun safe check directly, and the Go descriptor now names
+the routes that server actually serves (`Network Recon`, home `#/m/netvapt`). The smoke
+rig covers the two triage endpoints (`/source-names`, `/module-exports`) on both the read
+and 404 surfaces.
+
 

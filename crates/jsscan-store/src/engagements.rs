@@ -161,6 +161,35 @@ fn row_to_engagement(row: &rusqlite::Row<'_>) -> rusqlite::Result<Engagement> {
     })
 }
 
+/// The engagement projection shared by every list read. Keep the column order in
+/// step with [`row_to_engagement`]; duplicating it is how the two drift.
+const ENGAGEMENT_ROWS: &str =
+    "SELECT e.id, e.name, e.cidr, e.iface, e.authorization, e.token_budget,
+            e.tokens_used, e.cache_hits, e.status, e.created_at,
+            (SELECT COUNT(*) FROM engagement_hypotheses h
+              WHERE h.engagement_id=e.id
+                AND (h.check_id = ''
+                     OR h.check_id NOT IN ('service-exposed','service-connect')
+                     OR NOT EXISTS (
+                       SELECT 1 FROM engagement_hypotheses s
+                       WHERE s.engagement_id=h.engagement_id
+                         AND s.host=h.host AND s.port=h.port
+                         AND s.check_id != ''
+                         AND s.check_id NOT IN ('service-exposed','service-connect')
+                     ))),
+            (SELECT COUNT(*) FROM engagement_findings f
+              WHERE f.engagement_id=e.id),
+            (SELECT COUNT(*) FROM engagement_assistant_runs ar
+              WHERE ar.engagement_id=e.id),
+            (SELECT COALESCE(SUM(ar.input_tokens),0)
+              FROM engagement_assistant_runs ar WHERE ar.engagement_id=e.id),
+            (SELECT COALESCE(SUM(ar.output_tokens),0)
+              FROM engagement_assistant_runs ar WHERE ar.engagement_id=e.id),
+            (SELECT COALESCE(SUM(ar.context_tokens),0)
+              FROM engagement_assistant_runs ar WHERE ar.engagement_id=e.id),
+            e.knowledge_version
+     FROM engagements e";
+
 impl Store {
     /// Insert a new engagement. The id is owned by the caller.
     pub fn create_engagement(&self, engagement: &Engagement) -> Result<()> {
@@ -227,34 +256,36 @@ impl Store {
     pub fn list_engagements(&self, limit: usize) -> Result<Vec<Engagement>> {
         let limit = if limit == 0 || limit > 200 { 50 } else { limit };
         let conn = self.read_db();
-        let mut stmt = conn.prepare(
-            "SELECT e.id, e.name, e.cidr, e.iface, e.authorization, e.token_budget,
-                    e.tokens_used, e.cache_hits, e.status, e.created_at,
-                    (SELECT COUNT(*) FROM engagement_hypotheses h
-                      WHERE h.engagement_id=e.id
-                        AND (h.check_id = ''
-                             OR h.check_id NOT IN ('service-exposed','service-connect')
-                             OR NOT EXISTS (
-                               SELECT 1 FROM engagement_hypotheses s
-                               WHERE s.engagement_id=h.engagement_id
-                                 AND s.host=h.host AND s.port=h.port
-                                 AND s.check_id != ''
-                                 AND s.check_id NOT IN ('service-exposed','service-connect')
-                             ))),
-                    (SELECT COUNT(*) FROM engagement_findings f
-                      WHERE f.engagement_id=e.id),
-                    (SELECT COUNT(*) FROM engagement_assistant_runs ar
-                      WHERE ar.engagement_id=e.id),
-                    (SELECT COALESCE(SUM(ar.input_tokens),0)
-                      FROM engagement_assistant_runs ar WHERE ar.engagement_id=e.id),
-                    (SELECT COALESCE(SUM(ar.output_tokens),0)
-                      FROM engagement_assistant_runs ar WHERE ar.engagement_id=e.id),
-                    (SELECT COALESCE(SUM(ar.context_tokens),0)
-                      FROM engagement_assistant_runs ar WHERE ar.engagement_id=e.id),
-                    e.knowledge_version
-             FROM engagements e ORDER BY e.created_at DESC LIMIT ?1",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "{ENGAGEMENT_ROWS} ORDER BY e.created_at DESC LIMIT ?1"
+        ))?;
         let rows = stmt.query_map([limit as i64], row_to_engagement)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Engagements that should have a chain running: authorisation on record and
+    /// at least one safe check still unrun. Startup resume uses this rather than a
+    /// capped list, so an old engagement is never skipped because it fell past 200.
+    pub fn engagements_with_pending_checks(&self) -> Result<Vec<Engagement>> {
+        let conn = self.read_db();
+        let mut stmt = conn.prepare(&format!(
+            "{ENGAGEMENT_ROWS}
+             WHERE e.authorization != ''
+               AND EXISTS (
+                 SELECT 1 FROM engagement_hypotheses h
+                 WHERE h.engagement_id=e.id
+                   AND h.check_class='safe'
+                   AND h.check_status='none'
+                   AND h.check_id != ''
+                   AND h.status NOT IN ('confirmed','dismissed')
+               )
+             ORDER BY e.created_at"
+        ))?;
+        let rows = stmt.query_map([], row_to_engagement)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -909,6 +940,77 @@ mod tests {
                 .finding_count,
             1
         );
+    }
+
+    #[test]
+    fn pending_chain_engagements_require_authorization_and_an_unrun_check() {
+        let dir = TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let stamp = now_rfc3339_nano();
+        let engagement = |id: &str, authorization: &str| Engagement {
+            id: id.into(),
+            name: "lab".into(),
+            cidr: "192.168.1.0/24".into(),
+            iface: "eth0".into(),
+            authorization: authorization.into(),
+            token_budget: 20_000,
+            tokens_used: 0,
+            cache_hits: 0,
+            status: "open".into(),
+            created_at: stamp.clone(),
+            knowledge_version: "test".into(),
+            hypothesis_count: 0,
+            finding_count: 0,
+            assistant_calls: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            context_tokens: 0,
+        };
+        let hypothesis =
+            |engagement: &str, status: &str, class: &str, check_status: &str, check_id: &str| {
+                Hypothesis {
+                    id: format!("{engagement}-h"),
+                    engagement_id: engagement.into(),
+                    host: "192.168.1.10".into(),
+                    claim: "check".into(),
+                    rationale: "why".into(),
+                    confidence: "medium".into(),
+                    severity: "high".into(),
+                    status: status.into(),
+                    fingerprint: "fp".into(),
+                    check_action: "action".into(),
+                    created_at: stamp.clone(),
+                    updated_at: stamp.clone(),
+                    port: 445,
+                    proto: "tcp".into(),
+                    service: "microsoft-ds".into(),
+                    check_id: check_id.into(),
+                    check_class: class.into(),
+                    check_status: check_status.into(),
+                    check_result: String::new(),
+                }
+            };
+
+        for (id, auth) in [("e1", "signed"), ("e2", ""), ("e3", "signed")] {
+            store.create_engagement(&engagement(id, auth)).expect("eng");
+        }
+        store
+            .add_hypothesis(&hypothesis("e1", "proposed", "safe", "none", "smb2"))
+            .expect("e1 row");
+        store
+            .add_hypothesis(&hypothesis("e2", "proposed", "safe", "none", "smb2"))
+            .expect("e2 row");
+        store
+            .add_hypothesis(&hypothesis("e3", "proposed", "safe", "done", "smb2"))
+            .expect("e3 row");
+
+        let pending = store.engagements_with_pending_checks().expect("pending");
+        assert_eq!(
+            pending.len(),
+            1,
+            "only e1 is authorised with an unrun check"
+        );
+        assert_eq!(pending[0].id, "e1");
     }
 
     #[test]
