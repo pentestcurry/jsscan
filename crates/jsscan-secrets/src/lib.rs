@@ -21,6 +21,9 @@ pub mod util;
 pub mod verify;
 pub mod verify_aws;
 
+#[cfg(test)]
+mod tests_port;
+
 pub use b64::{base64_blob_pattern, decode_base64_text};
 pub use confidence::determine_confidence;
 pub use decode::{decode_chunk, DecodedBlob};

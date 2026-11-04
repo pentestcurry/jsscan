@@ -5993,4 +5993,15 @@ router and constructors; the scan, VDP, agent and verify handlers moved to
 `app/routes_{scans,vdp,agent,verify}.rs` as `pub(super)` inherent methods, so the router calls
 them exactly as before. 82 runner and 150 server tests stay green.
 
+### 3.216 Secrets test port, first batch (2026-11-04)
+
+Thirty-nine of Go's 128 detection test functions are now transcribed into
+`crates/jsscan-secrets/src/tests_port.rs`, with the corpus helpers (`has_type`, `has_value`,
+`types_for`) and a real base64 encoder. The batch covers `secrets_test.go`, the
+feature/precision rules, base64 and the decode pass, the false-positive guards, the
+note/filter helpers and the JSON/corpus claims. All 39 pass against the Rust engine on the
+first run — the detector behaviour matches Go on these suites. Clippy is clean. The
+catalogue/knowledge, context-label, tier1, self-bench, discipline and per-provider verify
+suites remain.
+
 

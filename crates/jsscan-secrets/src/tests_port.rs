@@ -1,0 +1,728 @@
+//! Go's detection tests, ported. This batch covers the core extraction, the
+//! feature/precision rules, base64 and the decode pass, the note/filter helpers
+//! and the corpus claims — the P0 suites that need no fixtures or network.
+
+use base64::Engine;
+
+use crate::engine::{extract, extract_typed, Hit};
+use crate::{is_public_by_design, looks_like_identifier, note_for};
+
+const CORPUS_KEY: &str = "aB3xK9mQ7pR2wT8zL4vN6sY1";
+const URL: &str = "https://example.com/app.js";
+
+fn scan(body: &str) -> Vec<Hit> {
+    extract(body.as_bytes(), URL)
+}
+
+fn has_type(hits: &[Hit], ty: &str) -> bool {
+    hits.iter().any(|hit| hit.type_name == ty)
+}
+
+fn has_value(hits: &[Hit], value: &str) -> bool {
+    hits.iter().any(|hit| hit.value == value)
+}
+
+fn types_for<'a>(hits: &'a [Hit], value: &str) -> Vec<&'a str> {
+    hits.iter()
+        .filter(|hit| hit.value == value)
+        .map(|hit| hit.type_name)
+        .collect()
+}
+
+fn b64(value: &str) -> String {
+    base64::engine::general_purpose::STANDARD.encode(value.as_bytes())
+}
+
+#[test]
+fn test_extract_secrets() {
+    let found = scan(r#"const secret = "sk_live_abcdefghijklmnopqrstuvwxyz";"#);
+    assert!(!found.is_empty(), "expected at least one secret");
+}
+
+#[test]
+fn test_false_positive_scoped_to_value() {
+    let body = r#"const id="550e8400-e29b-41d4-a716-446655440000";const k="sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUAA";"#;
+    let found = scan(body);
+    assert!(
+        has_type(&found, "anthropic_api_key"),
+        "anthropic key suppressed by an unrelated UUID: {found:?}"
+    );
+}
+
+#[test]
+fn test_new_detector_patterns() {
+    let cases = [
+        (
+            "openai",
+            r#"x="sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd";"#,
+            "openai_api_key",
+        ),
+        (
+            "anthropic",
+            r#"x="sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUAA";"#,
+            "anthropic_api_key",
+        ),
+        (
+            "shopify",
+            r#"t="shpat_0123456789abcdef0123456789abcdef";"#,
+            "shopify_access_token",
+        ),
+        (
+            "npm",
+            r#"n="npm_0123456789abcdefghijklmnopqrstuvwxyz";"#,
+            "npm_token",
+        ),
+        (
+            "stripe_webhook",
+            r#"s="whsec_0123456789abcdef0123456789abcdef";"#,
+            "stripe_webhook_secret",
+        ),
+        (
+            "google",
+            r#"g="AIzaSyA0123456789abcdefghijklmnopqrstuvw";"#,
+            "google_api_key",
+        ),
+    ];
+    for (name, body, want) in cases {
+        let found = scan(body);
+        assert!(
+            has_type(&found, want),
+            "{name}: missing {want} in {found:?}"
+        );
+    }
+}
+
+#[test]
+fn test_common_word_junk_rejected() {
+    for junk in ["myApiKeyForTestingUserAccount", "s3cRETsampLEvaluE12345x"] {
+        let found = scan(&format!(r#"var k="{junk}";"#));
+        assert!(
+            found.is_empty(),
+            "sample-style value {junk:?} reported: {found:?}"
+        );
+    }
+    let real = "Xk7Bp2Qr9WmT5NvJ3HzLd4Fq";
+    let found = scan(&format!(r#"var k="{real}";"#));
+    assert!(
+        has_value(&found, real),
+        "real random value not reported: {found:?}"
+    );
+}
+
+#[test]
+fn test_high_entropy_escapes_word_filter() {
+    let value = "grQ9mT4kZ7xWpNbR2vJcLd5Yh8sF3uE6token1qA0zB";
+    let found = scan(&format!(r#"var k="{value}";"#));
+    assert!(
+        has_value(&found, value),
+        "high-entropy value containing a word was dropped: {found:?}"
+    );
+}
+
+#[test]
+fn test_placeholder_additions() {
+    for placeholder in [
+        "SAMPLE_KEY_12345",
+        "NOTAREALKEY000001",
+        "REPLACE_WITH_YOURS",
+    ] {
+        let found = scan(&format!(r#"db_password: "{placeholder}""#));
+        assert!(
+            found.is_empty(),
+            "placeholder {placeholder:?} reported: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn test_env_fallback_default_detected() {
+    let found = scan(r#"apiKey = process.env.API_KEY || "j83Kd92LmZqOs01AvTc4Wn5E";"#);
+    assert!(
+        has_type(&found, "env_fallback_secret"),
+        "env fallback not reported: {found:?}"
+    );
+    for hit in &found {
+        if hit.type_name == "env_fallback_secret" {
+            assert_eq!(hit.severity, "high", "env fallback severity");
+        }
+    }
+}
+
+#[test]
+fn test_signing_call_static_key_detected() {
+    let found = scan(r#"jwt.sign(payload, "zK83mQz9LrTbVnXp4WhSdJv");"#);
+    assert!(
+        has_type(&found, "sensitive_call_arg"),
+        "signing-call key not reported: {found:?}"
+    );
+}
+
+#[test]
+fn test_bearer_literal_detected() {
+    let found = scan(r#"headers = { Authorization: "Bearer Bx83kQht94Lm2ZbWxMvN1Ck5" }"#);
+    assert!(
+        has_type(&found, "bearer_token"),
+        "inlined bearer token not reported: {found:?}"
+    );
+}
+
+#[test]
+fn test_keyword_adjacent_literal_detected() {
+    let found = scan(r#"var runtimeCfg = { token: "Sn83kQht94Lm2ZbWx7cVfPd" };"#);
+    assert!(
+        has_type(&found, "credential_context_string"),
+        "keyword-adjacent literal not reported: {found:?}"
+    );
+}
+
+#[test]
+fn test_design_tokens_and_encoded_labels_not_credential_context() {
+    let body = r#"var chartCfg = {
+        token: "Nifty%2050",
+        secret: "NIFTY%20MID%20SELECT",
+        apikey: "bottom-left",
+        bearer: "cryptoOptsSignJwt",
+        password: "3413275019",
+        refreshToken: "Sn83kQht94Lm2ZbWx7cVfPd"
+    };"#;
+    let found = scan(body);
+    for hit in &found {
+        assert_ne!(
+            hit.type_name, "credential_context_string",
+            "data value {:?} reported as a credential",
+            hit.value
+        );
+    }
+    assert!(
+        has_value(&found, "Sn83kQht94Lm2ZbWx7cVfPd"),
+        "the real mixed-alphabet value was dropped: {found:?}"
+    );
+}
+
+#[test]
+fn test_context_detector_does_not_steal_claimed_values() {
+    let found = scan(&format!(r#"apiKey: "{CORPUS_KEY}""#));
+    let types = types_for(&found, CORPUS_KEY);
+    assert_eq!(types, vec!["api_key"], "context detector changed the claim");
+}
+
+#[test]
+fn test_google_key_capped_as_public_by_design() {
+    let value = "AIzaSyBCuw6jnw5EEPX-01lPcuAPXQxJzdzdP8E";
+    let found = scan(&format!(r#"google_api_key="{value}";"#));
+    assert!(
+        has_type(&found, "google_api_key"),
+        "Google key missing: {found:?}"
+    );
+    for hit in &found {
+        if hit.value == value {
+            assert_eq!(hit.severity, "low", "public-by-design severity");
+            assert!(
+                hit.description.contains("public-by-design"),
+                "description missing the note: {hit:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_sentry_dsn_detected_low() {
+    let found = scan(r#"dsn = "https://0123456789abcdef0123456789abcdef@sentry.io/1234";"#);
+    assert!(
+        has_type(&found, "sentry_dsn"),
+        "Sentry DSN not reported: {found:?}"
+    );
+    for hit in &found {
+        if hit.type_name == "sentry_dsn" {
+            assert_eq!(hit.severity, "low", "Sentry DSN severity");
+        }
+    }
+}
+
+#[test]
+fn test_config_like_source_lowers_entropy_floor() {
+    let weak = "gghhiijjkkmmooppGGHHII00";
+    let body = format!(r#"cfg="{weak}";"#);
+    let from_config = extract(body.as_bytes(), "https://example.com/app/config.env");
+    assert!(
+        !from_config.is_empty(),
+        "weak key in a config file not reported"
+    );
+    assert!(
+        from_config[0].description.contains("from config-like file"),
+        "finding not labelled with its source: {:?}",
+        from_config[0]
+    );
+    assert!(
+        scan(&body).is_empty(),
+        "weak key from a plain JS chunk reported: {:?}",
+        scan(&body)
+    );
+}
+
+#[test]
+fn test_value_inside_url_noted() {
+    let found = scan(r#"fetch("https://api.example.com/auth?api_token=Sn83kQht94Lm2ZbWx7cVfPd")"#);
+    assert!(
+        has_type(&found, "credential_in_url"),
+        "token-in-URL not reported: {found:?}"
+    );
+    for hit in &found {
+        if hit.type_name == "credential_in_url" {
+            assert_eq!(hit.severity, "medium", "credential-in-URL severity");
+        }
+    }
+}
+
+#[test]
+fn test_slack_detector_requires_xox_prefix() {
+    let junk = [
+        "https://www.airship.com/blog/the-deliverator-slack-bot-building-on-top-of-urban-commuters",
+        "const postEventsDisabledTarget = document.querySelector('#slack-integration-post-events');",
+        "Slack-SaaS-Ops-Integration-Guide",
+    ];
+    for body in junk {
+        let found = extract(body.as_bytes(), "https://example.com/sitemap.xml");
+        assert!(
+            found.is_empty(),
+            "slug phrase reported as Slack token: {found:?}"
+        );
+    }
+    let found = scan(r#"window.SLACK_TOKEN="xoxb-421196540459-729948633185-ab1c2d3e4f5g"?"#);
+    assert!(
+        has_type(&found, "slack_token"),
+        "real xoxb token not reported: {found:?}"
+    );
+}
+
+#[test]
+fn test_react_prop_types_secret_not_claimed() {
+    let body = r#"module.exports.requirebras = ReactPropTypesSecret;
+/** @type {string} */
+var ReactPropTypesSecret = 'SECRET_DO_NOT_PASS_THIS_OR_YOU_WILL_BE_FIRED';
+"#;
+    let found = extract(body.as_bytes(), "https://example.com/react.js");
+    assert!(
+        found.is_empty(),
+        "React PropTypes constant reported: {found:?}"
+    );
+}
+
+#[test]
+fn test_aws_access_key_id_shape_is_case_sensitive() {
+    for body in [
+        r#"awsAccessKeyId: "AKiAdEDZ0MWQnPO8""#,
+        r#"AWS_ACCESS_KEY_ID="AKIAqgCyALoAYABoAGAA""#,
+    ] {
+        let found = scan(body);
+        assert!(found.is_empty(), "mixed-case AWS ID reported: {found:?}");
+    }
+    let found = scan(r#"awsAccessKeyId: "AKIAIOSFODNN7EXAMPLE""#);
+    assert!(
+        has_type(&found, "aws_access_key_id"),
+        "true-shape AWS ID not reported: {found:?}"
+    );
+}
+
+#[test]
+fn test_base64_wrapped_secrets_are_found() {
+    let inner = format!(r#"{{"apiKey":"{CORPUS_KEY}"}}"#);
+    let body = format!(r#"var cfg=atob("{}");"#, b64(&inner));
+    let found = scan(&body);
+    let hit = found
+        .iter()
+        .find(|hit| hit.value == CORPUS_KEY)
+        .unwrap_or_else(|| panic!("key inside the base64 blob not reported: {found:?}"));
+    assert_eq!(hit.type_name, "api_key", "decoded key type");
+    assert!(
+        hit.description.contains("base64-decoded"),
+        "decoded finding not labelled: {hit:?}"
+    );
+    assert!(
+        hit.severity != "critical" && hit.severity != "high",
+        "decoded finding kept severity {:?}",
+        hit.severity
+    );
+}
+
+#[test]
+fn test_base64_binary_is_not_scanned_as_text() {
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==";
+    let body = format!(r#"var img="data:image/png;base64,{png}";"#);
+    for hit in scan(&body) {
+        assert!(
+            !hit.description.contains("base64-decoded"),
+            "binary blob scanned as text: {hit:?}"
+        );
+    }
+}
+
+#[test]
+fn test_base64_is_not_decoded_recursively() {
+    let inner = b64(&format!(r#"{{"apiKey":"{CORPUS_KEY}"}}"#));
+    let outer = b64(&inner);
+    let body = format!(r#"var cfg="{outer}";"#);
+    for hit in scan(&body) {
+        assert_ne!(
+            hit.value, CORPUS_KEY,
+            "key recovered from a doubly-encoded blob"
+        );
+    }
+}
+
+#[test]
+fn test_decode_pass_finds_decoded_secrets() {
+    let cases = [
+        ("folded", r#"var k = "AKIA" + "TN7ZQ4RD8VXP1KMB";"#),
+        ("folded three", r#"var k = "AKIA" + "TN7ZQ" + "4RD8VXP1KMB";"#),
+        (
+            "charcode",
+            "var k = String.fromCharCode(65,75,73,65,84,78,55,90,81,52,82,68,56,86,88,80,49,75,77,66);",
+        ),
+        (
+            "escape",
+            r#"var k = "\x41\x4b\x49\x41\x54\x4e\x37\x5a\x51\x34\x52\x44\x38\x56\x58\x50\x31\x4b\x4d\x42";"#,
+        ),
+        (
+            "percent",
+            r#"var k = decodeURIComponent("AKIA%54%4E%37%5A%51%34%52%44%38%56%58%50%31%4B%4D%42");"#,
+        ),
+    ];
+    for (name, body) in cases {
+        let found = scan(body);
+        let hit = found
+            .iter()
+            .find(|hit| hit.type_name == "aws_access_key_id")
+            .unwrap_or_else(|| panic!("{name}: no AWS key found in {body:?}: {found:?}"));
+        assert_eq!(hit.value, "AKIATN7ZQ4RD8VXP1KMB", "{name}: recovered value");
+        assert!(
+            hit.severity != "critical" && hit.severity != "high",
+            "{name}: severity {:?} not capped",
+            hit.severity
+        );
+        assert!(
+            hit.description.contains("decoded:"),
+            "{name}: description {:?} does not name the technique",
+            hit.description
+        );
+    }
+}
+
+#[test]
+fn test_decode_pass_does_not_invent_findings() {
+    for body in [
+        "var k = String.fromCharCode(65,75,73);",
+        r#"var k = decodeURIComponent("not%20a%20key");"#,
+        r#"var k = "\x41\x4b\x49\x41";"#,
+        r#"var msg = "hello" + " world" + " again" + " and more";"#,
+        "var n = 1 + 2 + 3;",
+    ] {
+        for hit in scan(body) {
+            assert_ne!(
+                hit.type_name, "aws_access_key_id",
+                "body {body:?} produced a key finding: {hit:?}"
+            );
+            assert!(
+                !hit.description.contains("decoded:"),
+                "body {body:?} produced a decoded finding: {hit:?}"
+            );
+        }
+    }
+
+    let literal = r#"var k = "AKIATN7ZQ4RD8VXP1KMB";"#;
+    let count = scan(literal)
+        .iter()
+        .filter(|hit| hit.type_name == "aws_access_key_id")
+        .count();
+    assert_eq!(count, 1, "a literal key was reported {count} times");
+}
+
+#[test]
+fn test_typed_only_scan_skips_the_entropy_family() {
+    let body = b"X-Api-Key: AKIATN7ZQ4RD8VXP1KMB\nX-Trace: \"St8wR2kQ5vXz1LbN4mH6JdK9pF3gY7cW\"\n";
+    let full = extract(body, "https://example.com/");
+    let typed = extract_typed(body, "https://example.com/");
+
+    assert!(full
+        .iter()
+        .any(|hit| hit.type_name == "high_entropy_string"));
+    assert!(full.iter().any(|hit| hit.type_name == "aws_access_key_id"));
+    assert!(
+        typed
+            .iter()
+            .all(|hit| hit.type_name != "high_entropy_string"),
+        "the typed scan reported an entropy string: {typed:?}"
+    );
+    assert_eq!(typed.len(), 1, "typed scan = {typed:?}");
+    assert_eq!(typed[0].type_name, "aws_access_key_id");
+}
+
+#[test]
+fn test_aws_key_shape_inside_base64_blob_is_not_a_key() {
+    let blob = "KwAAAAAAAACA4AUD0AADAgAAACAAAAAAAIABAAGAAaABgAGgAYgBqAF8AZwBgAGgAcQB5AHUAfQCFAI0AlQCdAKIAqgCyALoAYABoAGAAaABgAGgAwgDKAGAAaADGAM4A0wDbAOEA6QDxAPkAAQEJAQ8BFwF1AH0AHAE";
+    let body = format!(r#"var m="{blob}";"#);
+    for hit in scan(&body) {
+        assert!(
+            hit.type_name != "aws_access_key_id" && hit.type_name != "aws_secret_access_key",
+            "base64 run reported as {} ({}): {hit:?}",
+            hit.type_name,
+            hit.severity
+        );
+    }
+}
+
+#[test]
+fn test_aws_key_shape_still_reports() {
+    let found = scan(r#"var awsId="AKIAIOSFODNN7EXAMPLE";"#);
+    assert!(
+        has_type(&found, "aws_access_key_id"),
+        "AWS key not reported: {found:?}"
+    );
+}
+
+#[test]
+fn test_password_pattern_rejects_message_copy() {
+    let found =
+        scan(r#"el.setAttribute("aria-label", isPassword ? "Hide password" : "Show password");"#);
+    for hit in &found {
+        assert!(
+            hit.type_name != "password" && hit.type_name != "db_password",
+            "UI copy reported as {}: {hit:?}",
+            hit.type_name
+        );
+    }
+}
+
+#[test]
+fn test_password_pattern_still_reports_credentials() {
+    let found = scan(r#"var dbPass = "Hx8m3Rt9Yp2Ld6Nv4Hx8Bs1q""#);
+    assert!(
+        has_value(&found, "Hx8m3Rt9Yp2Ld6Nv4Hx8Bs1q"),
+        "password credential not reported: {found:?}"
+    );
+}
+
+#[test]
+fn test_provider_type_wins_over_bare_fallback() {
+    let found = scan(r#"google_api_key="AIzaSyBCuw6jnw5EEPX-01lPcuAPXQxJzdzdP8E";"#);
+    assert_eq!(found.len(), 1, "want one finding for one key: {found:?}");
+    assert_eq!(found[0].type_name, "google_api_key");
+}
+
+#[test]
+fn test_extract_secrets_keeps_full_value() {
+    const MARKER: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let body = format!(r#"x="sk-ant-api03-{MARKER}";"#);
+    let found = scan(&body);
+    assert!(!found.is_empty(), "no secrets extracted");
+    let mut intact = false;
+    for hit in &found {
+        assert!(
+            !hit.value.contains('*'),
+            "value still masked: {:?}",
+            hit.value
+        );
+        if hit.value.contains(MARKER) {
+            intact = true;
+        }
+    }
+    assert!(intact, "full value not preserved: {found:?}");
+}
+
+#[test]
+fn test_note_for_publishable_prefixes() {
+    let cases = [
+        (
+            "stripe test publishable",
+            "stripe_publishable_key",
+            "pk_test_51H8abc",
+            true,
+            "publishable/test",
+        ),
+        (
+            "stripe live publishable",
+            "stripe_publishable_key",
+            "pk_live_51H8abc",
+            true,
+            "publishable",
+        ),
+        (
+            "google api key",
+            "google_api_key",
+            "AIzaSyD-abcdef",
+            true,
+            "Google API key",
+        ),
+        (
+            "stripe secret key",
+            "stripe_secret_key",
+            "sk_live_51H8abc",
+            false,
+            "",
+        ),
+        ("github token", "github_token", "ghp_abcdef", false, ""),
+        (
+            "aws pair",
+            "aws_access_key_id",
+            "AKIAIOSFODNN7EXAMPLE",
+            false,
+            "",
+        ),
+    ];
+    for (name, ty, value, want, substr) in cases {
+        let got = note_for(ty, value);
+        assert_eq!(
+            !got.is_empty(),
+            want,
+            "{name}: note_for({ty:?}, {value:?}) = {got:?}"
+        );
+        if !substr.is_empty() {
+            assert!(
+                got.contains(substr),
+                "{name}: note {got:?} does not mention {substr:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_is_public_by_design() {
+    let cases = [
+        ("stripe_publishable_key", "pk_live_abc123", true),
+        ("stripe_publishable_key_test", "pk_test_abc123", true),
+        (
+            "high_entropy_string",
+            "pk.eyJ1IjoibWFwYm94In0.signature1234567890",
+            true,
+        ),
+        ("ga4_api_secret", "anything", true),
+        (
+            "google_api_key",
+            "AIzaSyD-abcdefghijklmnopqrstuvwxyz12345",
+            false,
+        ),
+        (
+            "firebase_api_key",
+            "AIzaSyD-abcdefghijklmnopqrstuvwxyz12345",
+            false,
+        ),
+        ("high_entropy_string", "sk_live_51H8notPublishable", false),
+        (
+            "sendgrid_api_key",
+            "SG.oV3nRqKzXbLmPw9yJs8k.4dT9fG2hZ7cVbXmNqWs8",
+            false,
+        ),
+    ];
+    for (ty, value, want) in cases {
+        assert_eq!(
+            is_public_by_design(ty, value).is_some(),
+            want,
+            "is_public_by_design({ty:?}, {value:?})"
+        );
+    }
+}
+
+#[test]
+fn test_looks_like_identifier() {
+    for name in [
+        "access_token",
+        "client_secret",
+        "api_key",
+        "refresh_token",
+        "cryptoOptsSignJwt",
+        "theme_primary_dark",
+        "password_reset_token",
+    ] {
+        assert!(
+            looks_like_identifier(name),
+            "{name:?} should be an identifier"
+        );
+    }
+    for key in [
+        "aB3xK9aB3xK9aB3xK9",
+        "sk_live_abc123456789",
+        "abc_def123",
+        "8f14e45fceea167a5a36dedd4bea2543",
+    ] {
+        assert!(
+            !looks_like_identifier(key),
+            "{key:?} must not be an identifier"
+        );
+    }
+}
+
+#[test]
+fn test_context_detector_finds_long_credential() {
+    let long = r#"var signing_key = "Abc123Def456Ghi789Jkl012Mno345Pqr678Stu901Vwx234";"#;
+    assert!(
+        has_type(&scan(long), "credential_context_string"),
+        "a 45-character credential after signing_key was not reported"
+    );
+    let prose = r#"var signing_key = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrst";"#;
+    for hit in scan(prose) {
+        assert_ne!(
+            hit.type_name, "credential_context_string",
+            "a long single-case word was reported as a credential: {:?}",
+            hit.value
+        );
+    }
+}
+
+#[test]
+fn test_generic_entropy_finds_unlabelled_keys() {
+    let found = scan(r#"var a=["aB3xK9mQ7pR2wT8zL4vN6sY1"],b={k:"Zq7Wm3Rt9Yp2Ld6Nv4Hx8Bs1"};"#);
+    for want in ["aB3xK9mQ7pR2wT8zL4vN6sY1", "Zq7Wm3Rt9Yp2Ld6Nv4Hx8Bs1"] {
+        assert!(
+            has_value(&found, want),
+            "unlabelled high-entropy value {want:?} not reported: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn test_specific_pattern_claims_value_first() {
+    let found = scan(&format!(r#"apiKey: "{CORPUS_KEY}""#));
+    let types = types_for(&found, CORPUS_KEY);
+    assert_eq!(types, vec!["api_key"], "want exactly [api_key]");
+}
+
+#[test]
+fn test_uuid_kept_next_to_keyword_only() {
+    const ID: &str = "550e8400-e29b-41d4-a716-446655440000";
+    let labelled = scan(&format!(r#"apiKey: "{ID}""#));
+    assert!(
+        !types_for(&labelled, ID).is_empty(),
+        "UUID next to a keyword was not reported: {labelled:?}"
+    );
+    let bare = scan(&format!(r#"var id="{ID}";"#));
+    assert!(
+        types_for(&bare, ID).is_empty(),
+        "a bare UUID was reported: {bare:?}"
+    );
+}
+
+#[test]
+fn test_json_quoted_keywords_are_found() {
+    let cases = [
+        (format!(r#"{{"apiKey":"{CORPUS_KEY}"}}"#), "api_key"),
+        (
+            format!(r#"{{"client_secret":"{CORPUS_KEY}"}}"#),
+            "client_secret",
+        ),
+        (
+            format!(r#"{{"access_token":"{CORPUS_KEY}"}}"#),
+            "access_token",
+        ),
+        (
+            r#"{"aws_secret_access_key":"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}"#.to_string(),
+            "aws_secret_access_key",
+        ),
+    ];
+    for (body, want) in cases {
+        let found = extract(body.as_bytes(), "https://example.com/config.json");
+        assert!(
+            has_type(&found, want),
+            "{want} not reported from {body}: {found:?}"
+        );
+    }
+}
