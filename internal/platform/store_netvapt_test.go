@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -33,7 +34,7 @@ func TestNetRunRoundTripAndCascade(t *testing.T) {
 
 	for _, id := range []string{"run-a", "run-b"} {
 		for _, h := range []NetHost{
-			{RunID: id, IP: "192.168.1.10", MAC: "02:00:00:00:00:0a", Vendor: "Example", OSHint: "Linux/Unix", TTL: 64, Sources: "passive-arp,mdns"},
+			{RunID: id, IP: "192.168.1.10", MAC: "02:00:00:00:00:0a", Vendor: "Example", OSHint: "Linux/Unix", TTL: 64, Sources: "passive-arp,mdns", Identity: "mdns:model=Printer 9000"},
 			{RunID: id, IP: "192.168.1.9", MAC: "02:00:00:00:00:09", Sources: "passive-arp"},
 		} {
 			if err := st.AddNetHost(h); err != nil {
@@ -41,7 +42,7 @@ func TestNetRunRoundTripAndCascade(t *testing.T) {
 			}
 		}
 		for _, p := range []NetPort{
-			{RunID: id, IP: "192.168.1.10", Port: 443, State: "open"},
+			{RunID: id, IP: "192.168.1.10", Port: 443, Proto: "tcp", State: "open", Service: "tls", Product: "Wazuh", Version: "4.7", Extrainfo: "CN=wazuh", CPE: "cpe:/a:wazuh:wazuh", Tunnel: "ssl", Method: "app-probe", TLSSubject: "CN=wazuh", TLSIssuer: "CN=lab", TLSNoteAfter: "2026-11-04T00:00:00Z"},
 			{RunID: id, IP: "192.168.1.10", Port: 22, State: "closed"},
 			{RunID: id, IP: "192.168.1.9", Port: 80, State: "open"},
 		} {
@@ -68,6 +69,27 @@ func TestNetRunRoundTripAndCascade(t *testing.T) {
 	}
 	if len(ports) != 3 {
 		t.Fatalf("ports = %d, want 3", len(ports))
+	}
+	var tlsPort *NetPort
+	for i := range ports {
+		if ports[i].IP == "192.168.1.10" && ports[i].Port == 443 {
+			tlsPort = &ports[i]
+		}
+	}
+	if tlsPort == nil {
+		t.Fatal("the 443 row is missing")
+	}
+	if tlsPort.Service != "tls" || tlsPort.Product != "Wazuh" || tlsPort.Version != "4.7" {
+		t.Errorf("service fields = %+v", tlsPort)
+	}
+	if tlsPort.CPE != "cpe:/a:wazuh:wazuh" || tlsPort.Tunnel != "ssl" || tlsPort.Method != "app-probe" {
+		t.Errorf("structured fields = %+v", tlsPort)
+	}
+	if tlsPort.TLSSubject != "CN=wazuh" || tlsPort.TLSIssuer != "CN=lab" || tlsPort.TLSNoteAfter != "2026-11-04T00:00:00Z" {
+		t.Errorf("TLS fields = %+v", tlsPort)
+	}
+	if hosts[0].Identity != "mdns:model=Printer 9000" {
+		t.Errorf("identity = %q", hosts[0].Identity)
 	}
 
 	if err := st.SetNetRunCounts("run-a", 2, 300, 7250); err != nil {
@@ -125,6 +147,53 @@ func TestNetRunRoundTripAndCascade(t *testing.T) {
 	}
 	if err := st.DeleteNetRun("run-a"); err == nil {
 		t.Fatal("deleting a missing run must report not found")
+	}
+}
+
+func TestRecoverInterruptedNetRuns(t *testing.T) {
+	st := openDeleteTestStore(t)
+	for _, tc := range []struct{ id, status string }{
+		{"r1", "running"},
+		{"r2", "queued"},
+		{"r3", "done"},
+	} {
+		if err := st.CreateNetRun(NetRun{
+			ID:        tc.id,
+			CIDR:      "10.0.0.0/30",
+			Iface:     "eth0",
+			Status:    "queued",
+			CreatedAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatalf("create %s: %v", tc.id, err)
+		}
+		if err := st.SetNetRunStatus(tc.id, tc.status, ""); err != nil {
+			t.Fatalf("status %s: %v", tc.id, err)
+		}
+	}
+
+	n, err := st.RecoverInterruptedNetRuns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("recovered = %d, want 2", n)
+	}
+	run, err := st.GetNetRun("r1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Status != "cancelled" || !strings.Contains(run.Err, "server restart") || run.FinishedAt.IsZero() {
+		t.Errorf("r1 after recovery = %+v", run)
+	}
+	done, err := st.GetNetRun("r3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done.Status != "done" {
+		t.Errorf("a finished run was touched: %+v", done)
+	}
+	if again, err := st.RecoverInterruptedNetRuns(); err != nil || again != 0 {
+		t.Errorf("second pass = %d, %v; want 0, nil", again, err)
 	}
 }
 

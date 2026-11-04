@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -75,6 +76,13 @@ func run(addr, dataDir, policyPath, brand string, pi piOptions) error {
 				log.Printf("reconcile scan %s: %v", sc.ID, uerr)
 			}
 		}
+	}
+	// A network run has the same problem: its worker lived in the previous
+	// process, so a queued/running row would claim the segment forever.
+	if n, nerr := store.RecoverInterruptedNetRuns(); nerr != nil {
+		log.Printf("reconcile net runs: %v", nerr)
+	} else if n > 0 {
+		log.Printf("recovered %d interrupted net run(s) as cancelled", n)
 	}
 
 	hub := platform.NewHub()
@@ -179,10 +187,13 @@ type server struct {
 	// guard stops two browser clicks from running the same Wayback pass twice.
 	evidenceMu      sync.Mutex
 	evidenceRunning map[string]bool
-	// Network discovery is one-run-per-network: two sweeps of the same CIDR at
-	// once would double the packet rate the operator asked for.
+	// Network discovery is one-run-per-network: two sweeps that overlap would
+	// double the packet rate the operator asked for. The prefix, not its
+	// spelling, decides. netCancels lets Stop/Delete reach the worker and wait
+	// for it to unwind before the rows are removed.
 	netMu      sync.Mutex
-	netRunning map[string]bool
+	netRunning map[string]netip.Prefix
+	netCancels map[string]context.CancelFunc
 	// pi is the supervised Pi session, when the dashboard keeps one alive.
 	// The model switch restarts it, because a session holds its model from
 	// the moment it starts.

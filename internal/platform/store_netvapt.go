@@ -38,14 +38,23 @@ type NetHost struct {
 	OSHint    string
 	TTL       int
 	Sources   string
+	Identity  string
 }
 
-// NetPort is one TCP answer for a device.
+// NetPort is one TCP answer for a device, enriched by the application probe.
 type NetPort struct {
 	RunID        string
 	IP           string
 	Port         int
+	Proto        string
 	State        string
+	Service      string
+	Product      string
+	Version      string
+	Extrainfo    string
+	CPE          string
+	Tunnel       string
+	Method       string
 	TLSSubject   string
 	TLSIssuer    string
 	TLSNoteAfter string
@@ -158,31 +167,43 @@ func scanNetRun(row rowScanner) (*NetRun, error) {
 // AddNetHost upserts one device row.
 func (s *Store) AddNetHost(h NetHost) error {
 	_, err := s.db.Exec(
-		`INSERT INTO net_hosts (run_id, ip, mac, vendor, hostnames, os_hint, ttl, sources)
-		 VALUES (?,?,?,?,?,?,?,?)
+		`INSERT INTO net_hosts (run_id, ip, mac, vendor, hostnames, os_hint, ttl, sources, identity)
+		 VALUES (?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(run_id, ip) DO UPDATE SET
 		   mac=excluded.mac, vendor=excluded.vendor, hostnames=excluded.hostnames,
-		   os_hint=excluded.os_hint, ttl=excluded.ttl, sources=excluded.sources`,
-		h.RunID, h.IP, h.MAC, h.Vendor, h.Hostnames, h.OSHint, h.TTL, h.Sources)
+		   os_hint=excluded.os_hint, ttl=excluded.ttl, sources=excluded.sources,
+		   identity=excluded.identity`,
+		h.RunID, h.IP, h.MAC, h.Vendor, h.Hostnames, h.OSHint, h.TTL, h.Sources, h.Identity)
 	return err
 }
 
 // AddNetPort upserts one port row.
 func (s *Store) AddNetPort(p NetPort) error {
+	proto := p.Proto
+	if proto == "" {
+		proto = "tcp"
+	}
 	_, err := s.db.Exec(
-		`INSERT INTO net_ports (run_id, ip, port, state, tls_subject, tls_issuer, tls_not_after)
-		 VALUES (?,?,?,?,?,?,?)
+		`INSERT INTO net_ports (run_id, ip, port, proto, state, service, product, version,
+		   extrainfo, cpe, tunnel, method, tls_subject, tls_issuer, tls_not_after)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(run_id, ip, port) DO UPDATE SET
-		   state=excluded.state, tls_subject=excluded.tls_subject,
-		   tls_issuer=excluded.tls_issuer, tls_not_after=excluded.tls_not_after`,
-		p.RunID, p.IP, p.Port, p.State, p.TLSSubject, p.TLSIssuer, p.TLSNoteAfter)
+		   proto=excluded.proto, state=excluded.state, service=excluded.service,
+		   product=excluded.product, version=excluded.version,
+		   extrainfo=excluded.extrainfo, cpe=excluded.cpe,
+		   tunnel=excluded.tunnel, method=excluded.method,
+		   tls_subject=excluded.tls_subject, tls_issuer=excluded.tls_issuer,
+		   tls_not_after=excluded.tls_not_after`,
+		p.RunID, p.IP, p.Port, proto, p.State, p.Service, p.Product, p.Version,
+		p.Extrainfo, p.CPE, p.Tunnel, p.Method,
+		p.TLSSubject, p.TLSIssuer, p.TLSNoteAfter)
 	return err
 }
 
 // NetHosts returns the devices of a run, ordered numerically by address.
 func (s *Store) NetHosts(runID string) ([]NetHost, error) {
 	rows, err := s.readDB().Query(
-		`SELECT run_id, ip, mac, vendor, hostnames, os_hint, ttl, sources
+		`SELECT run_id, ip, mac, vendor, hostnames, os_hint, ttl, sources, identity
 		 FROM net_hosts WHERE run_id=? ORDER BY ip`, runID)
 	if err != nil {
 		return nil, err
@@ -191,7 +212,7 @@ func (s *Store) NetHosts(runID string) ([]NetHost, error) {
 	var out []NetHost
 	for rows.Next() {
 		var h NetHost
-		if err := rows.Scan(&h.RunID, &h.IP, &h.MAC, &h.Vendor, &h.Hostnames, &h.OSHint, &h.TTL, &h.Sources); err != nil {
+		if err := rows.Scan(&h.RunID, &h.IP, &h.MAC, &h.Vendor, &h.Hostnames, &h.OSHint, &h.TTL, &h.Sources, &h.Identity); err != nil {
 			return nil, err
 		}
 		out = append(out, h)
@@ -202,7 +223,8 @@ func (s *Store) NetHosts(runID string) ([]NetHost, error) {
 // NetPorts returns every port row of a run.
 func (s *Store) NetPorts(runID string) ([]NetPort, error) {
 	rows, err := s.readDB().Query(
-		`SELECT run_id, ip, port, state, tls_subject, tls_issuer, tls_not_after
+		`SELECT run_id, ip, port, proto, state, service, product, version,
+		        extrainfo, cpe, tunnel, method, tls_subject, tls_issuer, tls_not_after
 		 FROM net_ports WHERE run_id=? ORDER BY ip, port`, runID)
 	if err != nil {
 		return nil, err
@@ -211,12 +233,29 @@ func (s *Store) NetPorts(runID string) ([]NetPort, error) {
 	var out []NetPort
 	for rows.Next() {
 		var p NetPort
-		if err := rows.Scan(&p.RunID, &p.IP, &p.Port, &p.State, &p.TLSSubject, &p.TLSIssuer, &p.TLSNoteAfter); err != nil {
+		if err := rows.Scan(&p.RunID, &p.IP, &p.Port, &p.Proto, &p.State, &p.Service,
+			&p.Product, &p.Version, &p.Extrainfo, &p.CPE, &p.Tunnel, &p.Method,
+			&p.TLSSubject, &p.TLSIssuer, &p.TLSNoteAfter); err != nil {
 			return nil, err
 		}
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+// RecoverInterruptedNetRuns marks runs left queued/running by a previous
+// process as cancelled: the worker lives in the server, so nothing will finish
+// them and the row would claim its segment forever.
+func (s *Store) RecoverInterruptedNetRuns() (int64, error) {
+	res, err := s.db.Exec(
+		`UPDATE net_runs SET status='cancelled',
+		   error='interrupted by server restart; start a new run', finished_at=?
+		 WHERE status IN ('queued','running')`,
+		time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // DeleteNetRun removes a run and its devices in one transaction. It is pinned

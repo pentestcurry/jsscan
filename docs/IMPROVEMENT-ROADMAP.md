@@ -99,8 +99,8 @@ beyond the authorisation stamp. Ledger: `docs/RUST_PORT.md` wave 47.
 
 | # | Item | Effort | Notes |
 |---|---|---|---|
-| 11 | Security headers on every response: CSP (`script-src 'self'` is load-bearing and free — the SPA has no inline scripts), `frame-ancestors 'none'` (clickjacking is possible today), `nosniff`, `Referrer-Policy` | S | Add on the streaming path too (`serve.rs:140`); move the four inline `style=` attributes to classes to drop `'unsafe-inline'` for styles |
-| 12 | Domain validation at scan creation (Go lowercases; Rust accepts any charset, and the domain flows raw into the export `Content-Disposition` — CRLF can split the response) | S | Both fixes: validate at create, strip CR/LF/quotes in `attachment()` |
+| 11 | ✅ DONE (2026-11-04) — Security headers on every response: CSP (`script-src 'self'` is load-bearing and free — the SPA has no inline scripts), `frame-ancestors 'none'`, `nosniff`, `Referrer-Policy` | S | `SECURITY_HEADERS` applies on both the buffered and streaming paths |
+| 12 | ✅ DONE (2026-11-04) — Domain validation at scan creation and export-header sanitisation | S | Charset check at create; `attachment()` strips CR/LF/quotes |
 | 13 | Port the two CLIs | S–M each | Thin shells over ported libraries: `cmd/enum` = flags + enum/live calls + JSON out; `cmd/triage` = flags over the store (status/introspect/correlate/dossier/record — all the store pieces exist) |
 | 14 | Crawl extras: GraphQL introspection probe (`graphqlTypenameProbe`/APQ/introspectGraphQLFull, `internal/crawl/graphql.go`) + cross-host external scripts | M | The GET-first fingerprint rule is already pinned in the ledger |
 | 15 | Form login + token refresh (~190 Go lines) | M | Cookies/CSRF extraction already ported; needs a client the runner owns and a refresh thread shape |
@@ -109,12 +109,18 @@ beyond the authorisation stamp. Ledger: `docs/RUST_PORT.md` wave 47.
 | 18 | Store-differential value gate (~3,550 lines) | M | Design: replay the stress suite's reads against a synthetic store + extend `parity-mutations.sh` to the scheduler/archive/blast paths |
 | 19 | Secrets capability slices from `docs/JS_SECRET_RESEARCH.md` | M each | P5 is the highest-value: verify public-by-design keys live (Firebase realtime/Firestore REST) — the verifier shape already exists; P6 (archived bundles) shipped in wave 44 |
 | 20 | The triage consumer: source-names + module-exports have readers and endpoints but no view | M | `docs/TRIAGE_PIPELINE.md`'s open consumer |
-| 21 | Toolchain: `rust-version = "1.83"` → `"1.95"` in the root Cargo.toml (oxc's real floor); document the oxc-1.97 upgrade ladder (rustc first, then the five `oxc_*` deps in one commit) | S | Prevents an accidental `cargo update` from bricking the only parsing crate |
-| 22 | Split the oversized files: `app.rs` 2,983, `runner/lib.rs` 2,524, `runner.go` 2,588 | S–M | Shared pagination helper in the server (clamped per-hand today); extract archived-bundles/middleware from `runner.go` |
+| 21 | ✅ DONE (2026-11-04) — `rust-version = "1.95"` in the root Cargo.toml (oxc's floor) | S | CI pins the same toolchain |
+| 22 | Split the oversized files: `app.rs` 2,983, `runner/lib.rs` 2,524, `runner.go` 2,588 | S–M | `netvapt_module` split done (handlers / engines / enrich); the three named files remain |
 | 23 | Store posture: `JSSCAN_DATA` on ext4 as the recommended deployment + `umask 077` in the launcher + best-effort `chmod 600` after store creation (DrvFS ignores modes today — document `data/` as the trust boundary) | S | sqlcipher/keyring are the wrong tools; the store is the secret |
 | 24 | Hygiene batch: commit or delete `plan.md`, delete the stray `1` file, move tracked research scratch (`Elicit*.csv`, `codex_research.txt`, `notebook_llm_research.txt`, root `query_scans.go`) to `research/`, prune backup keep-count (three ~897 MB snapshots; `_attic/` is 12 GB) | S | Secrets-proliferation risk reduction, cheap |
-| 25 | Rust netvapt spawn: port the process-group kill (`internal/netvapt/procgroup_unix.go`) | S | A cancelled run must not leave SYNs flying |
+| 25 | ✅ DONE (2026-11-04) — Rust netvapt spawn takes its own process group | S | A cancelled run cannot leave SYNs in flight |
 | 26 | `panic = "abort"` in release: one invariant slip kills the whole server. Consider `unwind` for the serve binary, or document the stance | S | ~119 non-test unwraps today, mostly justified const-regex expects |
+
+**Deliberate divergences (2026-11-04).** The Rust netvapt module is the reference. The VAPT
+assistant/engagement flow is Rust-only until cutover, and the Rust external-engine path
+requires the helper for the attachment gate. Go carries the module safety fixes (restart
+recovery, prefix-overlap guard, stop/delete cancellation) and the service/TLS/identity port
+fields; it does not implement the engagement flow.
 
 ---
 

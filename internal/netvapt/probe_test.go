@@ -157,3 +157,29 @@ func TestProbeSurfacesCancellation(t *testing.T) {
 		t.Fatalf("cancellation took %s; the process group was not killed", elapsed)
 	}
 }
+
+func TestDecodeEventsMergesServiceCertificateAndIdentity(t *testing.T) {
+	input := `{"v":1,"event":"host","ip":"192.168.1.10","identity":["mdns:model=Printer 9000"]}
+{"v":1,"event":"host","ip":"192.168.1.10","identity":["mdns:model=Printer 9000","dhcp:vendor_class=MSFT 5.0"]}
+{"v":1,"event":"port","ip":"192.168.1.10","port":443,"state":"open","ttl":64}
+{"v":1,"event":"port","ip":"192.168.1.10","port":443,"state":"open","service":"tls","product":"Wazuh","product_version":"4.7","detail":"CN=wazuh","method":"app-probe","tls_subject":"CN=wazuh","tls_issuer":"CN=lab","tls_not_after":"2026-11-04T00:00:00Z"}
+{"v":1,"event":"done","packets_sent":2,"duration_ms":10}
+`
+	res, err := decodeEvents(strings.NewReader(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Hosts) != 1 || len(res.Hosts[0].Ports) != 1 {
+		t.Fatalf("hosts/ports = %d/%d, want 1/1", len(res.Hosts), len(res.Hosts[0].Ports))
+	}
+	port := res.Hosts[0].Ports[0]
+	if port.Service != "tls" || port.Product != "Wazuh" || port.Version != "4.7" {
+		t.Errorf("service fields = %+v", port)
+	}
+	if port.TLSSubject != "CN=wazuh" || port.TLSIssuer != "CN=lab" || port.TLSNoteAfter != "2026-11-04T00:00:00Z" {
+		t.Errorf("TLS fields = %+v", port)
+	}
+	if got := strings.Join(res.Hosts[0].Identity, ","); got != "mdns:model=Printer 9000,dhcp:vendor_class=MSFT 5.0" {
+		t.Errorf("identity = %q", got)
+	}
+}

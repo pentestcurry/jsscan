@@ -862,6 +862,9 @@
         ensureProfiles(),
       ]);
       const ifaces = arr(res?.interfaces);
+      // An empty picker alone reads as "this host has no LAN"; the endpoint's
+      // reason names a missing helper or a permission problem.
+      if (res?.error) showErr(res.error);
       const profileSel = document.getElementById("netvapt-profile");
       if (profileSel) profileSel.innerHTML = profileOptions(profiles, "probe");
       const ifaceSel = document.getElementById("netvapt-iface");
@@ -1051,11 +1054,25 @@
         // and hammering the same module with parallel kills serves nobody.
         const failures = [];
         for (const id of ids) {
+          const remove = () => api(`/api/m/netvapt/runs/${encodeURIComponent(id)}`, { method: "DELETE" });
+          let message = "";
           try {
-            await api(`/api/m/netvapt/runs/${encodeURIComponent(id)}`, { method: "DELETE" });
+            await remove();
           } catch (err) {
-            failures.push(`${id.slice(0, 8)}: ${err.message}`);
+            message = err.message || String(err);
+            // The server answers 409 while the probe worker is still writing
+            // rows. One short retry covers the watchdog's unwind.
+            if (message.includes("still stopping")) {
+              await new Promise((resolve) => setTimeout(resolve, 800));
+              try {
+                await remove();
+                message = "";
+              } catch (retryErr) {
+                message = retryErr.message || String(retryErr);
+              }
+            }
           }
+          if (message) failures.push(`${id.slice(0, 8)}: ${message}`);
         }
         if (failures.length) showToast(`Some runs could not be deleted — ${failures.join("; ")}`, "error");
         renderNetRuns();
@@ -2237,10 +2254,10 @@
       const risky = hosts.reduce((count, h) => count + netRisks(h).length, 0);
       const rows = hosts.map((h) => {
         const ports = arr(h.ports)
-          .map((p) => `${p.port}/${esc(p.state)}${p.service ? ` · ${esc(p.service)}` : ""}${p.product ? ` · ${esc(p.product)}` : ""}${p.version ? ` ${esc(p.version)}` : ""}`)
+          .map((p) => `${p.port}/${esc(p.state)}${p.service ? ` · ${esc(p.service)}` : ""}${p.product ? ` · ${esc(p.product)}` : ""}${p.version ? ` ${esc(p.version)}` : ""}${p.tls_subject || p.tls_issuer ? " · TLS" : ""}`)
           .join(", ") || "—";
         const portsTitle = arr(h.ports)
-          .map((p) => [p.port, p.state, p.service, p.product, p.version, p.extrainfo, arr(p.cpe).join(", "), p.tunnel, p.method].filter(Boolean).join(" "))
+          .map((p) => [p.port, p.state, p.service, p.product, p.version, p.extrainfo, arr(p.cpe).join(", "), p.tunnel, p.method, p.tls_subject, p.tls_issuer, p.tls_not_after].filter(Boolean).join(" "))
           .join("\n");
         const risks = netRisks(h);
         const riskHtml = risks.length

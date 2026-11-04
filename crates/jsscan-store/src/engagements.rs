@@ -546,14 +546,15 @@ impl Store {
     }
 
     /// Clear checks left `running` by a process that died mid-queue. The queue
-    /// itself is in memory, so no worker exists after a restart; marking them
-    /// `error` makes them visible to Retry failed instead of stuck forever.
+    /// itself is in memory, so no worker exists after a restart.
+    /// A safe check that was running when the process died has no partial
+    /// result worth keeping, and leaving it `error` makes the resumed chain
+    /// skip it. Put it back to `none` so the chain retries it; the audit row in
+    /// `engagement_checks` still records the interrupted attempt.
     pub fn recover_interrupted_checks(&self) -> Result<usize> {
         let changed = self.db().execute(
             "UPDATE engagement_hypotheses
-             SET check_status='error',
-                 check_result='{\"error\":\"interrupted by server restart\"}',
-                 updated_at=?1
+             SET check_status='none', check_result='', updated_at=?1
              WHERE check_status='running'",
             rusqlite::params![now_rfc3339_nano()],
         )?;
@@ -907,6 +908,70 @@ mod tests {
                 .expect("found")
                 .finding_count,
             1
+        );
+    }
+
+    #[test]
+    fn recover_interrupted_checks_requeues_running_rows() {
+        let dir = TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let stamp = now_rfc3339_nano();
+        store
+            .create_engagement(&Engagement {
+                id: "e1".into(),
+                name: "lab".into(),
+                cidr: "192.168.1.0/24".into(),
+                iface: "eth0".into(),
+                authorization: "signed".into(),
+                token_budget: 20_000,
+                tokens_used: 0,
+                cache_hits: 0,
+                status: "open".into(),
+                created_at: stamp.clone(),
+                knowledge_version: "test".into(),
+                hypothesis_count: 0,
+                finding_count: 0,
+                assistant_calls: 0,
+                input_tokens: 0,
+                output_tokens: 0,
+                context_tokens: 0,
+            })
+            .expect("create");
+        store
+            .add_hypothesis(&Hypothesis {
+                id: "h1".into(),
+                engagement_id: "e1".into(),
+                host: "192.168.1.10".into(),
+                claim: "check".into(),
+                rationale: "why".into(),
+                confidence: "medium".into(),
+                severity: "high".into(),
+                status: "proposed".into(),
+                fingerprint: "fp1".into(),
+                check_action: "action".into(),
+                created_at: stamp.clone(),
+                updated_at: stamp.clone(),
+                port: 445,
+                proto: "tcp".into(),
+                service: "microsoft-ds".into(),
+                check_id: "smb2-security-mode".into(),
+                check_class: "safe".into(),
+                check_status: "none".into(),
+                check_result: String::new(),
+            })
+            .expect("hypothesis");
+        store
+            .set_hypothesis_check("h1", "running", "")
+            .expect("running");
+
+        assert_eq!(store.recover_interrupted_checks().expect("recover"), 1);
+        let row = &store.hypotheses("e1").expect("hypotheses")[0];
+        assert_eq!(row.check_status, "none", "requeued, not failed");
+        assert_eq!(row.check_result, "");
+        assert_eq!(
+            store.recover_interrupted_checks().expect("second pass"),
+            0,
+            "idempotent"
         );
     }
 }

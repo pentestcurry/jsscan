@@ -722,12 +722,7 @@ mod tests {
 
     #[test]
     fn dhcp_fingerprint_options_are_kept_as_identity() {
-        let frame = udp_frame(
-            Ipv4Addr::new(192, 168, 1, 61),
-            68,
-            67,
-            &dhcp_fingerprint(),
-        );
+        let frame = udp_frame(Ipv4Addr::new(192, 168, 1, 61), 68, 67, &dhcp_fingerprint());
         let obs = parse_frame(&frame, |_| true).expect("observation");
         assert_eq!(obs.hostnames, vec!["host".to_string()]);
         assert!(
@@ -738,7 +733,9 @@ mod tests {
             obs.identity
         );
         assert!(
-            obs.identity.iter().any(|fact| fact == "dhcp:client_id=01aabb"),
+            obs.identity
+                .iter()
+                .any(|fact| fact == "dhcp:client_id=01aabb"),
             "{:?}",
             obs.identity
         );

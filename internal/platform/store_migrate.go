@@ -384,6 +384,17 @@ CREATE INDEX IF NOT EXISTS idx_net_runs_created ON net_runs(created_at DESC);
 	_, _ = s.db.Exec(`ALTER TABLE net_ports ADD COLUMN service TEXT NOT NULL DEFAULT ''`)
 	// The recon-first flow lets the operator mark devices out of scope.
 	_, _ = s.db.Exec(`ALTER TABLE net_hosts ADD COLUMN excluded INTEGER NOT NULL DEFAULT 0`)
+	// The shared helper reports the richer port model (and self-description on
+	// hosts) since the Rust port landed it. These additive columns mirror the
+	// Rust store, so either server can write what the helper emits.
+	_, _ = s.db.Exec(`ALTER TABLE net_hosts ADD COLUMN identity TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE net_ports ADD COLUMN proto TEXT NOT NULL DEFAULT 'tcp'`)
+	_, _ = s.db.Exec(`ALTER TABLE net_ports ADD COLUMN product TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE net_ports ADD COLUMN version TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE net_ports ADD COLUMN extrainfo TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE net_ports ADD COLUMN cpe TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE net_ports ADD COLUMN tunnel TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE net_ports ADD COLUMN method TEXT NOT NULL DEFAULT ''`)
 
 	// Create scan_params table if it doesn't exist (handled by CREATE TABLE IF NOT EXISTS above)
 	// but add index if table was created

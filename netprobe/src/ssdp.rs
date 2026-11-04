@@ -278,11 +278,7 @@ fn fetch_description(location: &str, net: &Cidr, responder: Ipv4Addr) -> Option<
     parse_description(body)
 }
 
-fn parse_location(
-    raw: &str,
-    net: &Cidr,
-    responder: Ipv4Addr,
-) -> Option<(SocketAddrV4, String)> {
+fn parse_location(raw: &str, net: &Cidr, responder: Ipv4Addr) -> Option<(SocketAddrV4, String)> {
     let raw = raw.trim();
     if raw.is_empty()
         || raw.len() > 512
@@ -426,10 +422,9 @@ fn decode_entities(raw: &str) -> String {
                     .ok()
                     .and_then(char::from_u32)
             }
-            _ if entity.starts_with('#') => entity[1..]
-                .parse::<u32>()
-                .ok()
-                .and_then(char::from_u32),
+            _ if entity.starts_with('#') => {
+                entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+            }
             _ => None,
         };
         match decoded {
@@ -514,12 +509,7 @@ mod tests {
     fn location_must_be_http_on_the_responder_inside_the_scan() {
         let net = scanned();
         let responder = Ipv4Addr::new(192, 168, 1, 10);
-        assert!(parse_location(
-            "http://192.168.1.10:49152/desc.xml",
-            &net,
-            responder
-        )
-        .is_some());
+        assert!(parse_location("http://192.168.1.10:49152/desc.xml", &net, responder).is_some());
         assert!(parse_location("http://192.168.1.11/desc.xml", &net, responder).is_none());
         assert!(parse_location("http://example.com/desc.xml", &net, responder).is_none());
         assert!(parse_location("https://192.168.1.10/desc.xml", &net, responder).is_none());
@@ -544,7 +534,9 @@ mod tests {
             ..Default::default()
         };
         let facts = facts(&responder);
-        assert!(facts.iter().any(|fact| fact == "ssdp:manufacturer=ACME Inc."));
+        assert!(facts
+            .iter()
+            .any(|fact| fact == "ssdp:manufacturer=ACME Inc."));
         assert!(facts
             .iter()
             .any(|fact| fact == "ssdp:friendly_name=Living Room"));

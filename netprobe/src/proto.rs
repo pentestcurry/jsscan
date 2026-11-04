@@ -10,6 +10,15 @@ use std::io::{self, Write};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Certificate identity as the TLS probe hands it over. Empty strings are
+/// omitted from the wire, so an old reader sees exactly what it saw before.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TlsIdentity<'a> {
+    pub subject: &'a str,
+    pub issuer: &'a str,
+    pub not_after: &'a str,
+}
+
 #[derive(Serialize, Default)]
 pub struct Event {
     pub v: u8,
@@ -48,6 +57,13 @@ pub struct Event {
     pub detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
+    /// Certificate identity, carried on the application-probe port event.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_subject: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_issuer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_not_after: Option<String>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
@@ -132,6 +148,7 @@ impl Event {
         product: &str,
         version: &str,
         detail: &str,
+        tls: TlsIdentity<'_>,
     ) -> Self {
         let mut e = Event::new("port");
         e.ip = Some(ip.to_string());
@@ -146,6 +163,15 @@ impl Event {
         }
         if !detail.is_empty() {
             e.detail = Some(detail.to_string());
+        }
+        if !tls.subject.is_empty() {
+            e.tls_subject = Some(tls.subject.to_string());
+        }
+        if !tls.issuer.is_empty() {
+            e.tls_issuer = Some(tls.issuer.to_string());
+        }
+        if !tls.not_after.is_empty() {
+            e.tls_not_after = Some(tls.not_after.to_string());
         }
         e.method = Some("app-probe".to_string());
         e
@@ -233,5 +259,44 @@ mod tests {
                 .expect("serialise");
         assert!(line.contains("\"code\":\"perm\""));
         assert!(line.contains("\"message\":\"raw socket"));
+    }
+
+    #[test]
+    fn a_service_event_carries_the_certificate_when_present() {
+        let line = serde_json::to_string(&Event::service(
+            "10.0.0.5",
+            443,
+            "tls",
+            "Wazuh",
+            "",
+            "CN=wazuh",
+            TlsIdentity {
+                subject: "CN=wazuh",
+                issuer: "CN=lab",
+                not_after: "2026-11-04T00:00:00Z",
+            },
+        ))
+        .expect("serialise");
+        assert!(line.contains("\"tls_subject\":\"CN=wazuh\""), "{line}");
+        assert!(line.contains("\"tls_issuer\":\"CN=lab\""), "{line}");
+        assert!(
+            line.contains("\"tls_not_after\":\"2026-11-04T00:00:00Z\""),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_plain_service_event_omits_the_certificate_fields() {
+        let line = serde_json::to_string(&Event::service(
+            "10.0.0.5",
+            80,
+            "http",
+            "nginx",
+            "1.24",
+            "HTTP/1.1 200 OK",
+            TlsIdentity::default(),
+        ))
+        .expect("serialise");
+        assert!(!line.contains("tls_"), "{line}");
     }
 }

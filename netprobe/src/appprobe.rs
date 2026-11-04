@@ -17,12 +17,17 @@ const READ_TIMEOUT: Duration = Duration::from_millis(400);
 const MAX_READ: usize = 16 * 1024;
 const DETAIL_MAX: usize = 200;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Found {
     pub service: &'static str,
     pub product: String,
     pub version: String,
     pub detail: String,
+    /// Certificate fields, filled only by the TLS probe. The Go and Rust
+    /// servers store them verbatim; they are evidence, not a trust decision.
+    pub tls_subject: String,
+    pub tls_issuer: String,
+    pub tls_not_after: String,
 }
 
 /// Probe one open port and return what answered. `None` means it stayed silent
@@ -58,19 +63,15 @@ pub fn probe(ip: Ipv4Addr, port: u16) -> Option<Found> {
     if let Some(found) = tls_probe(ip, port) {
         return Some(found);
     }
-    if let Some(found) = exchange(ip, port, &smb_negotiate())
-        .and_then(|buf| classify(&buf, port))
+    if let Some(found) = exchange(ip, port, &smb_negotiate()).and_then(|buf| classify(&buf, port)) {
+        return Some(found);
+    }
+    if let Some(found) =
+        exchange(ip, port, rtsp_options(ip, port).as_bytes()).and_then(|buf| classify(&buf, port))
     {
         return Some(found);
     }
-    if let Some(found) = exchange(ip, port, rtsp_options(ip, port).as_bytes())
-        .and_then(|buf| classify(&buf, port))
-    {
-        return Some(found);
-    }
-    if let Some(found) = exchange(ip, port, &mqtt_connect())
-        .and_then(|buf| classify(&buf, port))
-    {
+    if let Some(found) = exchange(ip, port, &mqtt_connect()).and_then(|buf| classify(&buf, port)) {
         return Some(found);
     }
     None
@@ -210,8 +211,8 @@ fn plain(service: &'static str, product: &str, detail: impl AsRef<str>) -> Found
     Found {
         service,
         product: product.to_string(),
-        version: String::new(),
         detail: sanitize(detail.as_ref()),
+        ..Default::default()
     }
 }
 
@@ -257,6 +258,7 @@ fn http_found(buf: &[u8]) -> Found {
         product,
         version,
         detail: sanitize(&detail),
+        ..Default::default()
     }
 }
 
@@ -356,6 +358,7 @@ fn ssh_found(buf: &[u8]) -> Found {
         product,
         version,
         detail: sanitize(&banner),
+        ..Default::default()
     }
 }
 
@@ -379,12 +382,15 @@ fn tls_probe(ip: Ipv4Addr, port: u16) -> Option<Found> {
         return None;
     }
     if let Some(der) = certificate {
-        if let Some((product, detail)) = certificate_identity(&der) {
+        if let Some(identity) = certificate_identity(&der) {
             return Some(Found {
                 service: "tls",
-                product,
-                version: String::new(),
-                detail: sanitize(&detail),
+                product: identity.product,
+                detail: sanitize(&identity.detail),
+                tls_subject: sanitize(&identity.subject),
+                tls_issuer: sanitize(&identity.issuer),
+                tls_not_after: identity.not_after,
+                ..Default::default()
             });
         }
     }
@@ -446,7 +452,8 @@ fn certificate_from_handshake(buf: &[u8]) -> Option<Vec<u8>> {
             if body.len() < 6 {
                 return None;
             }
-            let cert_len = ((body[3] as usize) << 16) | ((body[4] as usize) << 8) | body[5] as usize;
+            let cert_len =
+                ((body[3] as usize) << 16) | ((body[4] as usize) << 8) | body[5] as usize;
             return body.get(6..6 + cert_len).map(|cert| cert.to_vec());
         }
         offset = end;
@@ -454,7 +461,18 @@ fn certificate_from_handshake(buf: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-fn certificate_identity(der: &[u8]) -> Option<(String, String)> {
+struct CertIdentity {
+    product: String,
+    detail: String,
+    subject: String,
+    issuer: String,
+    not_after: String,
+}
+
+/// The certificate's display identity, and the three fields the store keeps.
+/// Nothing here validates trust: the device offered the certificate, and it is
+/// evidence of what is listening.
+fn certificate_identity(der: &[u8]) -> Option<CertIdentity> {
     let (_, cert) = X509Certificate::from_der(der).ok()?;
     let subject_cn = cert
         .subject()
@@ -480,18 +498,14 @@ fn certificate_identity(der: &[u8]) -> Option<(String, String)> {
         .next()
         .and_then(|value| value.as_str().ok())
         .map(str::to_string);
+    let subject = join_name(&subject_cn, &subject_o);
+    let issuer = join_name(&issuer_cn, &issuer_o);
     let mut parts = Vec::new();
-    if let Some(value) = &subject_cn {
-        parts.push(format!("CN={value}"));
+    if !subject.is_empty() {
+        parts.push(subject.clone());
     }
-    if let Some(value) = &subject_o {
-        parts.push(format!("O={value}"));
-    }
-    if let Some(value) = &issuer_cn {
-        parts.push(format!("issuer CN={value}"));
-    }
-    if let Some(value) = &issuer_o {
-        parts.push(format!("issuer O={value}"));
+    if !issuer.is_empty() {
+        parts.push(format!("issuer {issuer}"));
     }
     let sans = cert
         .subject_alternative_name()
@@ -521,7 +535,51 @@ fn certificate_identity(der: &[u8]) -> Option<(String, String)> {
         .or(subject_cn)
         .or(issuer_cn)
         .unwrap_or_else(|| "TLS".to_string());
-    Some((product, parts.join("; ")))
+    Some(CertIdentity {
+        product,
+        detail: parts.join("; "),
+        subject,
+        issuer,
+        not_after: rfc3339_from_unix(cert.validity().not_after.timestamp()),
+    })
+}
+
+fn join_name(common_name: &Option<String>, organization: &Option<String>) -> String {
+    let mut parts = Vec::new();
+    if let Some(value) = common_name {
+        parts.push(format!("CN={value}"));
+    }
+    if let Some(value) = organization {
+        parts.push(format!("O={value}"));
+    }
+    parts.join("; ")
+}
+
+/// Seconds since the Unix epoch as RFC3339 (UTC), without a calendar crate.
+fn rfc3339_from_unix(seconds: i64) -> String {
+    let days = seconds.div_euclid(86_400);
+    let rest = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        (rest % 3600) / 60,
+        rest % 60
+    )
+}
+
+/// Howard Hinnant's days-from-civil inverse; proleptic Gregorian, no leap table.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
 fn ip_from_bytes(bytes: &[u8]) -> Option<String> {
@@ -638,8 +696,7 @@ mod tests {
 
     #[test]
     fn http_status_and_server_header_identify_the_service() {
-        let found = classify(b"HTTP/1.1 200 OK\r\nServer: nginx/1.24.0\r\n\r\n", 80)
-            .expect("http");
+        let found = classify(b"HTTP/1.1 200 OK\r\nServer: nginx/1.24.0\r\n\r\n", 80).expect("http");
         assert_eq!(found.service, "http");
         assert_eq!(found.product, "nginx");
         assert_eq!(found.version, "1.24.0");
@@ -694,7 +751,11 @@ mod tests {
         let mut body = Vec::new();
         let list = 3 + der.len();
         body.extend_from_slice(&[(list >> 16) as u8, (list >> 8) as u8, list as u8]);
-        body.extend_from_slice(&[(der.len() >> 16) as u8, (der.len() >> 8) as u8, der.len() as u8]);
+        body.extend_from_slice(&[
+            (der.len() >> 16) as u8,
+            (der.len() >> 8) as u8,
+            der.len() as u8,
+        ]);
         body.extend_from_slice(der);
         let mut handshake = vec![11];
         let len = body.len();
@@ -716,11 +777,42 @@ mod tests {
     #[test]
     fn a_certificate_subject_organization_and_san_are_read() {
         let der = include_bytes!("testdata/identity.der");
-        let (product, detail) = certificate_identity(der).expect("identity");
-        assert_eq!(product, "Wazuh");
-        assert!(detail.contains("CN=wazuh-master-dashboard"), "{detail}");
-        assert!(detail.contains("wazuh.local"), "{detail}");
-        assert!(detail.contains("192.168.29.20"), "{detail}");
+        let identity = certificate_identity(der).expect("identity");
+        assert_eq!(identity.product, "Wazuh");
+        assert!(
+            identity.detail.contains("CN=wazuh-master-dashboard"),
+            "{}",
+            identity.detail
+        );
+        assert!(
+            identity.detail.contains("wazuh.local"),
+            "{}",
+            identity.detail
+        );
+        assert!(
+            identity.detail.contains("192.168.29.20"),
+            "{}",
+            identity.detail
+        );
+        assert!(
+            identity.subject.contains("CN=wazuh-master-dashboard"),
+            "{}",
+            identity.subject
+        );
+        assert!(!identity.issuer.is_empty(), "the issuer is recorded");
+        assert!(
+            identity.not_after.contains('T') && identity.not_after.ends_with('Z'),
+            "RFC3339: {}",
+            identity.not_after
+        );
+    }
+
+    #[test]
+    fn epoch_seconds_format_as_rfc3339() {
+        assert_eq!(rfc3339_from_unix(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339_from_unix(86_400), "1970-01-02T00:00:00Z");
+        assert_eq!(rfc3339_from_unix(1_704_067_200), "2024-01-01T00:00:00Z");
+        assert_eq!(rfc3339_from_unix(1_704_067_201), "2024-01-01T00:00:01Z");
     }
 
     #[test]

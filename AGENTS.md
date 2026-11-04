@@ -83,6 +83,11 @@ go test -race -tags integration ./...   # on Linux: integration tests are behind
   the request says `routed: true`** — ARP cannot cross a router, so that mode
   skips the ARP sweep and sends every SYN to the gateway's MAC; on-link targets
   keep the ARP path because it also yields the MAC.
+- **A net run reconciles on restart and claims its prefix, not its spelling.** At startup a
+  `queued`/`running` run becomes `cancelled` (its worker died with the process) and an
+  authorised engagement's safe-check chain resumes; `192.168.1.0/24` and `192.168.1.5/32`
+  conflict. The VAPT assistant/engagement flow is Rust-only until cutover, and the Rust
+  external-engine path requires the helper for the attachment gate.
 - **The Rust helper is a subprocess, never a cgo dependency.** `go build` stays
   `CGO_ENABLED=0`-clean; the helper speaks JSONL protocol v1
   (`netprobe/src/proto.rs` ↔ `internal/netvapt/probe.go`), and its

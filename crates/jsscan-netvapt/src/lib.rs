@@ -74,6 +74,14 @@ pub struct Port {
     pub tunnel: String,
     #[serde(default)]
     pub method: String,
+    /// Certificate identity from the application probe. Empty when the
+    /// endpoint is not TLS or the helper is older than the field.
+    #[serde(default)]
+    pub tls_subject: String,
+    #[serde(default)]
+    pub tls_issuer: String,
+    #[serde(default)]
+    pub tls_not_after: String,
 }
 
 /// One run, already validated by the caller.
@@ -181,6 +189,13 @@ struct Event {
     detail: String,
     #[serde(default)]
     method: String,
+    /// Certificate identity from the application probe. Older helpers omit them.
+    #[serde(default)]
+    tls_subject: String,
+    #[serde(default)]
+    tls_issuer: String,
+    #[serde(default)]
+    tls_not_after: String,
     #[serde(default)]
     packets_sent: i64,
     #[serde(default)]
@@ -289,6 +304,15 @@ pub fn decode_events(reader: impl BufRead) -> Result<ScanResult, DecodeError> {
                     if !event.method.is_empty() {
                         known.method = event.method;
                     }
+                    if !event.tls_subject.is_empty() {
+                        known.tls_subject = event.tls_subject;
+                    }
+                    if !event.tls_issuer.is_empty() {
+                        known.tls_issuer = event.tls_issuer;
+                    }
+                    if !event.tls_not_after.is_empty() {
+                        known.tls_not_after = event.tls_not_after;
+                    }
                 } else {
                     host.ports.push(Port {
                         port: event.port,
@@ -299,6 +323,9 @@ pub fn decode_events(reader: impl BufRead) -> Result<ScanResult, DecodeError> {
                         version: event.product_version,
                         extrainfo: event.detail,
                         method: event.method,
+                        tls_subject: event.tls_subject,
+                        tls_issuer: event.tls_issuer,
+                        tls_not_after: event.tls_not_after,
                         ..Default::default()
                     });
                     result.ports += 1;
@@ -724,6 +751,25 @@ mod tests {
         assert_eq!(port.extrainfo, "HTTP/1.1 200 OK");
         assert_eq!(port.method, "app-probe");
         assert_eq!(port.state, "open", "the SYN answer keeps the state");
+    }
+
+    #[test]
+    fn a_second_port_event_carries_the_certificate_identity() {
+        let input = concat!(
+            r#"{"v":1,"event":"port","ip":"192.168.1.10","port":443,"state":"open","ttl":64}"#,
+            "\n",
+            r#"{"v":1,"event":"port","ip":"192.168.1.10","port":443,"state":"open","service":"tls","product":"Wazuh","tls_subject":"CN=wazuh","tls_issuer":"CN=lab","tls_not_after":"2026-11-04T00:00:00Z","method":"app-probe"}"#,
+            "\n",
+            r#"{"v":1,"event":"done","packets_sent":2,"duration_ms":10}"#,
+            "\n"
+        );
+        let result = decode(input).expect("decode");
+        assert_eq!(result.ports, 1, "the certificate event updates the port");
+        let port = &result.hosts[0].ports[0];
+        assert_eq!(port.service, "tls");
+        assert_eq!(port.tls_subject, "CN=wazuh");
+        assert_eq!(port.tls_issuer, "CN=lab");
+        assert_eq!(port.tls_not_after, "2026-11-04T00:00:00Z");
     }
 
     #[test]

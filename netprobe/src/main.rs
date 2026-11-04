@@ -527,9 +527,11 @@ fn app_probe_test(target: &str) -> Result<(), Fail> {
     let (address, port) = target
         .rsplit_once(':')
         .ok_or_else(|| Fail::usage("--app-probe-test: expected IP:PORT"))?;
-    let ip: Ipv4Addr = address
-        .parse()
-        .map_err(|_| Fail::usage(format!("--app-probe-test: {address} is not an IPv4 address")))?;
+    let ip: Ipv4Addr = address.parse().map_err(|_| {
+        Fail::usage(format!(
+            "--app-probe-test: {address} is not an IPv4 address"
+        ))
+    })?;
     let port: u16 = port
         .parse()
         .map_err(|_| Fail::usage("--app-probe-test: bad port"))?;
@@ -917,12 +919,7 @@ fn run() -> Result<(), Fail> {
     if !app_targets.is_empty() {
         proto::emit(
             &mut out,
-            &proto::Event::progress(
-                "app-probe",
-                0,
-                app_targets.len() as u32,
-                hosts.len() as u32,
-            ),
+            &proto::Event::progress("app-probe", 0, app_targets.len() as u32, hosts.len() as u32),
         )
         .map_err(io_fail)?;
         // A silent listener costs one timeout per protocol attempt. Bound the
@@ -943,6 +940,11 @@ fn run() -> Result<(), Fail> {
                         &found.product,
                         &found.version,
                         &found.detail,
+                        proto::TlsIdentity {
+                            subject: &found.tls_subject,
+                            issuer: &found.tls_issuer,
+                            not_after: &found.tls_not_after,
+                        },
                     ),
                 )
                 .map_err(io_fail)?;
@@ -1032,10 +1034,9 @@ fn main() -> ExitCode {
     // A no-capability hook for verifying the application classifier against a
     // known listener (an operator's test service, a lab HTTP server, a TLS
     // endpoint). It never scans; it connects to the one address named.
-    if let Some(target) = env::args().find_map(|arg| {
-        arg.strip_prefix("--app-probe-test=")
-            .map(str::to_string)
-    }) {
+    if let Some(target) =
+        env::args().find_map(|arg| arg.strip_prefix("--app-probe-test=").map(str::to_string))
+    {
         return match app_probe_test(&target) {
             Ok(()) => ExitCode::SUCCESS,
             Err(fail) => {

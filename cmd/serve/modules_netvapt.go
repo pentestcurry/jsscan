@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,6 +40,7 @@ func (m netvaptModule) Register(mux *http.ServeMux, base string) {
 	mux.HandleFunc("POST "+base+"/runs", s.handleNetStart)
 	mux.HandleFunc("GET "+base+"/runs", s.handleNetList)
 	mux.HandleFunc("GET "+base+"/runs/{id}", s.handleNetGet)
+	mux.HandleFunc("POST "+base+"/runs/{id}/stop", s.handleNetStop)
 	mux.HandleFunc("DELETE "+base+"/runs/{id}", s.handleNetDelete)
 }
 
@@ -164,8 +166,9 @@ func (s *server) handleNetStart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	key := prefix.String()
-	if !s.beginNetRun(key) {
-		writeErr(w, http.StatusConflict, fmt.Errorf("a run for %s is already in flight", key))
+	if conflict, ok := s.beginNetRun(key, prefix); !ok {
+		writeErr(w, http.StatusConflict, fmt.Errorf(
+			"a run for %s is already in flight — %s overlaps it", conflict, key))
 		return
 	}
 
@@ -199,7 +202,9 @@ func (s *server) handleNetStart(w http.ResponseWriter, r *http.Request) {
 		ReverseDNS: true,
 		Routed:     req.Routed,
 	}
-	go s.runNetProbe(runID, key, opts)
+	ctx, cancel := context.WithCancel(context.Background())
+	s.registerNetCancel(runID, cancel)
+	go s.runNetProbe(ctx, runID, key, opts)
 
 	writeJSON(w, http.StatusAccepted, map[string]string{"id": runID})
 }
@@ -243,7 +248,25 @@ func (s *server) handleNetGet(w http.ResponseWriter, r *http.Request) {
 
 	byIP := map[string][]netvapt.Port{}
 	for _, p := range ports {
-		byIP[p.IP] = append(byIP[p.IP], netvapt.Port{Port: p.Port, State: p.State})
+		cpe := []string{}
+		if p.CPE != "" {
+			cpe = strings.Split(p.CPE, ",")
+		}
+		byIP[p.IP] = append(byIP[p.IP], netvapt.Port{
+			Port:         p.Port,
+			Proto:        p.Proto,
+			State:        p.State,
+			Service:      p.Service,
+			Product:      p.Product,
+			Version:      p.Version,
+			Extrainfo:    p.Extrainfo,
+			CPE:          cpe,
+			Tunnel:       p.Tunnel,
+			Method:       p.Method,
+			TLSSubject:   p.TLSSubject,
+			TLSIssuer:    p.TLSIssuer,
+			TLSNoteAfter: p.TLSNoteAfter,
+		})
 	}
 
 	type hostView struct {
@@ -254,6 +277,7 @@ func (s *server) handleNetGet(w http.ResponseWriter, r *http.Request) {
 		OSHint    string         `json:"os_hint"`
 		TTL       int            `json:"ttl"`
 		Sources   []string       `json:"sources"`
+		Identity  []string       `json:"identity"`
 		Ports     []netvapt.Port `json:"ports"`
 	}
 	views := make([]hostView, 0, len(hosts))
@@ -266,6 +290,7 @@ func (s *server) handleNetGet(w http.ResponseWriter, r *http.Request) {
 			OSHint:    h.OSHint,
 			TTL:       h.TTL,
 			Sources:   splitList(h.Sources),
+			Identity:  splitList(h.Identity),
 			Ports:     byIP[h.IP],
 		})
 	}
@@ -276,20 +301,69 @@ func (s *server) handleNetGet(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleNetStop asks the active worker to stop and leaves the rows it already
+// recorded. A terminal run is a no-op; a run with no worker (the server
+// restarted since it started) is stamped cancelled directly.
+func (s *server) handleNetStop(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	run, err := s.store.GetNetRun(id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	if netRunTerminal(run.Status) {
+		writeJSON(w, http.StatusOK, map[string]any{"stopped": false, "run": netRunToView(*run)})
+		return
+	}
+	if s.cancelNetRun(id) {
+		s.waitNetRun(run.CIDR, 3*time.Second)
+	} else if err := s.store.SetNetRunStatus(id, "cancelled", "stopped by operator"); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	updated, err := s.store.GetNetRun(id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"stopped": true, "run": netRunToView(*updated)})
+}
+
 func (s *server) handleNetDelete(w http.ResponseWriter, r *http.Request) {
-	if err := s.store.DeleteNetRun(r.PathValue("id")); err != nil {
+	id := r.PathValue("id")
+	run, err := s.store.GetNetRun(id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	// The worker unregisters only after its last row is written. If it is still
+	// persisting, deleting now would orphan rows (net_hosts/net_ports carry no
+	// foreign key), so refuse and let the caller retry.
+	if s.cancelNetRun(id) && !s.waitNetRun(run.CIDR, 10*time.Second) {
+		writeErr(w, http.StatusConflict, fmt.Errorf("the run is still stopping — try the delete again"))
+		return
+	}
+	if err := s.store.DeleteNetRun(id); err != nil {
 		writeErr(w, http.StatusNotFound, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 }
 
+func netRunTerminal(status string) bool {
+	return status == "done" || status == "error" || status == "cancelled"
+}
+
 // runNetProbe is the whole job: validate nothing (the handler did), run the
 // helper under a budget derived from the passive window, persist, finish.
-func (s *server) runNetProbe(runID, key string, opts netvapt.Options) {
+func (s *server) runNetProbe(parent context.Context, runID, key string, opts netvapt.Options) {
 	defer s.endNetRun(key)
+	defer s.removeNetCancel(runID)
+	// The registered cancel is idempotent; calling it here releases the parent
+	// context whether the run finished, timed out or was stopped.
+	defer s.cancelNetRun(runID)
 
-	ctx, cancel := context.WithTimeout(context.Background(), netRunBudget(opts))
+	ctx, cancel := context.WithTimeout(parent, netRunBudget(opts))
 	defer cancel()
 
 	if err := s.store.SetNetRunStatus(runID, "running", ""); err != nil {
@@ -315,16 +389,28 @@ func (s *server) runNetProbe(runID, key string, opts netvapt.Options) {
 			OSHint:    netvapt.OSHint(h.TTL),
 			TTL:       h.TTL,
 			Sources:   strings.Join(h.Sources, ","),
+			Identity:  strings.Join(h.Identity, ","),
 		}); err != nil {
 			_ = s.store.SetNetRunStatus(runID, "error", err.Error())
 			return
 		}
 		for _, p := range h.Ports {
 			if err := s.store.AddNetPort(platform.NetPort{
-				RunID: runID,
-				IP:    h.IP,
-				Port:  p.Port,
-				State: p.State,
+				RunID:        runID,
+				IP:           h.IP,
+				Port:         p.Port,
+				Proto:        p.Proto,
+				State:        p.State,
+				Service:      p.Service,
+				Product:      p.Product,
+				Version:      p.Version,
+				Extrainfo:    p.Extrainfo,
+				CPE:          strings.Join(p.CPE, ","),
+				Tunnel:       p.Tunnel,
+				Method:       p.Method,
+				TLSSubject:   p.TLSSubject,
+				TLSIssuer:    p.TLSIssuer,
+				TLSNoteAfter: p.TLSNoteAfter,
 			}); err != nil {
 				_ = s.store.SetNetRunStatus(runID, "error", err.Error())
 				return
@@ -360,25 +446,69 @@ func netRunBudget(opts netvapt.Options) time.Duration {
 	return budget
 }
 
-// beginNetRun claims one in-flight slot per network. Two sweeps of the same
-// segment at once would double the packet rate the operator asked for.
-func (s *server) beginNetRun(key string) bool {
+// beginNetRun claims one in-flight slot per network. Two sweeps that overlap
+// would double the packet rate the operator asked for, so the claim compares
+// prefixes, not their spelling. Returns the conflicting key when refused.
+func (s *server) beginNetRun(key string, prefix netip.Prefix) (string, bool) {
 	s.netMu.Lock()
 	defer s.netMu.Unlock()
 	if s.netRunning == nil {
-		s.netRunning = map[string]bool{}
+		s.netRunning = map[string]netip.Prefix{}
 	}
-	if s.netRunning[key] {
-		return false
+	for otherKey, other := range s.netRunning {
+		if prefix.Contains(other.Addr()) || other.Contains(prefix.Addr()) {
+			return otherKey, false
+		}
 	}
-	s.netRunning[key] = true
-	return true
+	s.netRunning[key] = prefix
+	return "", true
 }
 
 func (s *server) endNetRun(key string) {
 	s.netMu.Lock()
 	defer s.netMu.Unlock()
 	delete(s.netRunning, key)
+}
+
+func (s *server) registerNetCancel(id string, cancel context.CancelFunc) {
+	s.netMu.Lock()
+	defer s.netMu.Unlock()
+	if s.netCancels == nil {
+		s.netCancels = map[string]context.CancelFunc{}
+	}
+	s.netCancels[id] = cancel
+}
+
+func (s *server) removeNetCancel(id string) {
+	s.netMu.Lock()
+	defer s.netMu.Unlock()
+	delete(s.netCancels, id)
+}
+
+// cancelNetRun signals the worker, if one exists. False means there is no
+// worker in this process (a run from before a restart).
+func (s *server) cancelNetRun(id string) bool {
+	s.netMu.Lock()
+	defer s.netMu.Unlock()
+	cancel, ok := s.netCancels[id]
+	if ok {
+		cancel()
+	}
+	return ok
+}
+
+func (s *server) waitNetRun(key string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		s.netMu.Lock()
+		_, active := s.netRunning[key]
+		s.netMu.Unlock()
+		if !active {
+			return true
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return false
 }
 
 func normalizePorts(in []int) ([]int, error) {

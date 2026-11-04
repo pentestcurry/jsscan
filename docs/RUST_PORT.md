@@ -2270,10 +2270,30 @@ deletion in the runs list.
   and their parsers, and `netvapt_module/enrich.rs` owns the Windows ARP/OUI/PTR pass.
   Move only: `profiles` stays reachable as `netvapt_module::profiles`, pinned by the
   existing router tests.
+- **TLS identity travels end to end.** The helper already read the certificate; `Found`
+  now carries subject/issuer/not-after, the service event carries them as optional v1
+  fields, both decoders merge them onto the port, and both stores persist them.
+  `not_after` is RFC3339 from the DER timestamp (a local civil-date formatter, no new
+  dependency).
+- **An interrupted safe check is requeued.** `recover_interrupted_checks` resets
+  `running` to `none` (the audit row keeps the attempt), so the resumed chain retries it;
+  `spawn_chain_worker` distinguishes started / already running / failed, so a spawn
+  failure is a 500 instead of a permanent 409.
+- **On-link runs skip the Windows ARP/OUI pass** (`enrich_routed_hosts(hosts, routed)`);
+  the bounded PTR batch still runs for both.
+- **Go netvapt parity.** Restart recovery, the prefix-overlap guard, stop/delete
+  cancellation and the service/TLS/identity port fields are mirrored in
+  `internal/netvapt`, `internal/platform` and `cmd/serve`. The engagement flow stays
+  Rust-only by decision; the dashboard shows the interfaces error and retries one 409
+  delete.
 
 Pins: `overlapping_networks_are_recognised_in_both_directions`,
 `overlapping_networks_cannot_run_at_once`,
-`a_run_interrupted_by_a_restart_is_cancelled_not_left_running`.
+`a_run_interrupted_by_a_restart_is_cancelled_not_left_running`,
+`a_second_port_event_carries_the_certificate_identity`,
+`TestDecodeEventsMergesServiceCertificateAndIdentity`,
+`recover_interrupted_checks_requeues_running_rows`,
+`a_chain_resumes_only_on_a_pending_safe_check`, `TestRecoverInterruptedNetRuns`.
 
 ## Wave 47 — the VAPT flow runs itself (2026-11-04)
 

@@ -5171,17 +5171,16 @@ static ASSESS_PROGRESS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Val
 static ASSESS_ACTIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::OnceLock::new();
 
-/// Spawn the background best-first safe-check chain for `engagement`, unless one
-/// is already running. Returns false when a chain is already active — the caller
-/// turns that into a 409 rather than double-spawning two workers racing over the
-/// same hypotheses.
-fn spawn_chain_worker(store: &Store, engagement: &Engagement) -> bool {
+/// Spawn the background best-first safe-check chain for `engagement`.
+/// `Ok(false)` means a chain is already active (the caller answers 409);
+/// `Err` means the thread could not start, which is a different failure.
+fn spawn_chain_worker(store: &Store, engagement: &Engagement) -> Result<bool, String> {
     let mut active = ASSESS_ACTIVE
         .get_or_init(std::sync::Mutex::default)
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if !active.insert(engagement.id.clone()) {
-        return false;
+        return Ok(false);
     }
     drop(active);
     let worker_store = store.clone();
@@ -5300,9 +5299,9 @@ fn spawn_chain_worker(store: &Store, engagement: &Engagement) -> bool {
             "netvapt: cannot start the assess worker for {}: {error}",
             engagement.id
         );
-        return false;
+        return Err(format!("cannot start the assess worker: {error}"));
     }
-    true
+    Ok(true)
 }
 
 /// Startup recovery for the automated flow. The chain worker lives in this
@@ -5330,21 +5329,37 @@ pub fn resume_interrupted_chains(store: &Store) -> usize {
             Ok(rows) => rows,
             Err(_) => continue,
         };
-        let pending = rows.iter().any(|row| {
-            row.check_class == "safe"
-                && row.check_status == "none"
-                && !row.check_id.is_empty()
-                && !matches!(row.status.as_str(), "confirmed" | "dismissed")
-        });
-        if pending && spawn_chain_worker(store, &engagement) {
-            resumed += 1;
-            eprintln!(
-                "netvapt: resumed the safe-check chain for engagement {}",
+        if !has_pending_safe_check(&rows) {
+            continue;
+        }
+        match spawn_chain_worker(store, &engagement) {
+            Ok(true) => {
+                resumed += 1;
+                eprintln!(
+                    "netvapt: resumed the safe-check chain for engagement {}",
+                    engagement.id
+                );
+            }
+            Ok(false) => {}
+            Err(error) => eprintln!(
+                "netvapt: cannot resume the safe-check chain for {}: {error}",
                 engagement.id
-            );
+            ),
         }
     }
     resumed
+}
+
+/// The chain's next step: a safe, unrun, non-dismissed hypothesis with a real
+/// check attached. Factored out so the resume predicate is testable without
+/// spawning a worker or touching the network.
+fn has_pending_safe_check(rows: &[Hypothesis]) -> bool {
+    rows.iter().any(|row| {
+        row.check_class == "safe"
+            && row.check_status == "none"
+            && !row.check_id.is_empty()
+            && !matches!(row.status.as_str(), "confirmed" | "dismissed")
+    })
 }
 
 /// `POST /api/m/netvapt/engagements/{id}/authorization` — record the operator's
@@ -5368,14 +5383,22 @@ pub fn set_authorization(store: Option<&Store>, id: &str, request: &Request) -> 
     }
     // A fresh authorisation on an idle engagement starts the automated chain:
     // this is the step the discovery-completion flow waits on.
-    let mut chain = "idle";
+    let mut chain = "idle".to_string();
     if !authorization.is_empty() {
         if let Ok(Some(engagement)) = store.get_engagement(id) {
-            if spawn_chain_worker(store, &engagement) {
-                store_assess_progress(&engagement.id, "chain", 0, 0, 0);
-                chain = "started";
-            } else {
-                chain = "already running";
+            match spawn_chain_worker(store, &engagement) {
+                Ok(true) => {
+                    store_assess_progress(&engagement.id, "chain", 0, 0, 0);
+                    chain = "started".to_string();
+                }
+                Ok(false) => chain = "already running".to_string(),
+                Err(error) => {
+                    eprintln!(
+                        "netvapt: cannot start the assess worker for {}: {error}",
+                        engagement.id
+                    );
+                    chain = format!("failed: {error}");
+                }
             }
         }
     }
@@ -5490,11 +5513,15 @@ pub fn assess(store: Option<&Store>, engagement_id: &str, deep: bool) -> Respons
             }),
         );
     }
-    if !spawn_chain_worker(store, &engagement) {
-        return Response::json(
-            409,
-            json!({ "error": "assess is already running for this engagement" }),
-        );
+    match spawn_chain_worker(store, &engagement) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Response::json(
+                409,
+                json!({ "error": "assess is already running for this engagement" }),
+            );
+        }
+        Err(error) => return Response::json(500, json!({ "error": error })),
     }
     store_assess_progress(&engagement_id, "chain", 0, 0, 0);
     Response::json(
@@ -6171,6 +6198,54 @@ pub fn report(store: Option<&Store>, id: &str, request: &Request) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chain_resumes_only_on_a_pending_safe_check() {
+        let row = |status: &str, class: &str, check_status: &str, check_id: &str| Hypothesis {
+            id: "h".into(),
+            engagement_id: "e".into(),
+            host: "192.168.1.10".into(),
+            claim: String::new(),
+            rationale: String::new(),
+            confidence: "medium".into(),
+            severity: "high".into(),
+            status: status.into(),
+            fingerprint: "fp".into(),
+            check_action: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            port: 445,
+            proto: "tcp".into(),
+            service: "microsoft-ds".into(),
+            check_id: check_id.into(),
+            check_class: class.into(),
+            check_status: check_status.into(),
+            check_result: String::new(),
+        };
+
+        assert!(has_pending_safe_check(&[row(
+            "proposed",
+            "safe",
+            "none",
+            "smb2-security-mode"
+        )]));
+        assert!(
+            !has_pending_safe_check(&[row("dismissed", "safe", "none", "smb2-security-mode")]),
+            "a dismissed hypothesis is not retried"
+        );
+        assert!(
+            !has_pending_safe_check(&[row("proposed", "manual", "none", "smb2-security-mode")]),
+            "manual checks never ride the automated chain"
+        );
+        assert!(
+            !has_pending_safe_check(&[row("proposed", "safe", "done", "smb2-security-mode")]),
+            "a finished check is not pending"
+        );
+        assert!(
+            !has_pending_safe_check(&[row("proposed", "safe", "none", "")]),
+            "a hypothesis without a check id has nothing to run"
+        );
+    }
 
     #[test]
     fn mobile_fingerprint_uses_names_and_lockdownd() {

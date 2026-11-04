@@ -146,6 +146,13 @@ func TestAPIContract(t *testing.T) {
 			wantBody: `"runs"`,
 		},
 		{
+			name:     "network recon stop answers 404 for a missing run",
+			method:   "POST",
+			path:     "/api/m/netvapt/runs/nope/stop",
+			wantCode: 404,
+			wantBody: "not found",
+		},
+		{
 			name:     "list scans empty",
 			method:   "GET",
 			path:     "/api/scans",

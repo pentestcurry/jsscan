@@ -238,28 +238,35 @@ pub(super) fn parse_ptr_output(text: &str) -> Vec<(String, String)> {
 /// the reverse names only the Windows resolver can reach, and the vendors those
 /// MACs name. Only empty fields are filled; the source is recorded so a reader
 /// knows where the fact came from.
-pub(super) fn enrich_routed_hosts(hosts: &mut [jsscan_netvapt::Host]) {
-    let entries = windows_arp_entries();
-    let local = windows_local_hosts();
-    for host in hosts.iter_mut() {
-        if host.mac.is_empty() {
-            if let Some((_, mac)) = entries.iter().find(|(ip, _)| *ip == host.ip.to_lowercase()) {
-                host.mac = mac.clone();
-                push_source(host, "win-arp");
+///
+/// The ARP/OUI half is routed-only — an on-link run already got its MACs from
+/// the helper, and the Windows table describes a different segment. The PTR
+/// batch runs for both: WSL's stub resolver does not know the LAN's names.
+pub(super) fn enrich_routed_hosts(hosts: &mut [jsscan_netvapt::Host], routed: bool) {
+    if routed {
+        let entries = windows_arp_entries();
+        let local = windows_local_hosts();
+        for host in hosts.iter_mut() {
+            if host.mac.is_empty() {
+                if let Some((_, mac)) = entries.iter().find(|(ip, _)| *ip == host.ip.to_lowercase())
+                {
+                    host.mac = mac.clone();
+                    push_source(host, "win-arp");
+                }
             }
-        }
-        if let Some((_, mac, name)) = local.iter().find(|(ip, _, _)| ip == &host.ip) {
-            if host.mac.is_empty() && !mac.is_empty() {
-                host.mac = mac.clone();
+            if let Some((_, mac, name)) = local.iter().find(|(ip, _, _)| ip == &host.ip) {
+                if host.mac.is_empty() && !mac.is_empty() {
+                    host.mac = mac.clone();
+                }
+                if !name.is_empty() && !host.hostnames.iter().any(|known| known == name) {
+                    host.hostnames.push(name.clone());
+                }
+                push_source(host, "win-local");
             }
-            if !name.is_empty() && !host.hostnames.iter().any(|known| known == name) {
-                host.hostnames.push(name.clone());
-            }
-            push_source(host, "win-local");
-        }
-        if host.vendor.is_empty() && !host.mac.is_empty() {
-            if let Some(vendor) = oui_vendor(&host.mac) {
-                host.vendor = vendor;
+            if host.vendor.is_empty() && !host.mac.is_empty() {
+                if let Some(vendor) = oui_vendor(&host.mac) {
+                    host.vendor = vendor;
+                }
             }
         }
     }

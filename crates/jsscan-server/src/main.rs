@@ -49,7 +49,7 @@ fn main() -> std::io::Result<()> {
         .map_err(|error| std::io::Error::other(format!("cannot open {path}: {error}")))?;
     match store.recover_interrupted_checks() {
         Ok(0) => {}
-        Ok(count) => eprintln!("recovered {count} interrupted safe check(s) as errors"),
+        Ok(count) => eprintln!("requeued {count} interrupted safe check(s) for retry"),
         Err(error) => eprintln!("cannot recover interrupted safe checks: {error}"),
     }
     match store.recover_interrupted_scans() {

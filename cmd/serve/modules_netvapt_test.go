@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -136,6 +137,39 @@ func TestNetvaptDeleteMissingRun(t *testing.T) {
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404", res.StatusCode)
+	}
+}
+
+func TestNetvaptStopMissingRun(t *testing.T) {
+	srv := testServer(t)
+	defer srv.Close()
+
+	code, body := postJSON(t, srv.URL+"/api/m/netvapt/runs/nope/stop", "")
+	if code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404 (body %s)", code, body)
+	}
+}
+
+// Two sweeps that overlap would double the packet rate, so the claim compares
+// the prefixes rather than their spelling.
+func TestBeginNetRunRejectsOverlap(t *testing.T) {
+	s := &server{}
+	wide := netip.MustParsePrefix("192.168.1.0/24")
+	narrow := netip.MustParsePrefix("192.168.1.5/32")
+	other := netip.MustParsePrefix("192.168.2.0/24")
+
+	if conflict, ok := s.beginNetRun("wide", wide); !ok || conflict != "" {
+		t.Fatalf("first claim = %q, %v; want empty, true", conflict, ok)
+	}
+	if conflict, ok := s.beginNetRun("narrow", narrow); ok || conflict != "wide" {
+		t.Fatalf("overlap = %q, %v; want wide, false", conflict, ok)
+	}
+	if _, ok := s.beginNetRun("other", other); !ok {
+		t.Fatal("a disjoint segment must be claimable")
+	}
+	s.endNetRun("wide")
+	if _, ok := s.beginNetRun("narrow", narrow); !ok {
+		t.Fatal("the released claim must stop conflicting")
 	}
 }
 

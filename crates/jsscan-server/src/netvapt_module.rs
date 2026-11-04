@@ -165,6 +165,9 @@ pub fn get_run(store: Option<&Store>, id: &str) -> Response {
                             },
                             "tunnel": port.tunnel,
                             "method": port.method,
+                            "tls_subject": port.tls_subject,
+                            "tls_issuer": port.tls_issuer,
+                            "tls_not_after": port.tls_not_after,
                         })
                     })
                     .collect::<Vec<Value>>()
@@ -688,7 +691,7 @@ fn run_probe(
         }
         Ok(outcome) => {
             let mut result = outcome.result;
-            enrich_routed_hosts(&mut result.hosts);
+            enrich_routed_hosts(&mut result.hosts, options.routed);
             if options.service_detection {
                 enrich_services(&mut result.hosts, cancel, options.advanced);
             }
@@ -739,7 +742,9 @@ fn run_probe(
                         cpe: port.cpe.join(","),
                         tunnel: port.tunnel.clone(),
                         method: port.method.clone(),
-                        ..Default::default()
+                        tls_subject: port.tls_subject.clone(),
+                        tls_issuer: port.tls_issuer.clone(),
+                        tls_not_after: port.tls_not_after.clone(),
                     }) {
                         note_status(
                             store.set_net_run_status(run_id, "error", &error.to_string()),

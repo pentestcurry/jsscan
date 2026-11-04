@@ -32,13 +32,27 @@ type Host struct {
 	OSHint    string
 	TTL       int
 	Sources   []string
-	Ports     []Port
+	// Identity holds the facts the device published about itself
+	// (`mdns:model=…`, `dhcp:vendor_class=…`), never an inference.
+	Identity []string
+	Ports    []Port
 }
 
-// Port is one TCP answer to a SYN probe.
+// Port is one TCP answer to a SYN probe, enriched by the application probe.
 type Port struct {
-	Port  int    `json:"port"`
-	State string `json:"state"`
+	Port         int      `json:"port"`
+	Proto        string   `json:"proto"`
+	State        string   `json:"state"`
+	Service      string   `json:"service"`
+	Product      string   `json:"product"`
+	Version      string   `json:"version"`
+	Extrainfo    string   `json:"extrainfo"`
+	CPE          []string `json:"cpe"`
+	Tunnel       string   `json:"tunnel"`
+	Method       string   `json:"method"`
+	TLSSubject   string   `json:"tls_subject"`
+	TLSIssuer    string   `json:"tls_issuer"`
+	TLSNoteAfter string   `json:"tls_not_after"`
 }
 
 // Options is one run, already validated by the caller.
@@ -68,21 +82,31 @@ type Result struct {
 // event mirrors protocol v1. Unknown fields are ignored and unknown event types
 // are skipped, so adding an event upstream does not break this decoder.
 type event struct {
-	V           int      `json:"v"`
-	Event       string   `json:"event"`
-	IP          string   `json:"ip"`
-	MAC         string   `json:"mac"`
-	Vendor      string   `json:"vendor"`
-	Hostnames   []string `json:"hostnames"`
-	Sources     []string `json:"sources"`
-	TTL         int      `json:"ttl"`
-	Port        int      `json:"port"`
-	State       string   `json:"state"`
-	Hosts       int      `json:"hosts"`
-	PacketsSent int64    `json:"packets_sent"`
-	DurationMS  int64    `json:"duration_ms"`
-	Code        string   `json:"code"`
-	Message     string   `json:"message"`
+	V              int      `json:"v"`
+	Event          string   `json:"event"`
+	IP             string   `json:"ip"`
+	MAC            string   `json:"mac"`
+	Vendor         string   `json:"vendor"`
+	Hostnames      []string `json:"hostnames"`
+	Sources        []string `json:"sources"`
+	Identity       []string `json:"identity"`
+	TTL            int      `json:"ttl"`
+	Port           int      `json:"port"`
+	Proto          string   `json:"proto"`
+	State          string   `json:"state"`
+	Service        string   `json:"service"`
+	Product        string   `json:"product"`
+	ProductVersion string   `json:"product_version"`
+	Detail         string   `json:"detail"`
+	Method         string   `json:"method"`
+	TLSSubject     string   `json:"tls_subject"`
+	TLSIssuer      string   `json:"tls_issuer"`
+	TLSNoteAfter   string   `json:"tls_not_after"`
+	Hosts          int      `json:"hosts"`
+	PacketsSent    int64    `json:"packets_sent"`
+	DurationMS     int64    `json:"duration_ms"`
+	Code           string   `json:"code"`
+	Message        string   `json:"message"`
 }
 
 // Probe runs the helper and returns the merged result. A cancelled context
@@ -204,6 +228,11 @@ func decodeEvents(r io.Reader) (*Result, error) {
 					h.Sources = append(h.Sources, s)
 				}
 			}
+			for _, fact := range ev.Identity {
+				if fact != "" && !containsString(h.Identity, fact) {
+					h.Identity = append(h.Identity, fact)
+				}
+			}
 		case "port":
 			if ev.IP == "" || ev.Port == 0 {
 				continue
@@ -213,16 +242,48 @@ func decodeEvents(r io.Reader) (*Result, error) {
 				h = &Host{IP: ev.IP}
 				byIP[ev.IP] = h
 			}
-			duplicate := false
-			for _, p := range h.Ports {
-				if p.Port == ev.Port {
-					duplicate = true
+			proto := ev.Proto
+			if proto == "" {
+				proto = "tcp"
+			}
+			index := -1
+			for i := range h.Ports {
+				if h.Ports[i].Port == ev.Port && h.Ports[i].Proto == proto {
+					index = i
 					break
 				}
 			}
-			if !duplicate {
-				h.Ports = append(h.Ports, Port{Port: ev.Port, State: ev.State})
+			if index < 0 {
+				h.Ports = append(h.Ports, Port{Port: ev.Port, Proto: proto, State: ev.State})
 				res.Ports++
+				index = len(h.Ports) - 1
+			}
+			// The first event is the SYN answer and keeps its state; a second
+			// event carries what the application said about the same endpoint.
+			p := &h.Ports[index]
+			if ev.Service != "" {
+				p.Service = ev.Service
+			}
+			if ev.Product != "" {
+				p.Product = ev.Product
+			}
+			if ev.ProductVersion != "" {
+				p.Version = ev.ProductVersion
+			}
+			if ev.Detail != "" {
+				p.Extrainfo = ev.Detail
+			}
+			if ev.Method != "" {
+				p.Method = ev.Method
+			}
+			if ev.TLSSubject != "" {
+				p.TLSSubject = ev.TLSSubject
+			}
+			if ev.TLSIssuer != "" {
+				p.TLSIssuer = ev.TLSIssuer
+			}
+			if ev.TLSNoteAfter != "" {
+				p.TLSNoteAfter = ev.TLSNoteAfter
 			}
 		case "done":
 			res.PacketsSent = ev.PacketsSent
