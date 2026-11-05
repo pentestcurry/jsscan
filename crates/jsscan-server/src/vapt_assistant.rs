@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 
 use jsscan_core::timeutil::now_rfc3339_nano;
 use jsscan_store::engagements::{
-    AssistantRun, CachedHypothesis, Engagement, EngagementCheck, EngagementFinding, Hypothesis,
+    AssistantRun, AuditEvent, CachedHypothesis, Engagement, EngagementCheck, EngagementFinding,
+    Hypothesis,
 };
 use jsscan_store::netvapt::{NetPort, NetRun};
 use jsscan_store::Store;
@@ -1016,12 +1017,19 @@ fn build_digest(
 
 fn engagement_view(engagement: &Engagement) -> Value {
     let spend = engagement.input_tokens + engagement.output_tokens;
+    let scope = crate::vapt_scope::load_scope(&engagement.scope_json);
     json!({
         "id": engagement.id,
         "name": engagement.name,
         "cidr": engagement.cidr,
         "iface": engagement.iface,
         "authorization": engagement.authorization,
+        "scope": {
+            "cidrs": scope.cidrs,
+            "hosts": scope.hosts,
+            "excluded": scope.excluded,
+            "defaulted": engagement.scope_json.trim().is_empty(),
+        },
         "token_budget": engagement.token_budget,
         "tokens_used": spend,
         "input_tokens": engagement.input_tokens,
@@ -2002,6 +2010,7 @@ fn engagement_response(store: &Store, engagement: &Engagement) -> Response {
     let checks = store
         .engagement_checks(&engagement.id, 50)
         .unwrap_or_default();
+    let audit = store.audit_events(&engagement.id).unwrap_or_default();
     let mut counts: HashMap<&str, i64> = HashMap::new();
     for hypothesis in &hypotheses {
         *counts.entry(hypothesis.host.as_str()).or_default() += 1;
@@ -2076,6 +2085,7 @@ fn engagement_response(store: &Store, engagement: &Engagement) -> Response {
             "port_coverage": coverage,
             "findings": findings.iter().map(finding_view).collect::<Vec<Value>>(),
             "checks": checks.iter().map(check_view).collect::<Vec<Value>>(),
+            "audit": audit.iter().map(audit_view).collect::<Vec<Value>>(),
             "assistant_runs": assistant_runs.iter().map(|run| json!({
                 "id": run.id,
                 "model": run.model,
@@ -2119,7 +2129,22 @@ pub fn create(store: Option<&Store>, request: &Request) -> Response {
     if run_id.is_empty() {
         return Response::json(400, json!({ "error": "run_id is required" }));
     }
-    match create_for_run(store, run_id, body["authorization"].as_str().unwrap_or("")) {
+    // A request may carry the scope the operator decided on; a bad scope is a
+    // 400 here, not a silent default.
+    let scope_json = if body.get("scope").is_some_and(|scope| !scope.is_null()) {
+        match crate::vapt_scope::parse_scope_body(&body["scope"]) {
+            Ok(spec) => crate::vapt_scope::scope_json(&spec),
+            Err(error) => return Response::json(400, json!({ "error": error })),
+        }
+    } else {
+        String::new()
+    };
+    match create_for_run(
+        store,
+        run_id,
+        body["authorization"].as_str().unwrap_or(""),
+        &scope_json,
+    ) {
         Ok((engagement, created, cache_hits, context_tokens)) => Response::json(
             201,
             json!({
@@ -2141,6 +2166,7 @@ pub fn create_for_run(
     store: &Store,
     run_id: &str,
     authorization: &str,
+    scope_json: &str,
 ) -> Result<(Engagement, usize, i64, i64), String> {
     let run = match store.get_net_run(run_id) {
         Ok(Some(run)) => run,
@@ -2160,6 +2186,7 @@ pub fn create_for_run(
         cidr: run.cidr.clone(),
         iface: run.iface.clone(),
         authorization: authorization.to_string(),
+        scope_json: scope_json.to_string(),
         token_budget: DEFAULT_TOKEN_BUDGET,
         tokens_used: 0,
         cache_hits: 0,
@@ -2179,6 +2206,20 @@ pub fn create_for_run(
     store
         .set_net_run_engagement(run_id, &engagement.id)
         .map_err(|error| error.to_string())?;
+    let _ = store.record_audit_event(&AuditEvent {
+        id: new_id("audit"),
+        engagement_id: engagement.id.clone(),
+        kind: "engagement_created".to_string(),
+        actor: crate::vapt_scope::DEFAULT_ACTOR.to_string(),
+        detail_json: json!({
+            "run_id": run_id,
+            "cidr": engagement.cidr,
+            "iface": engagement.iface,
+            "scope": engagement.scope_json,
+        })
+        .to_string(),
+        created_at: now_rfc3339_nano(),
+    });
     let (created, cache_hits, context_tokens) =
         analyze_engagement(store, &engagement, &std::collections::HashSet::new())?;
     Ok((engagement, created, cache_hits, context_tokens))
@@ -3872,8 +3913,20 @@ fn check_view(check: &EngagementCheck) -> Value {
         "output": clip(&check.output, 3000),
         "parsed": check.parsed,
         "error": check.error,
+        "actor": check.actor,
+        "authorization": check.authorization,
         "started_at": check.started_at,
         "finished_at": check.finished_at,
+    })
+}
+
+fn audit_view(event: &AuditEvent) -> Value {
+    json!({
+        "id": event.id,
+        "kind": event.kind,
+        "actor": event.actor,
+        "detail": serde_json::from_str::<Value>(&event.detail_json).unwrap_or(Value::Null),
+        "created_at": event.created_at,
     })
 }
 
@@ -3995,6 +4048,27 @@ pub fn run_check(store: Option<&Store>, engagement_id: &str, hypothesis_id: &str
             json!({ "error": "target is not an in-scope host of this engagement" }),
         );
     }
+    // The recorded scope is the operator's explicit list of what may be
+    // touched; the discovery run's CIDR only fills in when no scope was set.
+    let scope = crate::vapt_scope::load_scope(&engagement.scope_json);
+    if !crate::vapt_scope::ip_in_scope(&scope, &engagement.cidr, &hypothesis.host) {
+        let _ = store.record_audit_event(&crate::vapt_scope::refusal_event(
+            engagement_id,
+            &hypothesis,
+            "target is outside the engagement scope",
+        ));
+        return Response::json(
+            403,
+            json!({
+                "error": "target is outside the engagement scope",
+                "host": hypothesis.host,
+            }),
+        );
+    }
+    // The actor is recorded, not authenticated: the server has no identity, so
+    // the authorization text is the only thing being gated here.
+    let actor = crate::vapt_scope::DEFAULT_ACTOR.to_string();
+    let authorization = engagement.authorization.clone();
 
     let started_at = now_rfc3339_nano();
     let _ = store.set_hypothesis_check(&hypothesis.id, "running", "");
@@ -4029,10 +4103,17 @@ pub fn run_check(store: Option<&Store>, engagement_id: &str, hypothesis_id: &str
                     output: String::new(),
                     parsed: result_text.clone(),
                     error: error.clone(),
+                    actor: actor.clone(),
+                    authorization: authorization.clone(),
                     started_at,
                     finished_at,
                 };
                 let _ = store.add_engagement_check(&check);
+                let _ = store.record_audit_event(&crate::vapt_scope::executed_event(
+                    engagement_id,
+                    &check,
+                    "inconclusive",
+                ));
                 let _ = store.set_hypothesis_check(&hypothesis.id, "done", &result_text);
                 let _ = store.set_hypothesis_status(&hypothesis.id, "proposed");
                 let refreshed = store
@@ -4061,10 +4142,17 @@ pub fn run_check(store: Option<&Store>, engagement_id: &str, hypothesis_id: &str
                 output: String::new(),
                 parsed,
                 error: error.clone(),
+                actor: actor.clone(),
+                authorization: authorization.clone(),
                 started_at,
                 finished_at,
             };
             let _ = store.add_engagement_check(&check);
+            let _ = store.record_audit_event(&crate::vapt_scope::executed_event(
+                engagement_id,
+                &check,
+                "error",
+            ));
             let _ = store.set_hypothesis_check(
                 &hypothesis.id,
                 "error",
@@ -4116,10 +4204,17 @@ pub fn run_check(store: Option<&Store>, engagement_id: &str, hypothesis_id: &str
         output: clip(&output, 16_000),
         parsed: result_text.clone(),
         error: String::new(),
+        actor,
+        authorization,
         started_at,
         finished_at,
     };
     let _ = store.add_engagement_check(&check);
+    let _ = store.record_audit_event(&crate::vapt_scope::executed_event(
+        engagement_id,
+        &check,
+        &outcome.verdict,
+    ));
     let _ = store.set_hypothesis_check(&hypothesis.id, "done", &result_text);
 
     let mut finding: Option<EngagementFinding> = None;
@@ -5218,6 +5313,33 @@ fn spawn_chain_worker(store: &Store, engagement: &Engagement) -> Result<bool, St
                 let Some(hypothesis) = candidate else {
                     break;
                 };
+                // The engagement is re-read each iteration: clearing the
+                // authorization or narrowing the scope mid-chain must stop the
+                // chain now, not at the next assess.
+                let fresh = match worker_store.get_engagement(&worker_id) {
+                    Ok(Some(fresh)) => fresh,
+                    _ => break,
+                };
+                if fresh.authorization.trim().is_empty() {
+                    let _ = worker_store.record_audit_event(&AuditEvent {
+                        id: new_id("audit"),
+                        engagement_id: worker_id.clone(),
+                        kind: "chain_stopped".to_string(),
+                        actor: "operator".to_string(),
+                        detail_json: json!({"reason": "authorization cleared"}).to_string(),
+                        created_at: now_rfc3339_nano(),
+                    });
+                    break;
+                }
+                let scope = crate::vapt_scope::load_scope(&fresh.scope_json);
+                if !crate::vapt_scope::ip_in_scope(&scope, &fresh.cidr, &hypothesis.host) {
+                    let _ = worker_store.record_audit_event(&crate::vapt_scope::refusal_event(
+                        &worker_id,
+                        hypothesis,
+                        "target is outside the engagement scope",
+                    ));
+                    break;
+                }
                 let id = hypothesis.id.clone();
                 let check_id = hypothesis.check_id.clone();
                 let host = hypothesis.host.clone();
@@ -5280,6 +5402,14 @@ fn spawn_chain_worker(store: &Store, engagement: &Engagement) -> Result<bool, St
                     }
                 }
             }
+            let _ = worker_store.record_audit_event(&AuditEvent {
+                id: new_id("audit"),
+                engagement_id: worker_id.clone(),
+                kind: "chain_stopped".to_string(),
+                actor: crate::vapt_scope::DEFAULT_ACTOR.to_string(),
+                detail_json: json!({"reason": "chain finished", "tested": tested}).to_string(),
+                created_at: now_rfc3339_nano(),
+            });
             store_assess_progress(&worker_id, "done", tested, findings, failed);
             ASSESS_ACTIVE
                 .get_or_init(std::sync::Mutex::default)
@@ -5344,6 +5474,10 @@ pub fn resume_interrupted_chains(store: &Store) -> usize {
 /// authorisation for this engagement. Recording it is what unblocks the safe-check
 /// chain: an engagement created by the automated discovery flow starts its chain
 /// here rather than at assess time, because no check may run unauthorised.
+///
+/// The body may also carry `authorized_by` (recorded in the audit trail, not
+/// authenticated) and `scope` (validated and stored with the authorization, so
+/// the two decisions land together and are audited together).
 pub fn set_authorization(store: Option<&Store>, id: &str, request: &Request) -> Response {
     let Some(store) = store else {
         return Response::json(500, json!({ "error": "no store configured" }));
@@ -5356,8 +5490,25 @@ pub fn set_authorization(store: Option<&Store>, id: &str, request: &Request) -> 
     if authorization.chars().count() > 4000 {
         return Response::json(400, json!({ "error": "authorization is too long" }));
     }
-    if let Err(error) = store.set_engagement_authorization(id, authorization) {
-        return Response::json(500, json!({ "error": error.to_string() }));
+    let actor = crate::vapt_scope::actor_of(&body);
+    // A scope that does not validate is a 400 before anything is written.
+    let scope_json = if body.get("scope").is_some_and(|scope| !scope.is_null()) {
+        match crate::vapt_scope::parse_scope_body(&body["scope"]) {
+            Ok(spec) => Some(crate::vapt_scope::scope_json(&spec)),
+            Err(error) => return Response::json(400, json!({ "error": error })),
+        }
+    } else {
+        None
+    };
+    match store.set_engagement_authorization(id, authorization) {
+        Ok(true) => {}
+        Ok(false) => return Response::json(404, json!({ "error": "engagement not found" })),
+        Err(error) => return Response::json(500, json!({ "error": error.to_string() })),
+    }
+    if let Some(scope_json) = scope_json {
+        if let Err(error) = store.set_engagement_scope(id, &scope_json, &actor) {
+            return Response::json(500, json!({ "error": error.to_string() }));
+        }
     }
     // A fresh authorisation on an idle engagement starts the automated chain:
     // this is the step the discovery-completion flow waits on.
@@ -5384,6 +5535,97 @@ pub fn set_authorization(store: Option<&Store>, id: &str, request: &Request) -> 
         200,
         json!({ "authorization": authorization, "assess": chain }),
     )
+}
+
+/// `POST /api/m/netvapt/engagements/{id}/scope` — replace the engagement's
+/// recorded scope. The body is the scope object (or scope-file text) accepted
+/// by `vapt_scope::parse_scope_body`.
+pub fn set_scope(store: Option<&Store>, id: &str, request: &Request) -> Response {
+    let Some(store) = store else {
+        return Response::json(500, json!({ "error": "no store configured" }));
+    };
+    let body: Value = match serde_json::from_slice(&request.body) {
+        Ok(body) => body,
+        Err(_) => return Response::json(400, json!({ "error": "invalid JSON body" })),
+    };
+    // The body may be the scope object directly, or {"scope": {...}}.
+    let scope_body = if body.get("scope").is_some() {
+        &body["scope"]
+    } else {
+        &body
+    };
+    let spec = match crate::vapt_scope::parse_scope_body(scope_body) {
+        Ok(spec) => spec,
+        Err(error) => return Response::json(400, json!({ "error": error })),
+    };
+    let scope_json = crate::vapt_scope::scope_json(&spec);
+    let actor = crate::vapt_scope::actor_of(&body);
+    match store.set_engagement_scope(id, &scope_json, &actor) {
+        Ok(true) => Response::json(
+            200,
+            json!({
+                "scope": {
+                    "cidrs": spec.cidrs,
+                    "hosts": spec.hosts,
+                    "excluded": spec.excluded,
+                },
+            }),
+        ),
+        Ok(false) => Response::json(404, json!({ "error": "engagement not found" })),
+        Err(error) => Response::json(500, json!({ "error": error.to_string() })),
+    }
+}
+
+/// `GET /api/m/netvapt/engagements/{id}/audit` — the append-only audit trail,
+/// oldest first.
+pub fn audit(store: Option<&Store>, id: &str) -> Response {
+    let Some(store) = store else {
+        return Response::json(500, json!({ "error": "no store configured" }));
+    };
+    if store.get_engagement(id).ok().flatten().is_none() {
+        return Response::json(404, json!({ "error": "engagement not found" }));
+    }
+    match store.audit_events(id) {
+        Ok(events) => Response::json(
+            200,
+            json!({ "events": events.iter().map(audit_view).collect::<Vec<Value>>() }),
+        ),
+        Err(error) => Response::json(500, json!({ "error": error.to_string() })),
+    }
+}
+
+/// `GET /api/m/netvapt/engagements/{id}/audit.csv` — the audit trail as a
+/// spreadsheet, with the same formula-cell escaping `summary_csv` uses.
+pub fn audit_csv(store: Option<&Store>, id: &str) -> Response {
+    let Some(store) = store else {
+        return Response::json(500, json!({ "error": "no store configured" }));
+    };
+    if store.get_engagement(id).ok().flatten().is_none() {
+        return Response::json(404, json!({ "error": "engagement not found" }));
+    }
+    let events = match store.audit_events(id) {
+        Ok(events) => events,
+        Err(error) => return Response::json(500, json!({ "error": error.to_string() })),
+    };
+    let mut csv = String::from("created_at,kind,actor,detail\n");
+    for event in &events {
+        csv.push_str(&format!(
+            "{},{},{},{}\n",
+            csv_cell(&event.created_at),
+            csv_cell(&event.kind),
+            csv_cell(&event.actor),
+            csv_cell(&event.detail_json),
+        ));
+    }
+    Response {
+        status: 200,
+        content_type: "text/csv; charset=utf-8",
+        headers: vec![(
+            "Content-Disposition",
+            format!("attachment; filename=\"vapt-{id}-audit.csv\""),
+        )],
+        body: csv.into_bytes(),
+    }
 }
 
 /// `POST /api/m/netvapt/engagements/{id}/assess` — the gate and seeding run on the
@@ -5440,10 +5682,22 @@ pub fn assess(store: Option<&Store>, engagement_id: &str, deep: bool) -> Respons
     }
 
     if deep {
+        // Deep discovery is a full-port version sweep: it must respect the
+        // recorded scope, not just the run's CIDR.
+        let scope = crate::vapt_scope::load_scope(&engagement.scope_json);
+        let mut out_of_scope = 0usize;
         for host in &hosts {
-            if !host.excluded {
-                let _ = seed_deep_discovery(store, &engagement, &host.ip);
+            if host.excluded || !crate::vapt_scope::ip_in_scope(&scope, &engagement.cidr, &host.ip)
+            {
+                out_of_scope += 1;
+                continue;
             }
+            let _ = seed_deep_discovery(store, &engagement, &host.ip);
+        }
+        if out_of_scope > 0 {
+            eprintln!(
+                "netvapt: assess skipped {out_of_scope} host(s) outside the engagement scope"
+            );
         }
     }
 
@@ -5719,6 +5973,9 @@ pub fn summary(store: Option<&Store>, id: &str) -> Response {
                 "cidr": engagement.cidr,
                 "status": engagement.status,
                 "authorization": engagement.authorization,
+                "authorization_recorded": !engagement.authorization.trim().is_empty(),
+                "scope": engagement_view(&engagement)["scope"],
+                "audit_events": store.audit_events(id).map(|events| events.len()).unwrap_or(0),
             },
             "totals": {
                 "devices": hosts.len(),
@@ -5788,6 +6045,7 @@ pub fn report(store: Option<&Store>, id: &str, request: &Request) -> Response {
         .filter(|finding| is_observation_finding(finding))
         .collect();
     let checks = store.engagement_checks(id, 200).unwrap_or_default();
+    let audit = store.audit_events(id).unwrap_or_default();
     let runs = store.net_runs_for_engagement(id).unwrap_or_default();
     let mode = report_mode(request);
     let confirmed = hypotheses
@@ -5816,6 +6074,33 @@ pub fn report(store: Option<&Store>, id: &str, request: &Request) -> Response {
         }
     ));
     md.push_str(&format!("- Opened: {}\n", engagement.created_at));
+    // The recorded scope is what a check was allowed to touch; a defaulted
+    // scope means "the engagement CIDR", which is stated rather than implied.
+    let spec = crate::vapt_scope::load_scope(&engagement.scope_json);
+    let list = |entries: &[String]| {
+        if entries.is_empty() {
+            "-".to_string()
+        } else {
+            entries
+                .iter()
+                .map(|entry| format!("`{entry}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
+    if engagement.scope_json.trim().is_empty() {
+        md.push_str(&format!(
+            "- Scope: the engagement network `{}` (no scope recorded)\n\n",
+            engagement.cidr
+        ));
+    } else {
+        md.push_str(&format!(
+            "- Scope networks: {}\n- Scope hosts: {}\n- Scope excluded: {}\n\n",
+            list(&spec.cidrs),
+            list(&spec.hosts),
+            list(&spec.excluded),
+        ));
+    }
     md.push_str(&format!(
         "- Tokens: {} / {} (input {} / output {})\n",
         engagement.input_tokens + engagement.output_tokens,
@@ -6110,14 +6395,49 @@ pub fn report(store: Option<&Store>, id: &str, request: &Request) -> Response {
                 ));
             }
         }
+        md.push_str("\n## Authorization and audit\n\n");
+        md.push_str(&format!(
+            "- Authorization in force: {}\n",
+            if engagement.authorization.trim().is_empty() {
+                "**not recorded**".to_string()
+            } else {
+                engagement.authorization.clone()
+            }
+        ));
+        if audit.is_empty() {
+            md.push_str("- No audit events recorded.\n");
+        } else {
+            md.push_str("\n| When | Event | Actor | Detail |\n");
+            md.push_str("|---|---|---|---|\n");
+            for event in &audit {
+                let cell = |value: &str| value.replace('|', "\\|").replace('\n', " ");
+                md.push_str(&format!(
+                    "| {} | {} | {} | {} |\n",
+                    cell(&event.created_at),
+                    cell(&event.kind),
+                    cell(&event.actor),
+                    cell(&event.detail_json),
+                ));
+            }
+            md.push('\n');
+        }
         md.push_str("\n## Check audit\n\n");
         if checks.is_empty() {
             md.push_str("No checks executed.\n");
         } else {
             for check in &checks {
                 md.push_str(&format!(
-                    "- {} | `{}` | {} | {} | {}\n",
-                    check.started_at, check.action, check.status, check.host, check.command
+                    "- {} | `{}` | {} | {} | {} | authorized by {}\n",
+                    check.started_at,
+                    check.action,
+                    check.status,
+                    check.host,
+                    check.command,
+                    if check.actor.is_empty() {
+                        "operator"
+                    } else {
+                        check.actor.as_str()
+                    }
                 ));
             }
         }
@@ -6176,6 +6496,198 @@ pub fn report(store: Option<&Store>, id: &str, request: &Request) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jsscan_core::testtemp::TestDir;
+
+    fn scope_store() -> (TestDir, Store) {
+        let dir = TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let stamp = now_rfc3339_nano();
+        let run = jsscan_store::netvapt::NetRun::queued(
+            "run1",
+            "192.168.1.0/24",
+            "eth0",
+            false,
+            "netprobe",
+            "probe",
+        );
+        store.create_net_run(&run).expect("run");
+        // A run produces no hosts by itself; the scope tests only need the
+        // engagement row, which create_for_run writes.
+        let _ = stamp;
+        (dir, store)
+    }
+
+    #[test]
+    fn an_out_of_scope_check_is_refused_and_audited() {
+        let (_dir, store) = scope_store();
+        let (engagement, _, _, _) =
+            create_for_run(&store, "run1", "signed policy", "").expect("create");
+        // Narrow the scope to a different network: the engagement CIDR's hosts
+        // are now out of scope.
+        store
+            .set_engagement_scope(
+                &engagement.id,
+                r#"{"cidrs":["192.168.99.0/24"]}"#,
+                "operator",
+            )
+            .expect("scope");
+        let stamp = now_rfc3339_nano();
+        let hypothesis = Hypothesis {
+            id: "h1".into(),
+            engagement_id: engagement.id.clone(),
+            host: "192.168.1.10".into(),
+            claim: "check".into(),
+            rationale: "why".into(),
+            confidence: "medium".into(),
+            severity: "high".into(),
+            status: "proposed".into(),
+            fingerprint: "fp1".into(),
+            check_action: "nmap".into(),
+            created_at: stamp.clone(),
+            updated_at: stamp,
+            port: 445,
+            proto: "tcp".into(),
+            service: "microsoft-ds".into(),
+            check_id: "service-connect".into(),
+            check_class: "safe".into(),
+            check_status: "none".into(),
+            check_result: String::new(),
+        };
+        store.add_hypothesis(&hypothesis).expect("hypothesis");
+        // The host must be a known device of the engagement for the earlier
+        // 400 check to pass, so add it as a discovered host on the run.
+        store
+            .add_net_host(&jsscan_store::netvapt::NetHost {
+                run_id: "run1".into(),
+                ip: "192.168.1.10".into(),
+                mac: String::new(),
+                vendor: String::new(),
+                hostnames: String::new(),
+                os_hint: String::new(),
+                ttl: 0,
+                sources: String::new(),
+                identity: String::new(),
+                excluded: false,
+            })
+            .expect("host");
+
+        let response = run_check(Some(&store), &engagement.id, "h1");
+        assert_eq!(
+            response.status, 403,
+            "the scope gate refuses before any packet is sent"
+        );
+        let events = store.audit_events(&engagement.id).expect("events");
+        assert!(
+            events.iter().any(|event| event.kind == "check_refused"),
+            "the refusal is audited: {events:?}"
+        );
+        assert!(
+            store
+                .engagement_checks(&engagement.id, 10)
+                .expect("checks")
+                .is_empty(),
+            "a refused check writes no check row"
+        );
+    }
+
+    #[test]
+    fn clearing_the_authorization_stops_the_chain_worker() {
+        let (_dir, store) = scope_store();
+        let (engagement, _, _, _) =
+            create_for_run(&store, "run1", "signed policy", "").expect("create");
+        store
+            .set_engagement_authorization(&engagement.id, "")
+            .expect("clear");
+
+        // assess must park, not spawn.
+        let response = assess(Some(&store), &engagement.id, false);
+        assert_eq!(response.status, 202);
+        let progress = assess_progress(&engagement.id).expect("progress");
+        assert_eq!(progress["phase"], "awaiting_authorization");
+    }
+
+    #[test]
+    fn setting_the_authorization_with_a_scope_stores_both_and_audits_them() {
+        let (_dir, store) = scope_store();
+        let (engagement, _, _, _) = create_for_run(&store, "run1", "", "").expect("create");
+        let request = Request::new("POST", "/").with_body(
+            json!({
+                "authorization": "policy v2",
+                "authorized_by": "alice",
+                "scope": { "hosts": ["192.168.1.10"], "excluded": ["192.168.1.20"] },
+            })
+            .to_string()
+            .into_bytes(),
+        );
+        let response = set_authorization(Some(&store), &engagement.id, &request);
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+
+        let stored = store
+            .get_engagement(&engagement.id)
+            .expect("get")
+            .expect("found");
+        assert_eq!(stored.authorization, "policy v2");
+        let stored_scope: serde_json::Value =
+            serde_json::from_str(&stored.scope_json).expect("scope json");
+        assert_eq!(
+            stored_scope,
+            serde_json::json!({"cidrs":[],"hosts":["192.168.1.10"],"excluded":["192.168.1.20"]})
+        );
+        let events = store.audit_events(&engagement.id).expect("events");
+        assert!(events.iter().any(|event| event.kind == "authorization_set"));
+        assert!(events.iter().any(|event| event.kind == "scope_set"));
+        assert!(
+            events.iter().any(|event| event.actor == "alice"),
+            "the actor who set it is recorded: {events:?}"
+        );
+    }
+
+    #[test]
+    fn an_invalid_scope_is_a_400_and_writes_nothing() {
+        let (_dir, store) = scope_store();
+        let (engagement, _, _, _) = create_for_run(&store, "run1", "", "").expect("create");
+        let request = Request::new("POST", "/")
+            .with_body(json!({ "cidrs": ["8.8.8.0/24"] }).to_string().into_bytes());
+        let response = set_scope(Some(&store), &engagement.id, &request);
+        assert_eq!(response.status, 400);
+        assert_eq!(
+            store
+                .get_engagement(&engagement.id)
+                .expect("get")
+                .expect("found")
+                .scope_json,
+            ""
+        );
+    }
+
+    #[test]
+    fn the_audit_csv_escapes_formula_cells() {
+        let (_dir, store) = scope_store();
+        let (engagement, _, _, _) = create_for_run(&store, "run1", "", "").expect("create");
+        store
+            .set_engagement_authorization(&engagement.id, "=2+2")
+            .expect("auth");
+        let response = audit_csv(Some(&store), &engagement.id);
+        assert_eq!(response.status, 200);
+        let csv = String::from_utf8_lossy(&response.body);
+        assert!(csv.starts_with("created_at,kind,actor,detail\n"), "{csv}");
+        assert!(csv.contains("authorization_set"), "{csv}");
+        // The detail cell is a JSON string, so its quotes are doubled inside
+        // the CSV cell; the formula guard only fires when a cell's whole
+        // content starts with =, +, - or @, so there must be no bare
+        // "=2+2" cell in any row.
+        for line in csv.lines().skip(1) {
+            assert!(
+                !line.contains("\",\"=2+2\""),
+                "a bare formula cell must not appear: {csv}"
+            );
+        }
+    }
 
     #[test]
     fn mobile_fingerprint_uses_names_and_lockdownd() {

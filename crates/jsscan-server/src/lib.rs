@@ -197,6 +197,9 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/api/m/netvapt/engagements/{}/analyze", &["POST"]),
     ("/api/m/netvapt/engagements/{}/assess", &["POST"]),
     ("/api/m/netvapt/engagements/{}/authorization", &["POST"]),
+    ("/api/m/netvapt/engagements/{}/scope", &["POST"]),
+    ("/api/m/netvapt/engagements/{}/audit", &["GET"]),
+    ("/api/m/netvapt/engagements/{}/audit.csv", &["GET"]),
     ("/api/m/netvapt/engagements/{}/hypotheses/{}", &["POST"]),
     ("/api/m/netvapt/engagements/{}/hypotheses/{}/run", &["POST"]),
     (
@@ -551,6 +554,7 @@ pub mod vapt_assistant;
 pub mod vapt_catalog;
 pub mod vapt_intel;
 pub mod vapt_queue;
+pub mod vapt_scope;
 pub use app::App;
 pub use serve::Server;
 pub use stream::StreamPlan;

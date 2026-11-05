@@ -245,6 +245,19 @@ impl App {
                     Response::json(405, json!({ "error": "method not allowed" }))
                 }
             }
+            "/api/m/netvapt/engagements/{}/scope" => {
+                if method == "POST" {
+                    crate::vapt_assistant::set_scope(self.store.as_ref(), &params[0], request)
+                } else {
+                    Response::json(405, json!({ "error": "method not allowed" }))
+                }
+            }
+            "/api/m/netvapt/engagements/{}/audit" => {
+                crate::vapt_assistant::audit(self.store.as_ref(), &params[0])
+            }
+            "/api/m/netvapt/engagements/{}/audit.csv" => {
+                crate::vapt_assistant::audit_csv(self.store.as_ref(), &params[0])
+            }
             "/api/m/netvapt/engagements/{}/hypotheses/{}" => {
                 if method == "POST" {
                     crate::vapt_assistant::set_hypothesis(

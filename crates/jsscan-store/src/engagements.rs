@@ -13,6 +13,29 @@ use rusqlite::OptionalExtension;
 use crate::store::Store;
 use crate::text::read_text;
 
+/// A fresh audit-event id. `/dev/urandom` is the only randomness std can reach;
+/// when it is unavailable the fallback is time plus pid, which is unique enough
+/// for an audit id and never used as a secret.
+pub(crate) fn audit_id() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .is_ok()
+    {
+        return bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let seed = format!("{nanos}-{}", std::process::id());
+    for (index, byte) in seed.bytes().enumerate() {
+        bytes[index % 16] ^= byte;
+    }
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// One assessment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Engagement {
@@ -21,6 +44,9 @@ pub struct Engagement {
     pub cidr: String,
     pub iface: String,
     pub authorization: String,
+    /// The normalized scope spec as JSON (`{"cidrs":[],"hosts":[],"excluded":[]}`).
+    /// Empty means "the engagement CIDR".
+    pub scope_json: String,
     pub token_budget: i64,
     pub tokens_used: i64,
     pub cache_hits: i64,
@@ -65,6 +91,10 @@ pub struct Hypothesis {
 }
 
 /// One executed safe check, kept as the audit record.
+///
+/// Append-only: the table carries triggers that abort UPDATE/DELETE, so history
+/// cannot be silently rewritten. `actor` is who authorised the run and
+/// `authorization` is the authorization text in force when it executed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngagementCheck {
     pub id: String,
@@ -78,8 +108,21 @@ pub struct EngagementCheck {
     pub output: String,
     pub parsed: String,
     pub error: String,
+    pub actor: String,
+    pub authorization: String,
     pub started_at: String,
     pub finished_at: String,
+}
+
+/// One append-only audit event for an engagement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditEvent {
+    pub id: String,
+    pub engagement_id: String,
+    pub kind: String,
+    pub actor: String,
+    pub detail_json: String,
+    pub created_at: String,
 }
 
 /// One confirmed finding, derived from a check.
@@ -146,6 +189,7 @@ fn row_to_engagement(row: &rusqlite::Row<'_>) -> rusqlite::Result<Engagement> {
         cidr: read_text(row, 2)?,
         iface: read_text(row, 3)?,
         authorization: read_text(row, 4)?,
+        scope_json: read_text(row, 17)?,
         token_budget: row.get(5)?,
         tokens_used: row.get(6)?,
         cache_hits: row.get(7)?,
@@ -187,7 +231,7 @@ const ENGAGEMENT_ROWS: &str =
               FROM engagement_assistant_runs ar WHERE ar.engagement_id=e.id),
             (SELECT COALESCE(SUM(ar.context_tokens),0)
               FROM engagement_assistant_runs ar WHERE ar.engagement_id=e.id),
-            e.knowledge_version
+            e.knowledge_version, e.scope_json
      FROM engagements e";
 
 impl Store {
@@ -196,8 +240,8 @@ impl Store {
         self.db().execute(
             "INSERT INTO engagements
                (id, name, cidr, iface, authorization, token_budget, tokens_used,
-                cache_hits, status, created_at, knowledge_version)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                cache_hits, status, created_at, knowledge_version, scope_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             rusqlite::params![
                 engagement.id,
                 engagement.name,
@@ -210,6 +254,7 @@ impl Store {
                 engagement.status,
                 engagement.created_at,
                 engagement.knowledge_version,
+                engagement.scope_json,
             ],
         )?;
         Ok(())
@@ -242,8 +287,8 @@ impl Store {
                         (SELECT COALESCE(SUM(ar.output_tokens),0)
                           FROM engagement_assistant_runs ar WHERE ar.engagement_id=e.id),
                         (SELECT COALESCE(SUM(ar.context_tokens),0)
-                           FROM engagement_assistant_runs ar WHERE ar.engagement_id=e.id),
-                        e.knowledge_version
+                          FROM engagement_assistant_runs ar WHERE ar.engagement_id=e.id),
+                        e.knowledge_version, e.scope_json
                  FROM engagements e WHERE e.id=?1",
                 [id],
                 row_to_engagement,
@@ -523,12 +568,118 @@ impl Store {
     }
 
     /// Record or replace the authorisation text for an engagement.
-    pub fn set_engagement_authorization(&self, id: &str, authorization: &str) -> Result<()> {
-        self.db().execute(
+    ///
+    /// The change and its audit row are one transaction: an authorization that
+    /// changes with no trace of the old one is not usable in a report.
+    pub fn set_engagement_authorization(&self, id: &str, authorization: &str) -> Result<bool> {
+        let mut conn = self.db();
+        let previous: Option<String> = conn
+            .query_row(
+                "SELECT authorization FROM engagements WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(previous) = previous else {
+            return Ok(false);
+        };
+        let transaction = conn.transaction()?;
+        transaction.execute(
             "UPDATE engagements SET authorization=?1 WHERE id=?2",
             rusqlite::params![authorization, id],
         )?;
+        transaction.execute(
+            "INSERT INTO engagement_audit_events
+               (id, engagement_id, kind, actor, detail_json, created_at)
+             VALUES (?1, ?2, 'authorization_set', 'operator', ?3, ?4)",
+            rusqlite::params![
+                audit_id(),
+                id,
+                serde_json::json!({"old": previous, "new": authorization}).to_string(),
+                now_rfc3339_nano(),
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    /// Record the normalized scope spec for an engagement, with its audit row in
+    /// the same transaction.
+    pub fn set_engagement_scope(&self, id: &str, scope_json: &str, actor: &str) -> Result<bool> {
+        let mut conn = self.db();
+        let previous: Option<String> = conn
+            .query_row(
+                "SELECT scope_json FROM engagements WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(previous) = previous else {
+            return Ok(false);
+        };
+        let transaction = conn.transaction()?;
+        transaction.execute(
+            "UPDATE engagements SET scope_json=?1 WHERE id=?2",
+            rusqlite::params![scope_json, id],
+        )?;
+        transaction.execute(
+            "INSERT INTO engagement_audit_events
+               (id, engagement_id, kind, actor, detail_json, created_at)
+             VALUES (?1, ?2, 'scope_set', ?3, ?4, ?5)",
+            rusqlite::params![
+                audit_id(),
+                id,
+                actor,
+                serde_json::json!({"old": previous, "new": scope_json}).to_string(),
+                now_rfc3339_nano(),
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    /// The only writer of audit events. Every authorization/scope/check/rejection
+    /// this server makes goes through here so the trail is complete by construction.
+    pub fn record_audit_event(&self, event: &AuditEvent) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO engagement_audit_events
+               (id, engagement_id, kind, actor, detail_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                event.id,
+                event.engagement_id,
+                event.kind,
+                event.actor,
+                event.detail_json,
+                event.created_at,
+            ],
+        )?;
         Ok(())
+    }
+
+    /// The audit trail of an engagement, oldest first — it reads forward.
+    pub fn audit_events(&self, engagement_id: &str) -> Result<Vec<AuditEvent>> {
+        let conn = self.read_db();
+        let mut stmt = conn.prepare(
+            "SELECT id, engagement_id, kind, actor, detail_json, created_at
+               FROM engagement_audit_events WHERE engagement_id=?1
+              ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map([engagement_id], |row| {
+            Ok(AuditEvent {
+                id: read_text(row, 0)?,
+                engagement_id: read_text(row, 1)?,
+                kind: read_text(row, 2)?,
+                actor: read_text(row, 3)?,
+                detail_json: read_text(row, 4)?,
+                created_at: read_text(row, 5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     /// Backfill the target/action metadata on a hypothesis that pre-dates P1.
@@ -593,12 +744,16 @@ impl Store {
     }
 
     /// Append one executed check to the audit history.
+    ///
+    /// There is deliberately no UPDATE/DELETE for this table: the schema carries
+    /// triggers that abort them, so an audit row cannot be edited or removed
+    /// even by a later edit in this file.
     pub fn add_engagement_check(&self, check: &EngagementCheck) -> Result<()> {
         self.db().execute(
             "INSERT INTO engagement_checks
                (id, engagement_id, hypothesis_id, host, action, class, status, command,
-                output, parsed, error, started_at, finished_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                output, parsed, error, started_at, finished_at, actor, authorization)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             rusqlite::params![
                 check.id,
                 check.engagement_id,
@@ -613,6 +768,8 @@ impl Store {
                 check.error,
                 check.started_at,
                 check.finished_at,
+                check.actor,
+                check.authorization,
             ],
         )?;
         Ok(())
@@ -628,7 +785,7 @@ impl Store {
         let conn = self.read_db();
         let mut stmt = conn.prepare(
             "SELECT id, engagement_id, hypothesis_id, host, action, class, status,
-                    command, output, parsed, error, started_at, finished_at
+                    command, output, parsed, error, started_at, finished_at, actor, authorization
              FROM engagement_checks WHERE engagement_id=?1
              ORDER BY started_at DESC LIMIT ?2",
         )?;
@@ -647,6 +804,8 @@ impl Store {
                 error: read_text(row, 10)?,
                 started_at: read_text(row, 11)?,
                 finished_at: read_text(row, 12)?,
+                actor: read_text(row, 13)?,
+                authorization: read_text(row, 14)?,
             })
         })?;
         let mut out = Vec::new();
@@ -799,6 +958,7 @@ mod tests {
             cidr: "192.168.1.0/24".into(),
             iface: "eth0".into(),
             authorization: "signed".into(),
+            scope_json: String::new(),
             token_budget: 20_000,
             tokens_used: 0,
             cache_hits: 0,
@@ -903,6 +1063,8 @@ mod tests {
                 output: "signing required".into(),
                 parsed: "{}".into(),
                 error: String::new(),
+                actor: "operator".into(),
+                authorization: "signed".into(),
                 started_at: stamp.clone(),
                 finished_at: stamp.clone(),
             })
@@ -953,6 +1115,7 @@ mod tests {
             cidr: "192.168.1.0/24".into(),
             iface: "eth0".into(),
             authorization: authorization.into(),
+            scope_json: String::new(),
             token_budget: 20_000,
             tokens_used: 0,
             cache_hits: 0,
@@ -1025,6 +1188,7 @@ mod tests {
                 cidr: "192.168.1.0/24".into(),
                 iface: "eth0".into(),
                 authorization: "signed".into(),
+                scope_json: String::new(),
                 token_budget: 20_000,
                 tokens_used: 0,
                 cache_hits: 0,
@@ -1074,6 +1238,144 @@ mod tests {
             store.recover_interrupted_checks().expect("second pass"),
             0,
             "idempotent"
+        );
+    }
+
+    fn audit_engagement(store: &Store, stamp: &str) {
+        store
+            .create_engagement(&Engagement {
+                id: "e1".into(),
+                name: "lab".into(),
+                cidr: "192.168.1.0/24".into(),
+                iface: "eth0".into(),
+                authorization: String::new(),
+                scope_json: String::new(),
+                token_budget: 20_000,
+                tokens_used: 0,
+                cache_hits: 0,
+                status: "open".into(),
+                created_at: stamp.into(),
+                knowledge_version: "test".into(),
+                hypothesis_count: 0,
+                finding_count: 0,
+                assistant_calls: 0,
+                input_tokens: 0,
+                output_tokens: 0,
+                context_tokens: 0,
+            })
+            .expect("create");
+    }
+
+    #[test]
+    fn an_authorization_change_keeps_both_versions_in_the_audit_trail() {
+        let dir = TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        audit_engagement(&store, &now_rfc3339_nano());
+
+        assert!(store
+            .set_engagement_authorization("e1", "first")
+            .expect("auth"));
+        assert!(store
+            .set_engagement_authorization("e1", "second")
+            .expect("auth"));
+
+        let events = store.audit_events("e1").expect("events");
+        assert_eq!(events.len(), 2, "both versions are recorded: {events:?}");
+        assert!(events.iter().all(|event| event.kind == "authorization_set"));
+        let first: serde_json::Value = serde_json::from_str(&events[0].detail_json).expect("json");
+        let second: serde_json::Value = serde_json::from_str(&events[1].detail_json).expect("json");
+        assert_eq!(first["new"], "first");
+        assert_eq!(second["old"], "first");
+        assert_eq!(second["new"], "second");
+
+        assert_eq!(
+            store
+                .get_engagement("e1")
+                .expect("get")
+                .expect("found")
+                .authorization,
+            "second"
+        );
+        assert!(
+            !store
+                .set_engagement_authorization("missing", "x")
+                .expect("missing"),
+            "a missing engagement is not an error, it is a false"
+        );
+    }
+
+    #[test]
+    fn audit_history_is_append_only_at_the_database_layer() {
+        let dir = TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let stamp = now_rfc3339_nano();
+        audit_engagement(&store, &stamp);
+        store
+            .set_engagement_authorization("e1", "signed")
+            .expect("auth");
+
+        store
+            .add_engagement_check(&EngagementCheck {
+                id: "c1".into(),
+                engagement_id: "e1".into(),
+                hypothesis_id: "h1".into(),
+                host: "192.168.1.10".into(),
+                action: "smb-signing".into(),
+                class: "safe".into(),
+                status: "done".into(),
+                command: String::new(),
+                output: String::new(),
+                parsed: "{}".into(),
+                error: String::new(),
+                actor: "operator".into(),
+                authorization: "signed".into(),
+                started_at: stamp.clone(),
+                finished_at: stamp.clone(),
+            })
+            .expect("check");
+
+        let conn = store.db();
+        for statement in [
+            "UPDATE engagement_checks SET status='changed' WHERE id='c1'",
+            "DELETE FROM engagement_checks WHERE id='c1'",
+            "UPDATE engagement_audit_events SET kind='tampered' WHERE engagement_id='e1'",
+            "DELETE FROM engagement_audit_events WHERE engagement_id='e1'",
+        ] {
+            assert!(
+                conn.execute(statement, []).is_err(),
+                "the database must refuse: {statement}"
+            );
+        }
+        assert_eq!(store.engagement_checks("e1", 10).expect("checks").len(), 1);
+        assert_eq!(store.audit_events("e1").expect("events").len(), 1);
+    }
+
+    #[test]
+    fn a_scope_change_is_audited_with_both_versions() {
+        let dir = TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        audit_engagement(&store, &now_rfc3339_nano());
+
+        assert!(store
+            .set_engagement_scope("e1", r#"{"cidrs":["192.168.1.0/24"]}"#, "alice")
+            .expect("scope"));
+        assert!(store
+            .set_engagement_scope("e1", r#"{"hosts":["192.168.1.10"]}"#, "alice")
+            .expect("scope"));
+
+        let events = store.audit_events("e1").expect("events");
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|event| event.kind == "scope_set"));
+        assert!(events.iter().all(|event| event.actor == "alice"));
+        let second: serde_json::Value = serde_json::from_str(&events[1].detail_json).expect("json");
+        assert_eq!(second["old"], r#"{"cidrs":["192.168.1.0/24"]}"#);
+        assert_eq!(
+            store
+                .get_engagement("e1")
+                .expect("get")
+                .expect("found")
+                .scope_json,
+            r#"{"hosts":["192.168.1.10"]}"#
         );
     }
 }

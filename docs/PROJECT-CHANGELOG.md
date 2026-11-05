@@ -6032,6 +6032,40 @@ false negatives. The wiring smoke (`k83Kd…`) is ported too. That brings the se
 57/128 tests with 96 tests green; the remaining suites are the context-label feature, the
 discipline exemption lists, knowledge and the per-provider verify tables.
 
+### 3.220 VAPT authorization scope and append-only audit (2026-11-05)
+
+The VAPT engagement flow gated checks on a single free-text authorization string and
+nothing else: an overwritten authorization lost its history, the scope was implicit (the
+run's CIDR), `engagement_checks` was insert-only by convention, and a chain that had
+already started kept running after the authorization was cleared.
+
+- **Recorded scope** — an engagement now carries a normalized JSON scope
+  (`{"cidrs":[],"hosts":[],"excluded":[]}`) in `engagements.scope_json`. Empty means
+  "the engagement CIDR", so older engagements behave as before. `vapt_scope` validates
+  CIDRs through the same private-only rule the run endpoint uses and rejects public
+  ranges with the offending entry named. Membership is host-or-CIDR, exclusions win,
+  and an unparseable IP fails closed.
+- **Enforcement everywhere** — `run_check` refuses an out-of-scope target (403) and
+  writes a `check_refused` audit event; `assess` skips hosts outside the scope for
+  deep discovery; the chain worker re-reads the engagement each iteration and stops
+  (audited) when authorization is cleared or the candidate falls out of scope; the
+  safe-check queue filters and re-checks the same way, and now refuses to start
+  without an authorization at all.
+- **Append-only audit** — new `engagement_audit_events` table, plus `actor` and
+  `authorization` snapshots on `engagement_checks`. SQLite triggers abort `UPDATE` and
+  `DELETE` on both tables, so the history is enforced, not merely conventional. Every
+  authorization/scope change is written with its previous value in the same
+  transaction, every executed check is recorded with who authorized it and what the
+  authorization text was, and chain starts/stops are events.
+- **Surfaced** — `POST .../scope`, `GET .../audit`, `GET .../audit.csv` (same formula
+  escaping as `summary.csv`); the engagement view, summary and report carry the scope
+  and the audit trail; the engagement page shows the scope, an authorization+scope
+  form, and the audit table.
+
+Tests: scope parsing/membership (10), store audit history + trigger refusal + scope
+versioning (3), run-check refusal, authorization/scope write, invalid-scope rejection,
+chain parking, CSV escaping (5). Workspace clippy clean, all workspace tests pass.
+
 ### 3.219 The binding-name rule is ported (2026-11-04)
 
 `crates/jsscan-secrets/src/contextlabel.rs` ports `ContextLabel` and

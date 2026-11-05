@@ -777,6 +777,7 @@ fn run_probe(
                     &auto_store,
                     &auto_run,
                     "",
+                    "",
                 ) {
                     Ok((engagement, created, _cache, _ctx)) => {
                         eprintln!(

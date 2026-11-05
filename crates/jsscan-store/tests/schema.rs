@@ -93,6 +93,7 @@ fn creates_every_table() {
     let expected = [
         "agent_events",
         "engagement_assistant_runs",
+        "engagement_audit_events",
         "engagement_checks",
         "engagement_findings",
         "engagement_hypotheses",

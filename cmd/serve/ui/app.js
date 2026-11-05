@@ -1261,6 +1261,15 @@
     const ledger = arr(data.assistant_runs);
     const findings = arr(data.findings);
     const checks = arr(data.checks);
+    const audit = arr(data.audit);
+    const scope = eng.scope || {};
+    const scopeLine = scope.defaulted
+      ? `the engagement network ${esc(eng.cidr || "")} (no scope recorded)`
+      : [
+        arr(scope.cidrs).map((cidr) => `<code>${esc(cidr)}</code>`).join(" "),
+        arr(scope.hosts).map((host) => `<code>${esc(host)}</code>`).join(" "),
+        arr(scope.excluded).length ? `excluded: ${arr(scope.excluded).map((host) => `<code>${esc(host)}</code>`).join(" ")}` : "",
+      ].filter(Boolean).join(" · ");
     const diff = data.diff || {};
     const budget = data.budget || {};
     const total = Number(budget.token_budget) || 20000;
@@ -1340,9 +1349,8 @@
     }).join("");
     const auth = String(eng.authorization || "").trim();
     // Lab mode: the operator runs this only on the test network, so the form no
-    // longer asks for a second authorization. The server guard remains, and this
-    // stamps a default on engagements created before the change.
-    const checksEnabled = true;
+    // longer asks for a second authorization. The server guard remains.
+    const checksEnabled = auth.length > 0;
 
     const identityBadge = (host) => {
       const signals = arr(host.signals);
@@ -1658,6 +1666,13 @@
       <td>${esc(check.status)}</td>
       <td class="mono">${esc(check.host)}</td>
       <td class="muted">${esc(check.command || check.error)}</td>
+      <td>${esc(check.actor || "operator")}</td>
+    </tr>`).join("");
+    const auditRows = audit.map((event) => `<tr>
+      <td class="muted">${esc(fmtTime(event.created_at))}</td>
+      <td><code>${esc(event.kind)}</code></td>
+      <td>${esc(event.actor || "operator")}</td>
+      <td class="muted">${esc(JSON.stringify(event.detail || {}))}</td>
     </tr>`).join("");
     const diffChip = (text) => `<span class="tag">${esc(text)}</span>`;
     const diffHtml = diff.available
@@ -1702,6 +1717,20 @@
             ${netStatusBadge(eng.status)}
           </div>
           <p class="muted">${esc(eng.cidr || "")} · ${esc(eng.iface || "")} · ${runs.length} linked run(s) · authorization: ${esc(eng.authorization || "not recorded")} · opened ${esc(fmtTime(eng.created_at))}</p>
+          <p class="muted">Scope: ${scopeLine || "—"} · <a href="/api/m/netvapt/engagements/${encodeURIComponent(id)}/audit.csv" class="muted">download audit trail (CSV)</a></p>
+          <form class="vapt-auth-form" id="eng-auth-form">
+            <label>Authorization
+              <input type="text" id="eng-auth-text" value="${esc(eng.authorization || "")}" placeholder="Written authorization for this engagement" />
+            </label>
+            <label>Authorized by
+              <input type="text" id="eng-auth-actor" placeholder="operator" />
+            </label>
+            <label>Scope (JSON, or a scope file — ! lines are excluded)
+              <textarea id="eng-scope-text" rows="3" spellcheck="false">${scope.defaulted ? "" : esc(JSON.stringify({ cidrs: arr(scope.cidrs), hosts: arr(scope.hosts), excluded: arr(scope.excluded) }, null, 2))}</textarea>
+            </label>
+            <button type="submit" class="btn small">Record authorization and scope</button>
+            <span class="muted" id="eng-auth-status"></span>
+          </form>
         </header>
 
         <div class="vapt-budget">
@@ -1811,7 +1840,13 @@
         <div class="vapt-panel" id="vapt-panel-activity" data-vapt-panel="activity" role="tabpanel"${panelHidden("activity")}>
           <details class="collapsible">
             <summary>Check audit (${checks.length})</summary>
-            ${checkRows ? `<table class="table netvapt-table"><thead><tr><th>When</th><th>Action</th><th>Status</th><th>Host</th><th>Command / error</th></tr></thead><tbody>${checkRows}</tbody></table>` : `<p class="muted">No checks executed.</p>`}
+            ${checkRows ? `<table class="table netvapt-table"><thead><tr><th>When</th><th>Action</th><th>Status</th><th>Host</th><th>Command / error</th><th>Authorized by</th></tr></thead><tbody>${checkRows}</tbody></table>` : `<p class="muted">No checks executed.</p>`}
+          </details>
+
+          <details class="collapsible">
+            <summary>Audit trail (${audit.length})</summary>
+            ${auditRows ? `<table class="table netvapt-table"><thead><tr><th>When</th><th>Event</th><th>Actor</th><th>Detail</th></tr></thead><tbody>${auditRows}</tbody></table>` : `<p class="muted">No audit events recorded.</p>`}
+            <p class="muted"><a href="/api/m/netvapt/engagements/${encodeURIComponent(id)}/audit.csv">Download audit trail (CSV)</a></p>
           </details>
 
           <details class="collapsible">
@@ -1879,6 +1914,35 @@
         output.innerHTML = `${rows ? `<table class="table netvapt-table"><thead><tr><th>CVE</th><th>Severity</th><th>CVSS</th><th>KEV</th><th>EPSS</th><th>Description</th></tr></thead><tbody>${rows}</tbody></table>` : `<p class="muted">No CVEs returned.</p>`}<p class="muted">${provenance}</p><p class="muted">${arr(data.notes).map(esc).join(" · ")}</p>`;
       } catch (error) {
         output.innerHTML = `<p class="err">${esc(error.message)}</p>`;
+      }
+    });
+
+    document.getElementById("eng-auth-form")?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const status = document.getElementById("eng-auth-status");
+      const authorization = document.getElementById("eng-auth-text")?.value.trim() || "";
+      const authorized_by = document.getElementById("eng-auth-actor")?.value.trim() || "";
+      const scopeText = document.getElementById("eng-scope-text")?.value.trim() || "";
+      const body = { authorization };
+      if (authorized_by) body.authorized_by = authorized_by;
+      if (scopeText) {
+        try {
+          body.scope = JSON.parse(scopeText);
+        } catch {
+          body.scope = scopeText;
+        }
+      }
+      if (status) status.textContent = "Recording…";
+      try {
+        await api(`/api/m/netvapt/engagements/${encodeURIComponent(id)}/authorization`, {
+          method: "POST",
+          body: JSON.stringify(body),
+        });
+        showToast("Authorization and scope recorded", "ok");
+        renderEngagement(id, { preserveScroll: true });
+      } catch (err) {
+        if (status) status.textContent = "";
+        showToast(err.message || String(err), "error");
       }
     });
 

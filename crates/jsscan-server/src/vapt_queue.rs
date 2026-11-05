@@ -120,6 +120,18 @@ pub fn start(
         })
         .unwrap_or_default();
     let retry_failed = body["retry_failed"].as_bool().unwrap_or(false);
+    let engagement = match store.get_engagement(engagement_id) {
+        Ok(Some(engagement)) => engagement,
+        Ok(None) => return Response::json(404, json!({ "error": "engagement not found" })),
+        Err(error) => return Response::json(500, json!({ "error": error.to_string() })),
+    };
+    if engagement.authorization.trim().is_empty() {
+        return Response::json(
+            403,
+            json!({ "error": "record the engagement authorization before running checks" }),
+        );
+    }
+    let scope = crate::vapt_scope::load_scope(&engagement.scope_json);
     let hypotheses = match store.hypotheses(engagement_id) {
         Ok(rows) => rows,
         Err(error) => return Response::json(500, json!({ "error": error.to_string() })),
@@ -135,6 +147,9 @@ pub fn start(
                     hypothesis.check_status == "none"
                 })
                 && (selected.is_empty() || selected.contains(&hypothesis.host))
+                // A host the engagement scope excludes is never queued, even if
+                // the caller named it in `hosts`.
+                && crate::vapt_scope::ip_in_scope(&scope, &engagement.cidr, &hypothesis.host)
         })
         .map(|hypothesis| {
             (
@@ -190,6 +205,38 @@ pub fn start(
         let mut done = 0usize;
         let mut failed = 0usize;
         for (hypothesis_id, host, label) in pending {
+            // The engagement is re-read per item: a mid-queue authorization
+            // clear or scope narrowing stops the queue, it does not finish it.
+            let fresh = match store.get_engagement(&engagement) {
+                Ok(Some(fresh)) => fresh,
+                _ => break,
+            };
+            if fresh.authorization.trim().is_empty() {
+                let mut states = states()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(status) = states.get_mut(&engagement) {
+                    status.stop_requested = true;
+                    status.current.clear();
+                }
+                break;
+            }
+            let scope = crate::vapt_scope::load_scope(&fresh.scope_json);
+            if !crate::vapt_scope::ip_in_scope(&scope, &fresh.cidr, &host) {
+                failed += 1;
+                let mut states = states()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(status) = states.get_mut(&engagement) {
+                    status.done = done;
+                    status.failed = failed;
+                    if let Some(device) = status.devices.get_mut(&host) {
+                        device.failed += 1;
+                        device.state = "failed".to_string();
+                    }
+                }
+                continue;
+            }
             {
                 let mut states = states()
                     .lock()

@@ -269,6 +269,7 @@ CREATE TABLE IF NOT EXISTS engagements (
   cidr TEXT NOT NULL DEFAULT '',
   iface TEXT NOT NULL DEFAULT '',
   authorization TEXT NOT NULL DEFAULT '',
+  scope_json TEXT NOT NULL DEFAULT '',
   token_budget INTEGER NOT NULL DEFAULT 20000,
   tokens_used INTEGER NOT NULL DEFAULT 0,
   cache_hits INTEGER NOT NULL DEFAULT 0,
@@ -311,10 +312,34 @@ CREATE TABLE IF NOT EXISTS engagement_checks (
   parsed TEXT NOT NULL DEFAULT '',
   error TEXT NOT NULL DEFAULT '',
   started_at TEXT NOT NULL,
-  finished_at TEXT NOT NULL
+  finished_at TEXT NOT NULL,
+  actor TEXT NOT NULL DEFAULT '',
+  authorization TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_engagement_checks
   ON engagement_checks(engagement_id, started_at DESC);
+CREATE TABLE IF NOT EXISTS engagement_audit_events (
+  id TEXT PRIMARY KEY,
+  engagement_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  actor TEXT NOT NULL DEFAULT '',
+  detail_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_engagement_audit
+  ON engagement_audit_events(engagement_id, created_at);
+CREATE TRIGGER IF NOT EXISTS engagement_checks_append_only
+  BEFORE UPDATE ON engagement_checks
+  BEGIN SELECT RAISE(ABORT, 'engagement_checks is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS engagement_checks_no_delete
+  BEFORE DELETE ON engagement_checks
+  BEGIN SELECT RAISE(ABORT, 'engagement_checks is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS engagement_audit_events_append_only
+  BEFORE UPDATE ON engagement_audit_events
+  BEGIN SELECT RAISE(ABORT, 'engagement_audit_events is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS engagement_audit_events_no_delete
+  BEFORE DELETE ON engagement_audit_events
+  BEGIN SELECT RAISE(ABORT, 'engagement_audit_events is append-only'); END;
 CREATE TABLE IF NOT EXISTS engagement_findings (
   id TEXT PRIMARY KEY,
   engagement_id TEXT NOT NULL,
@@ -379,6 +404,12 @@ CREATE TABLE IF NOT EXISTS hypothesis_cache (
 /// comment in the Go original.
 pub const ADDED_COLUMNS: &[&str] = &[
     r#"ALTER TABLE engagements ADD COLUMN knowledge_version TEXT NOT NULL DEFAULT ''"#,
+    // The normalized scope spec ({"cidrs":[],"hosts":[],"excluded":[]}). Empty
+    // means "the engagement CIDR", so an old store needs no backfill.
+    r#"ALTER TABLE engagements ADD COLUMN scope_json TEXT NOT NULL DEFAULT ''"#,
+    // Who authorised a check and the authorization text in force when it ran.
+    r#"ALTER TABLE engagement_checks ADD COLUMN actor TEXT NOT NULL DEFAULT ''"#,
+    r#"ALTER TABLE engagement_checks ADD COLUMN authorization TEXT NOT NULL DEFAULT ''"#,
     // The scans table grew these after the first stores were written.
     r#"ALTER TABLE scans ADD COLUMN crawl_json TEXT NOT NULL DEFAULT ''"#,
     r#"ALTER TABLE scans ADD COLUMN progress_json TEXT NOT NULL DEFAULT ''"#,
@@ -558,4 +589,28 @@ pub const LATE_TABLES: &[&str] = &[
 )"#,
     r#"CREATE INDEX IF NOT EXISTS idx_scan_evidence_runs_scan ON scan_evidence_runs(scan_id, id DESC)"#,
     r#"CREATE INDEX IF NOT EXISTS idx_scan_params_scan_id ON scan_params(scan_id)"#,
+    // Append-only audit. Stores created before this table exist need it created
+    // on open, and the triggers are what make the log tamper-evident.
+    r#"CREATE TABLE IF NOT EXISTS engagement_audit_events (
+  id TEXT PRIMARY KEY,
+  engagement_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  actor TEXT NOT NULL DEFAULT '',
+  detail_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+)"#,
+    r#"CREATE INDEX IF NOT EXISTS idx_engagement_audit
+  ON engagement_audit_events(engagement_id, created_at)"#,
+    r#"CREATE TRIGGER IF NOT EXISTS engagement_checks_append_only
+  BEFORE UPDATE ON engagement_checks
+  BEGIN SELECT RAISE(ABORT, 'engagement_checks is append-only'); END"#,
+    r#"CREATE TRIGGER IF NOT EXISTS engagement_checks_no_delete
+  BEFORE DELETE ON engagement_checks
+  BEGIN SELECT RAISE(ABORT, 'engagement_checks is append-only'); END"#,
+    r#"CREATE TRIGGER IF NOT EXISTS engagement_audit_events_append_only
+  BEFORE UPDATE ON engagement_audit_events
+  BEGIN SELECT RAISE(ABORT, 'engagement_audit_events is append-only'); END"#,
+    r#"CREATE TRIGGER IF NOT EXISTS engagement_audit_events_no_delete
+  BEFORE DELETE ON engagement_audit_events
+  BEGIN SELECT RAISE(ABORT, 'engagement_audit_events is append-only'); END"#,
 ];

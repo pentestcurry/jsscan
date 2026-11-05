@@ -878,6 +878,25 @@ a.tool-card:hover{border-color:var(--accent);box-shadow:var(--shadow-md);transfo
   cursor:pointer;border-radius:var(--r-sm) var(--r-sm) 0 0;
   display:inline-flex;align-items:center;gap:6px
 }
+/* Authorization + scope form on the VAPT engagement page. */
+.vapt-auth-form{
+  display:grid;grid-template-columns:1fr 1fr;gap:10px 14px;
+  margin:10px 0 0;padding:12px 14px;border:1px solid var(--line);
+  border-radius:var(--r-md);background:var(--surface)
+}
+.vapt-auth-form label{
+  display:grid;gap:5px;font-size:.72rem;font-weight:700;
+  letter-spacing:.07em;text-transform:uppercase;color:var(--fg-muted)
+}
+.vapt-auth-form label:first-child,.vapt-auth-form label:last-of-type{grid-column:1/-1}
+.vapt-auth-form input,.vapt-auth-form textarea{
+  min-height:var(--btn-h);padding:6px 10px;border:1px solid var(--line-strong);
+  border-radius:var(--r-sm);background:var(--surface-2);color:var(--fg);
+  font:inherit;font-size:.85rem;font-weight:400;letter-spacing:0
+}
+.vapt-auth-form textarea{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;resize:vertical}
+.vapt-auth-form .btn{justify-self:start}
+.vapt-auth-form #eng-auth-status{align-self:center}
 .vapt-tab:hover{color:var(--fg);background:var(--surface-2)}
 .vapt-tab.active{color:var(--accent);border-bottom-color:var(--accent);background:var(--accent-soft)}
 .vapt-tab .badge{font-size:.66rem;padding:1px 7px}
