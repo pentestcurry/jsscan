@@ -1765,3 +1765,146 @@ fn test_extract_secrets_with_labels_dismisses_the_contradicted() {
         }
     }
 }
+
+// ── the detector discipline ───────────────────────────────────────────────────
+
+use crate::discipline::{
+    no_bench_row_reason, no_validator_reason, MAX_NO_BENCH_ROW, NO_BENCH_ROW, NO_VALIDATOR,
+};
+
+/// Every detector type the engine can emit: the registry's types, plus the
+/// re-tagged types and the label-rule type.
+fn all_detector_types() -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for pattern in crate::registry() {
+        if !out.contains(&pattern.type_name) {
+            out.push(pattern.type_name);
+        }
+    }
+    for type_name in crate::engine::RETAGGED_TYPES {
+        if !out.contains(&type_name) {
+            out.push(type_name);
+        }
+    }
+    if !out.contains(&crate::contextlabel::LABELLED_CREDENTIAL_TYPE) {
+        out.push(crate::contextlabel::LABELLED_CREDENTIAL_TYPE);
+    }
+    out
+}
+
+fn bench_exercised_types() -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    for row in load_self_bench() {
+        let body = bench_body(&row.context, &row.secret);
+        if let Some(hit) = scan(&body)
+            .iter()
+            .find(|hit| bench_value_match(&hit.value, &row.secret))
+        {
+            out.insert(hit.type_name.to_string());
+        }
+    }
+    out
+}
+
+#[test]
+fn test_every_detector_states_its_verifier_status() {
+    let verifiable = crate::VERIFIABLE;
+    for type_name in all_detector_types() {
+        if verifiable.contains(&type_name) {
+            assert!(
+                crate::no_verifier_reason(type_name).is_none(),
+                "detector {type_name:?} is in both VERIFIABLE and NO_VERIFIER"
+            );
+            continue;
+        }
+        let reason = crate::no_verifier_reason(type_name).unwrap_or_else(|| {
+            panic!(
+                "detector {type_name:?} states no verifier status: add it to VERIFIABLE, or to NO_VERIFIER with the reason"
+            )
+        });
+        assert!(
+            !reason.trim().is_empty(),
+            "detector {type_name:?} is in NO_VERIFIER with no reason"
+        );
+    }
+    // The other direction: a verifiable type no detector declares is a
+    // verifier for a type that does not exist.
+    let known = all_detector_types();
+    for type_name in verifiable {
+        assert!(
+            known.contains(&type_name),
+            "VERIFIABLE names {type_name:?}, which no detector declares"
+        );
+    }
+}
+
+#[test]
+fn test_every_detector_has_a_bench_row_or_states_why_not() {
+    let exercised = bench_exercised_types();
+    for type_name in all_detector_types() {
+        if exercised.contains(type_name) {
+            assert!(
+                no_bench_row_reason(type_name).is_none(),
+                "detector {type_name:?} is exercised by the bench and is also in NO_BENCH_ROW"
+            );
+            continue;
+        }
+        let reason = no_bench_row_reason(type_name).unwrap_or_else(|| {
+            panic!("detector {type_name:?} has no bench row: add one to testdata/bench_self.csv")
+        });
+        assert!(
+            !reason.trim().is_empty(),
+            "detector {type_name:?} is in NO_BENCH_ROW with no reason"
+        );
+    }
+    assert!(
+        NO_BENCH_ROW.len() <= MAX_NO_BENCH_ROW,
+        "the bench exemption list holds {} types, more than the {} it is allowed: a new detector must ship a bench row",
+        NO_BENCH_ROW.len(),
+        MAX_NO_BENCH_ROW
+    );
+}
+
+#[test]
+fn test_every_detector_has_a_validator_or_states_why_not() {
+    let with_validator: std::collections::HashSet<&str> = crate::registry()
+        .iter()
+        .filter(|pattern| pattern.validate.is_some())
+        .map(|pattern| pattern.type_name)
+        .collect();
+    for type_name in all_detector_types() {
+        if with_validator.contains(type_name) {
+            assert!(
+                no_validator_reason(type_name).is_none(),
+                "detector {type_name:?} has a validator and is also in NO_VALIDATOR"
+            );
+            continue;
+        }
+        let reason = no_validator_reason(type_name).unwrap_or_else(|| {
+            panic!(
+                "detector {type_name:?} has no shape validator: add one, or add it to NO_VALIDATOR with the reason"
+            )
+        });
+        assert!(
+            !reason.trim().is_empty(),
+            "detector {type_name:?} is in NO_VALIDATOR with no reason"
+        );
+    }
+}
+
+#[test]
+fn test_no_exemption_names_an_unknown_type() {
+    let known = all_detector_types();
+    for (name, list) in [
+        ("NO_VERIFIER", crate::NO_VERIFIER.as_slice()),
+        ("NO_BENCH_ROW", NO_BENCH_ROW.as_slice()),
+        ("NO_VALIDATOR", NO_VALIDATOR.as_slice()),
+    ] {
+        for (type_name, _) in list {
+            assert!(
+                known.contains(type_name),
+                "{name} names {type_name:?}, which no detector declares"
+            );
+        }
+    }
+}

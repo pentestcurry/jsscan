@@ -17,8 +17,456 @@
 //! re-tag now runs in the engine, so the list is empty — and stays as a gate for the next
 //! type added to the table without a producer.
 //!
-//! Ported from `internal/secrets/discipline.go` (`noVerifier` only; the bench and
-//! validator exemption lists belong to the detector work, not to verification).
+//! Ported from `internal/secrets/discipline.go` and `discipline_test.go`: the
+//! verifier exemption list was already ported; the bench and validator lists
+//! are now ported with the tests that hold them.
+
+/// The ceiling on the bench exemption list. Ported from `maxNoBenchRow` in the
+/// Go test: it only ever shrinks — a detector that gains a bench row leaves the
+/// list — so the list is pinned at or below the Go ceiling rather than grown.
+pub const MAX_NO_BENCH_ROW: usize = 49;
+
+pub fn no_bench_row_reason(type_name: &str) -> Option<&'static str> {
+    NO_BENCH_ROW
+        .iter()
+        .find(|(name, _)| *name == type_name)
+        .map(|(_, reason)| *reason)
+}
+
+pub fn no_validator_reason(type_name: &str) -> Option<&'static str> {
+    NO_VALIDATOR
+        .iter()
+        .find(|(name, _)| *name == type_name)
+        .map(|(_, reason)| *reason)
+}
+
+/// Types the self-bench corpus does not exercise, and why.
+///
+/// Ported from `noBenchRow` in `internal/secrets/discipline.go`.
+pub const NO_BENCH_ROW: [(&str, &str); 46] = [
+    (
+        "labelled_credential",
+        "the corpus cannot produce a label — the rule needs the syntax tree, which the bench has no way to give it",
+    ),
+    (
+        "atlassian_api_token",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "age_secret_key",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "api_key",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "secret_key",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "aws_secret_access_key",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "auth_token",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "access_token",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "refresh_token",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "client_secret",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "private_key",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "github_token",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "stripe_secret_key_test",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "stripe_publishable_key_test",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "square_access_token",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "twilio_account_sid",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "twilio_auth_token",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "mailgun_api_key",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "mandrill_api_key",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "firebase_api_key",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "google_api_key",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "youtube_api_key",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "google_maps_api_key",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "recaptcha_secret",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "discord_bot_token",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "bot_token",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "heroku_api_key",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "digitalocean_token",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "cloudflare_api_key",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "cloudflare_zone_id",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "datadog_api_key",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "newrelic_license_key",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "vault_token",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "k8s_sa_token",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "ssh_private_key",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "password",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "db_password",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "jdbc_password",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "database_url",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "anthropic_api_key",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "shopify_access_token",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "twilio_api_key",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "stripe_restricted_key",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "stripe_webhook_secret",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "sentry_dsn",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+    (
+        "credential_context_string",
+        "grandfathered — the corpus exercises the class, not this type",
+    ),
+];
+
+/// Types with no shape validator, and why.
+///
+/// Ported from `noValidator` in `internal/secrets/discipline.go`.
+pub const NO_VALIDATOR: [(&str, &str); 58] = [
+    (
+        "labelled_credential",
+        "the rule is the validator — the label and the shape gate are what decide",
+    ),
+    (
+        "api_key",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "secret_key",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "aws_secret_access_key",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "auth_token",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "access_token",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "refresh_token",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "client_secret",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "private_key",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "private_key_pem",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "slack_token",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "github_token",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "gitlab_token",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "stripe_secret_key",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "stripe_secret_key_test",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "stripe_publishable_key",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "stripe_publishable_key_test",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "square_access_token",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "twilio_account_sid",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "twilio_auth_token",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "sendgrid_api_key",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "mailgun_api_key",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "mandrill_api_key",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "firebase_api_key",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "google_api_key",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "youtube_api_key",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "google_maps_api_key",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "recaptcha_secret",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "discord_bot_token",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "bot_token",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "heroku_api_key",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "digitalocean_token",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "cloudflare_api_key",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "cloudflare_zone_id",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "datadog_api_key",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "newrelic_license_key",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "vault_token",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "k8s_sa_token",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "ssh_private_key",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "ssh_private_key_pem",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "jdbc_password",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "mongodb_password",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "redis_password",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "postgres_password",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "mysql_password",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "database_url",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "anthropic_api_key",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "openai_api_key",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "google_service_account",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "slack_webhook",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "shopify_access_token",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "npm_token",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "twilio_api_key",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "stripe_restricted_key",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "stripe_webhook_secret",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "sentry_dsn",
+        "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
+    ),
+    (
+        "env_fallback_secret",
+        "claimless supplement — it only claims values no other detector named",
+    ),
+    (
+        "supabase_service_role_jwt",
+        "re-typed from the pattern that produces it — the shape validator runs there",
+    ),
+];
 
 /// Types with no read-only verifier, and the reason.
 pub const NO_VERIFIER: [(&str, &str); 78] = [

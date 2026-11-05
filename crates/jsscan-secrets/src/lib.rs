@@ -31,7 +31,10 @@ pub use contextlabel::{
     context_label, extract_with_labels, HIGH_ENTROPY_TYPE, LABELLED_CREDENTIAL_TYPE,
 };
 pub use decode::{decode_chunk, DecodedBlob};
-pub use discipline::{no_verifier_reason, NO_VERIFIER};
+pub use discipline::{
+    no_bench_row_reason, no_validator_reason, no_verifier_reason, MAX_NO_BENCH_ROW, NO_BENCH_ROW,
+    NO_VALIDATOR, NO_VERIFIER,
+};
 pub use engine::{extract, extract_typed, Hit};
 pub use entropy::{
     calculate_entropy, contains_common_word, entropy_ok, validate_high_entropy, CFG_ENTROPY_FLOOR,

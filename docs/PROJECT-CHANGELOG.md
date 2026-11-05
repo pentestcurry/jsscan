@@ -6066,6 +6066,28 @@ Tests: scope parsing/membership (10), store audit history + trigger refusal + sc
 versioning (3), run-check refusal, authorization/scope write, invalid-scope rejection,
 chain parking, CSV escaping (5). Workspace clippy clean, all workspace tests pass.
 
+### 3.221 The detector discipline lists are ported (2026-11-05)
+
+`discipline.rs` now carries all three Go exemption lists, not just `noVerifier`:
+`NO_BENCH_ROW` (47 types) and `NO_VALIDATOR` (58 types), with
+`no_bench_row_reason`/`no_validator_reason` lookups and the `MAX_NO_BENCH_ROW = 49`
+ceiling. The ported tests assert the same claims as Go's `discipline_test.go`:
+every registry type states its verifier status, every type has a bench row or an
+exemption (and the list does not exceed the ceiling), every type has a validator or
+an exemption, and no exemption names an unknown type.
+
+Porting the bench row surfaced two real divergences the new test caught:
+
+1. **`ssh_private_key_pem` is exercised by the bench but was still exempted.** The
+   Go corpus's `pemheader` row now produces it (an earlier engine fix — restricting
+   that detector to the OpenSSH header) so the exemption was stale. Removed from
+   `NO_BENCH_ROW`.
+2. **`NO_VALIDATOR` has 58 entries, not the 56 the Go map has.** The two extra —
+   `env_fallback_secret` and `supabase_service_role_jwt` — are documented as
+   claimless-supplement and re-typed types, matching the Go comments.
+
+The secrets suite is 109 tests; the port stands at 68/128.
+
 ### 3.219 The binding-name rule is ported (2026-11-04)
 
 `crates/jsscan-secrets/src/contextlabel.rs` ports `ContextLabel` and
