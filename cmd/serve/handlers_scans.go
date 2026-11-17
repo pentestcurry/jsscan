@@ -438,6 +438,7 @@ func (s *server) handleCrawl(w http.ResponseWriter, r *http.Request) {
 		ProbeWebsockets      *bool `json:"probe_websockets"`
 		ConfirmSignals       *bool `json:"confirm_signals"`
 		VerifySecrets        *bool `json:"verify_secrets"`
+		ArchivedBundles      *bool `json:"archived_bundles"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid JSON body"))
@@ -484,6 +485,12 @@ func (s *server) handleCrawl(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.VerifySecrets != nil {
 		if err := s.store.SetVerifySecrets(id, *body.VerifySecrets); err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+	}
+	if body.ArchivedBundles != nil {
+		if err := s.store.SetArchivedBundles(id, *body.ArchivedBundles); err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}

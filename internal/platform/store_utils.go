@@ -69,6 +69,12 @@ func (s *Store) SetVerifySecrets(id string, on bool) error {
 	return s.setBoolOption(id, func(o *Options) { o.VerifySecrets = on })
 }
 
+// SetArchivedBundles toggles the Wayback JS/JSON archive pass on the same stored
+// options a dashboard-started crawl reads.
+func (s *Store) SetArchivedBundles(id string, on bool) error {
+	return s.setBoolOption(id, func(o *Options) { o.ArchivedBundles = on })
+}
+
 // setBoolOption rewrites a single flag on a scan's stored options, leaving every other field
 // as it was. options_json is the source of truth for a run, so a crawl started from the
 // dashboard is configured by writing here rather than by recreating the scan.

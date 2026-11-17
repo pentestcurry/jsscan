@@ -2689,6 +2689,7 @@
               <label title="Run the nuclei vulnerability pass after the crawl. Uncheck to stop at crawl results — found URLs, parameters and secrets are unaffected."><input type="checkbox" name="run_nuclei" value="1" checked /> run nuclei after the crawl</label>
               <label title="Fetch paths robots.txt disallows. Only for a target you are authorised to test — it changes nothing else, and sitemap entries are still read."><input type="checkbox" name="ignore_robots" value="1" /> ignore robots.txt</label>
               <label title="Fetch the cross-host scripts pages reference (CDNs, analytics, vendor bundles) and analyse them for routes, params and secrets. Off by default: it sends requests to hosts outside your target's scope, and those hosts show as out of scope."><input type="checkbox" name="fetch_external_scripts" value="1" /> fetch third-party scripts</label>
+              <label title="Also fetch the domain's archived JS/JSON captures from the Wayback Machine and analyse them for routes, params and secrets. Slower — it finds credentials rotated out of the live bundles. Off by default."><input type="checkbox" name="archived_bundles" value="1" /> include archived JS bundles</label>
               <label title="After route verification, replay each verified route with the scan's auth config and unauthenticated; identical 2xx answers are flagged potential_bac. Off by default — an explicit decision for a target you are authorised to test."><input type="checkbox" name="auth_diff" value="1" id="auth-diff-toggle" /> auth-diff replay</label>
               <details class="collapsible" id="secondary-auth-block" hidden>
                 <summary>Secondary / Low-Priv Auth (Auth-Diff)</summary>
@@ -2938,6 +2939,7 @@
       unlimited: fd.get("unlimited") === "1",
       ignore_robots: fd.get("ignore_robots") === "1",
       fetch_external_scripts: fd.get("fetch_external_scripts") === "1",
+      archived_bundles: fd.get("archived_bundles") === "1",
       auth_diff: fd.get("auth_diff") === "1",
       verify_secrets: fd.get("verify_secrets") === "1",
       confirm_signals: fd.get("confirm_signals") === "1",
@@ -3998,6 +4000,7 @@
     const nucleiOn = scan.options?.skip_nuclei !== true;
     const ignoreRobotsOn = scan.options?.ignore_robots === true;
     const externalScriptsOn = scan.options?.fetch_external_scripts === true;
+    const archivedBundlesOn = scan.options?.archived_bundles === true;
     const authDiffOn = scan.options?.auth_diff === true;
     const verifySecretsOn = scan.options?.verify_secrets === true;
     const probeWSOn = scan.options?.probe_websockets === true;
@@ -4036,6 +4039,7 @@
             <button type="button" class="secondary${nucleiOn ? " active" : ""}" id="crawl-nuclei" data-on="${nucleiOn ? "1" : "0"}" title="Run the nuclei vulnerability pass after the crawl. Off skips it — URLs, parameters and secrets from the crawl are unaffected.">Run nuclei: ${nucleiOn ? "on" : "off"}</button>
             <button type="button" class="secondary${ignoreRobotsOn ? " active" : ""}" id="crawl-ignore-robots" data-on="${ignoreRobotsOn ? "1" : "0"}" title="Fetch paths robots.txt disallows. Off by default — only turn this on for a target you are authorised to test. Saved on the scan when you start a crawl.">Ignore robots: ${ignoreRobotsOn ? "on" : "off"}</button>
             <button type="button" class="secondary${externalScriptsOn ? " active" : ""}" id="crawl-external-scripts" data-on="${externalScriptsOn ? "1" : "0"}" title="Fetch the cross-host scripts pages reference and analyse them for routes, params and secrets. Off by default: it sends requests to hosts outside your target's scope. Saved on the scan when you start a crawl.">Third-party JS: ${externalScriptsOn ? "on" : "off"}</button>
+            <button type="button" class="secondary${archivedBundlesOn ? " active" : ""}" id="crawl-archived-bundles" data-on="${archivedBundlesOn ? "1" : "0"}" title="Fetch the domain's archived JS/JSON captures from the Wayback Machine and analyse them — slower, but it finds credentials rotated out of the live bundles. Saved on the scan when you start a crawl.">Archived bundles: ${archivedBundlesOn ? "on" : "off"}</button>
             <button type="button" class="secondary${authDiffOn ? " active" : ""}" id="crawl-auth-diff" data-on="${authDiffOn ? "1" : "0"}" title="After route verification, replay every verified route with the scan's auth config and a second identity — the secondary (low-priv) role when the scan has one, an unauthenticated client otherwise. Endpoints answering both identically are flagged potential_bac (admin-rated review, never auto-confirmed). Off by default.">Auth diff: ${authDiffOn ? "on" : "off"}</button>
             <button type="button" class="secondary${verifySecretsOn ? " active" : ""}" id="crawl-verify-secrets" data-on="${verifySecretsOn ? "1" : "0"}" title="After the crawl, run safe read-only live checks against high-signal credentials found in JS (GitHub, Slack, Stripe, Google keys). Off by default — the tool never uses a found key unless you ask. Saved on the scan when you start a crawl.">Verify secrets: ${verifySecretsOn ? "on" : "off"}</button>
             <button type="button" class="secondary${probeWSOn ? " active" : ""}" id="crawl-probe-ws" data-on="${probeWSOn ? "1" : "0"}" title="After the crawl, open the WebSocket handshake at each ws-discovery endpoint and record the verdict (connected / auth_required / refused / tls_error). No frame is ever sent. Off by default — opening a socket is active probing. Saved on the scan when you start a crawl.">Probe WS: ${probeWSOn ? "on" : "off"}</button>
@@ -4097,7 +4101,7 @@
           ${urlsByHost.size ? [...urlsByHost].map(([host, hostURLs], idx) => `
             <details class="uri-host"${idx === 0 ? " open" : ""}><summary><strong>${esc(host)}</strong><span class="muted">${hostURLs.length} URI${hostURLs.length === 1 ? "" : "s"}</span></summary>
               <div style="overflow:auto"><table><thead><tr><th>URI</th><th>kind</th><th class="hide-sm">status / method</th><th class="hide-sm">source</th><th class="hide-sm">verified</th><th class="hide-sm">parent</th><th class="hide-sm">body hash</th><th class="hide-sm">type / title</th><th></th></tr></thead><tbody>
-                ${hostURLs.map((u) => `<tr class="${u.out_of_scope ? "oos" : ""}"><td>${u.unverified ? `<code>${esc(u.url)}</code>` : `<a class="url" href="${esc(u.url)}" target="_blank" rel="noopener">${esc(u.url)}</a>`}</td><td>${u.unverified ? "route candidate · unverified" : esc(u.kind)}</td><td class="hide-sm">${u.method || u.status_code ? esc(u.method || String(u.status_code)) : ""}</td><td class="hide-sm">${esc(u.source || "")}${u.ws_status ? ` <span class="badge ${u.ws_status === "connected" ? "ok" : (u.ws_status === "auth_required" ? "warn" : "danger")}" title="WebSocket handshake verdict">${esc(u.ws_status)}</span>` : ""}</td><td class="hide-sm">${u.unverified ? "<span class='badge warn'>unverified</span>" : "<span class='badge ok'>verified</span>"}</td><td class="hide-sm">${esc(u.parent_url || "")}</td><td class="hide-sm"><code>${esc(u.body_hash ? u.body_hash.substring(0, 16) + "…" : "")}</code></td><td class="hide-sm">${esc(u.candidate_type || u.title || "")}</td><td class="curl-col"><button type="button" class="secondary replay-url" data-scan="${esc(scan.id)}" data-url="${esc(u.url)}" title="Send just this URI through the proxy saved in the replay dialog (Shift-click to open the dialog aimed at this URI only)">Replay ↗</button></td></tr>`).join("")}
+                ${hostURLs.map((u) => `<tr class="${u.out_of_scope ? "oos" : ""}"><td>${u.unverified ? `<code>${esc(u.url)}</code>` : `<a class="url" href="${esc(u.url)}" target="_blank" rel="noopener">${esc(u.url)}</a>`}</td><td>${u.unverified ? "route candidate · unverified" : esc(u.kind)}</td><td class="hide-sm">${u.method || u.status_code ? esc(u.method || String(u.status_code)) : ""}</td><td class="hide-sm">${esc(u.source || "")}${u.source === "wayback-archive" ? ` <span class="badge" title="This URL came from a Wayback Machine snapshot, not the live site">archived</span>` : ""}${u.ws_status ? ` <span class="badge ${u.ws_status === "connected" ? "ok" : (u.ws_status === "auth_required" ? "warn" : "danger")}" title="WebSocket handshake verdict">${esc(u.ws_status)}</span>` : ""}</td><td class="hide-sm">${u.unverified ? "<span class='badge warn'>unverified</span>" : "<span class='badge ok'>verified</span>"}</td><td class="hide-sm">${esc(u.parent_url || "")}</td><td class="hide-sm"><code>${esc(u.body_hash ? u.body_hash.substring(0, 16) + "…" : "")}</code></td><td class="hide-sm">${esc(u.candidate_type || u.title || "")}</td><td class="curl-col"><button type="button" class="secondary replay-url" data-scan="${esc(scan.id)}" data-url="${esc(u.url)}" title="Send just this URI through the proxy saved in the replay dialog (Shift-click to open the dialog aimed at this URI only)">Replay ↗</button></td></tr>`).join("")}
               </tbody></table></div>
             </details>`).join("") : `<p class="muted">${urls.length ? "No URLs in this filter" : "No crawl results yet — start the crawl above"}</p>`}
         </div>
@@ -4213,6 +4217,7 @@
     wireCrawlToggle("crawl-nuclei", "Run nuclei");
     wireCrawlToggle("crawl-ignore-robots", "Ignore robots");
     wireCrawlToggle("crawl-external-scripts", "Third-party JS");
+    wireCrawlToggle("crawl-archived-bundles", "Archived bundles");
     wireCrawlToggle("crawl-auth-diff", "Auth diff");
     wireCrawlToggle("crawl-verify-secrets", "Verify secrets");
     wireCrawlToggle("crawl-probe-ws", "Probe WS");
@@ -4225,6 +4230,7 @@
             unlimited: document.getElementById("crawl-unlimited")?.getAttribute("data-on") === "1",
             ignore_robots: document.getElementById("crawl-ignore-robots")?.getAttribute("data-on") === "1",
             fetch_external_scripts: document.getElementById("crawl-external-scripts")?.getAttribute("data-on") === "1",
+            archived_bundles: document.getElementById("crawl-archived-bundles")?.getAttribute("data-on") === "1",
             auth_diff: document.getElementById("crawl-auth-diff")?.getAttribute("data-on") === "1",
             verify_secrets: document.getElementById("crawl-verify-secrets")?.getAttribute("data-on") === "1",
             probe_websockets: document.getElementById("crawl-probe-ws")?.getAttribute("data-on") === "1",
