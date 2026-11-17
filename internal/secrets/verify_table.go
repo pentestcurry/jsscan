@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 )
 
@@ -22,10 +23,18 @@ var (
 	// Wave 9 endpoints. The two provider identity GETs and the Firebase
 	// project-config read are the providers' own read-only endpoints; the
 	// token only ever goes where the provider's API defines for it.
-	buildkiteUserURL            = "https://api.buildkite.com/v2/user"
-	bitriseMeURL                = "https://api.bitrise.io/v0.1/me"
-	firebaseGetProjectConfigURL = "https://www.googleapis.com/identitytoolkit/v3/relyingparty/getProjectConfig"
+	buildkiteUserURL = "https://api.buildkite.com/v2/user"
+	bitriseMeURL     = "https://api.bitrise.io/v0.1/me"
+	// firestoreDocumentsBase is the Firestore REST root; the project id from
+	// the credential's context and the pinned database path are appended per
+	// check. A var so the provider tests point it at an httptest server.
+	firestoreDocumentsBase = "https://firestore.googleapis.com/v1/projects"
 )
+
+// firebaseProjectIDRe is the shape a Firebase project id can take. The id
+// becomes a URL path label, so anything looser would let a crafted context
+// aim the probe at a different collection path.
+var firebaseProjectIDRe = regexp.MustCompile(`^[a-z][a-z0-9-]{2,29}$`)
 
 // Check is one read-only verification probe. It deliberately covers only the
 // plain providers: a GET (never a write), one credential placement, and a
@@ -398,14 +407,22 @@ var verifierChecks = []Check{
 		DocURL:              "https://devcenter.bitrise.io/en/apis/api-overview",
 	},
 	{
-		Types:      []string{"firebase_web_api_key"},
-		URLFunc:    func() string { return firebaseGetProjectConfigURL },
+		Types:          []string{"firebase_web_api_key"},
+		RequireContext: []string{"firebase_project"},
+		ContextURL: func(cctx map[string]string) string {
+			project := cctx["firebase_project"]
+			if !firebaseProjectIDRe.MatchString(project) {
+				return ""
+			}
+			return firestoreDocumentsBase + "/" + project + "/databases/(default)/documents"
+		},
 		QueryParam: "key",
-		// Identity Toolkit answers an invalid key with a stable 400 body;
-		// a restricted-but-live key answers a different error and stays
-		// inconclusive rather than "rejected".
-		FailureBody: "API key not valid",
-		DocURL:      "https://firebase.google.com/docs/reference/rest/auth",
+		// Firestore answers an invalid key with a 400 API_KEY_INVALID body —
+		// decisive. A live key against a locked database answers 403
+		// PERMISSION_DENIED, which matches no failure marker and stays
+		// inconclusive: the key works, the data does not.
+		FailureBody: "API_KEY_INVALID",
+		DocURL:      "https://firebase.google.com/docs/firestore/reference/rest",
 	},
 }
 
@@ -422,7 +439,7 @@ var failureFixtures = map[string]string{
 	"npm_token":                        "",
 	"contentful_personal_access_token": `{"message":"An access token is required.","sys":{"id":"AccessTokenInvalid","type":"Error"}}`,
 	"okta_api_token":                   `{"errorCode":"E0000011","errorSummary":"Invalid Token provided"}`,
-	"firebase_web_api_key":             `{"error":{"code":400,"message":"API key not valid. Please pass a valid API key."}}`,
+	"firebase_web_api_key":             `{"error":{"code":400,"message":"API_KEY_INVALID","status":"INVALID_ARGUMENT"}}`,
 }
 
 // unpinnedFailureBodies are the rows whose provider error body the research has

@@ -89,30 +89,34 @@ func TestVerifyBitriseToken(t *testing.T) {
 
 func TestVerifyFirebaseWebAPIKey(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v3/relyingparty/getProjectConfig" {
+		if r.URL.Path != "/v1/projects/acme/databases/(default)/documents" {
 			t.Errorf("unexpected path %s", r.URL.Path)
 		}
 		switch r.URL.Query().Get("key") {
 		case "good":
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"projectId":"demo-1"}`))
-		case "weird":
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error":{"code":403,"message":"requests-from-referer-blocked"}}`))
+			_, _ = w.Write([]byte(`{"documents":[]}`))
+		case "locked":
+			// The key works but the database rules deny the read: inconclusive,
+			// never "dead".
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"code":403,"message":"PERMISSION_DENIED"}}`))
 		default:
 			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error":{"code":400,"message":"API key not valid. Please pass a valid API key."}}`))
+			_, _ = w.Write([]byte(`{"error":{"code":400,"message":"API_KEY_INVALID","status":"INVALID_ARGUMENT"}}`))
 		}
 	}))
 	defer srv.Close()
-	orig := firebaseGetProjectConfigURL
-	firebaseGetProjectConfigURL = srv.URL + "/v3/relyingparty/getProjectConfig"
-	defer func() { firebaseGetProjectConfigURL = orig }()
+	orig := firestoreDocumentsBase
+	firestoreDocumentsBase = srv.URL + "/v1/projects"
+	defer func() { firestoreDocumentsBase = orig }()
 
+	ctx := map[string]string{"firebase_project": "acme"}
 	out := Verify(context.Background(), []Candidate{
-		{Type: "firebase_web_api_key", Value: "good"},
-		{Type: "firebase_web_api_key", Value: "bad"},
-		{Type: "firebase_web_api_key", Value: "weird"},
+		{Type: "firebase_web_api_key", Value: "good", Context: ctx},
+		{Type: "firebase_web_api_key", Value: "bad", Context: ctx},
+		{Type: "firebase_web_api_key", Value: "locked", Context: ctx},
+		{Type: "firebase_web_api_key", Value: "noctx"},
 	})
 	byVal := map[string]Verdict{}
 	for _, v := range out {
@@ -122,11 +126,15 @@ func TestVerifyFirebaseWebAPIKey(t *testing.T) {
 		t.Errorf("live Firebase web key did not verify: %+v", byVal["good"])
 	}
 	if v := byVal["bad"]; v.Verified || v.Detail == "" || strings.Contains(v.Detail, "inconclusive") {
-		t.Errorf("API-key-not-valid 400 = %+v, want a decisive rejection", v)
+		t.Errorf("API_KEY_INVALID 400 = %+v, want a decisive rejection", v)
 	}
-	// A restricted-but-live key answers a different error: inconclusive, never "dead".
-	if v := byVal["weird"]; v.Verified || !strings.Contains(v.Detail, "inconclusive") {
-		t.Errorf("restricted key = %+v, want inconclusive", v)
+	// PERMISSION_DENIED means the key authenticated but the database is locked.
+	if v := byVal["locked"]; v.Verified || !strings.Contains(v.Detail, "inconclusive") {
+		t.Errorf("locked database = %+v, want inconclusive", v)
+	}
+	// No project in context: reported, never probed at a guessed project.
+	if v := byVal["noctx"]; v.Verified || !strings.Contains(v.Detail, "context missing") {
+		t.Errorf("missing context = %+v, want context missing", v)
 	}
 }
 

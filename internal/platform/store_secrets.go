@@ -3,6 +3,7 @@ package platform
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"net/url"
 	"regexp"
@@ -47,6 +48,16 @@ var auth0ClientIDRe = regexp.MustCompile(`(?i)client[_-]?id["']?\s*[:=]\s*["']?(
 // docker mention. The PAT itself does not encode it.
 var dockerHubUserRe = regexp.MustCompile(`(?i)hub\.docker\.com/u/([a-z0-9][a-z0-9_.-]{2,34})`)
 var dockerHubUserFieldRe = regexp.MustCompile(`(?i)(?:dockerhub|docker[_-]?hub|hub\.docker\.com)[^\n]{0,100}?(?:user(?:name)?|login)["']?\s*[:=]\s*["']?([a-z0-9][a-z0-9_.-]{2,34})`)
+
+// firebaseProjectFieldRe finds the project id a Firebase web config names
+// beside its API key — the same value authDomain, databaseURL and
+// storageBucket all encode as their first host label.
+var firebaseProjectFieldRe = regexp.MustCompile(`(?i)project[_-]?id["']?\s*[:=]\s*["']([a-z][a-z0-9-]{2,29})["']`)
+
+// firebaseHostRe finds the Firebase project in a *.firebaseapp.com /
+// *.web.app / *.firebaseio.com / *.appspot.com host — the referrer the key was
+// issued for, whether it appears in the bundle or the page URL.
+var firebaseHostRe = regexp.MustCompile(`(?i)(?:https?://)?([a-z][a-z0-9-]{2,29})\.(?:firebaseapp\.com|web\.app|firebaseio\.com|firebasedatabase\.app|appspot\.com)`)
 
 // secretVerifyContext builds the context keys a verifier needs but the value
 // does not encode. token_meta_json is the primary seam (offline claims such as
@@ -124,6 +135,18 @@ func secretVerifyContext(r SecretRow) map[string]string {
 				ctx["dockerhub_username"] = strings.ToLower(m[1])
 			} else if m := dockerHubUserFieldRe.FindStringSubmatch(hay); len(m) > 1 {
 				ctx["dockerhub_username"] = strings.ToLower(m[1])
+			}
+		}
+	}
+	if r.Type == "firebase_web_api_key" {
+		if _, ok := ctx["firebase_project"]; !ok {
+			hay := r.Context + " " + r.SourceURL
+			if m := firebaseProjectFieldRe.FindStringSubmatch(hay); len(m) > 1 {
+				ctx["firebase_project"] = strings.ToLower(m[1])
+			} else if m := firebaseHostRe.FindStringSubmatch(hay); len(m) > 1 {
+				ctx["firebase_project"] = strings.ToLower(m[1])
+			} else if project := firebaseJWTProject(r.Value); project != "" {
+				ctx["firebase_project"] = project
 			}
 		}
 	}
@@ -577,4 +600,35 @@ func (s *Store) EnrichSecrets(scanID string, rows []SecretEnrichment) error {
 		}
 	}
 	return tx.Commit()
+}
+
+// firebaseJWTProject decodes a JWT-shaped value's aud claim — the project id a
+// Firebase-issued token names. AIza web keys are not JWTs, so this only fires
+// when the value actually carries a decodable payload.
+func firebaseJWTProject(value string) string {
+	parts := strings.Split(value, ".")
+	if len(parts) != 3 {
+		return ""
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	var claims struct {
+		Aud any `json:"aud"`
+	}
+	if json.Unmarshal(payload, &claims) != nil {
+		return ""
+	}
+	switch aud := claims.Aud.(type) {
+	case string:
+		return strings.ToLower(aud)
+	case []any:
+		if len(aud) > 0 {
+			if s, ok := aud[0].(string); ok {
+				return strings.ToLower(s)
+			}
+		}
+	}
+	return ""
 }

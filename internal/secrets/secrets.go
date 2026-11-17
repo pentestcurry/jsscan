@@ -967,12 +967,11 @@ func valueInsideURL(chunk, value string) bool {
 // Firebase config, Google/Maps keys, Sentry DSNs). Format matching cannot tell them
 // apart from stolen secrets, so they stay in the findings but cap low with a note.
 var publicByDesignTypes = map[string]bool{
-	"google_api_key":       true,
-	"google_maps_api_key":  true,
-	"firebase_api_key":     true,
-	"firebase_web_api_key": true,
-	"youtube_api_key":      true,
-	"sentry_dsn":           true,
+	"google_api_key":      true,
+	"google_maps_api_key": true,
+	"firebase_api_key":    true,
+	"youtube_api_key":     true,
+	"sentry_dsn":          true,
 }
 
 // hasMixedCharacterClasses reports whether a value draws on at least two of
