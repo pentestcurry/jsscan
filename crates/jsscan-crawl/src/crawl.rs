@@ -64,6 +64,7 @@ pub fn crawl(
     user_agent: &str,
     robots: &[Rule],
     max_requests: u64,
+    workers: usize,
     stop: &AtomicBool,
 ) -> Outcome {
     let mut frontier = Frontier::new();
@@ -79,6 +80,7 @@ pub fn crawl(
         &BodyBudget::new(),
         &Cap::new(max_requests),
         stop,
+        workers,
         |url| fetch(url, profile, user_agent),
         |url, fetched| discover(url, fetched, robots, 0),
     )
