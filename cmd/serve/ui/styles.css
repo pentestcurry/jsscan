@@ -1048,3 +1048,13 @@ a.tool-card:hover{border-color:var(--accent);box-shadow:var(--shadow-md);transfo
 .vapt-next-probe .muted{margin-top:.3rem;line-height:1.45}
 
 
+
+/* At the end of styles.css — do not rewrite, only append */
+.progress-stalled {
+    animation: stall-pulse 2s ease-in-out infinite;
+    opacity: 0.6;
+}
+@keyframes stall-pulse {
+    0%, 100% { opacity: 0.6; }
+    50% { opacity: 1.0; }
+}

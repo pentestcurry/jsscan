@@ -3062,7 +3062,7 @@
   // stalled, not busy. The status field keeps saying "crawling" until something
   // transitions it, so the age is the only honest liveness signal a wedged stage
   // leaves behind (a crawl can block in a call the context cancel never reaches).
-  const STALL_MIN = 10;
+  const STALL_MIN = 3;
   function progressAgeMin(scan) {
     if (!scan || !scan.progress_at) return 0;
     const t = Date.parse(scan.progress_at);
@@ -3697,7 +3697,7 @@
         <h2>${esc(scan.domain)} ${scheduleBadge(scan)}</h2>
         <div class="muted">status: <strong>${esc(scan.status)}</strong> · id ${esc(scan.id)}${stageHint}</div>
         ${scheduleControl(scan)}
-        <div class="progress ${progressMode(scan.status)}"><i id="bar" style="width:${scan.progress?.pct ?? progressWidth(scan.status)}%"></i></div>
+        <div class="progress ${progressMode(scan.status)}${ACTIVE_STATUS.has(scan.status) && progressAgeMin(scan) > 1 ? " progress-stalled" : ""}"><i id="bar" style="width:${scan.progress?.pct ?? progressWidth(scan.status)}%"></i></div>
         <div id="progress-msg" class="muted">${esc(scan.progress?.message || "")}</div>
         ${stallNotice(scan)}
         ${scan.error ? `<p class="err">${esc(scan.error)}</p>` : ""}
@@ -4019,7 +4019,7 @@
         </div>
         <h2>URI crawl — ${esc(scan.domain)}</h2>
         <div class="muted">status: <strong>${esc(scan.status)}</strong> · id ${esc(scan.id)}${scan.crawl?.mode ? ` · mode ${esc(scan.crawl.mode)}` : ""}${stageHint}</div>
-        <div class="progress ${progressMode(scan.status)}"><i id="bar" style="width:${scan.progress?.pct ?? progressWidth(scan.status)}%"></i></div>
+        <div class="progress ${progressMode(scan.status)}${ACTIVE_STATUS.has(scan.status) && progressAgeMin(scan) > 1 ? " progress-stalled" : ""}"><i id="bar" style="width:${scan.progress?.pct ?? progressWidth(scan.status)}%"></i></div>
         <div id="progress-msg" class="muted">${esc(scan.progress?.message || "")}</div>
         ${stallNotice(scan)}
         ${scan.error ? `<p class="err">${esc(scan.error)}</p>` : ""}
