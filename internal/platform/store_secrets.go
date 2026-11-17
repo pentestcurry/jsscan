@@ -32,6 +32,22 @@ var grafanaHostRe = regexp.MustCompile(`(?i)(https?)://([a-z0-9.-]*grafana[a-z0-
 // the same file.
 var oktaHostRe = regexp.MustCompile(`(?i)https://([a-z0-9-]+)\.okta\.com`)
 
+// auth0TenantRe finds the tenant domain the bundle names; the verifier pins
+// the dialed host to *.auth0.com itself, so a lookalike domain extracted here
+// is refused rather than probed.
+var auth0TenantRe = regexp.MustCompile(`(?i)(?:https://)?([a-z0-9][a-z0-9-]{0,60}\.auth0\.com)`)
+
+// auth0ClientIDRe finds the client id paired with an Auth0 client secret.
+// Auth0 client ids are 32 hex characters; anything looser would pair the
+// secret with an unrelated identifier.
+var auth0ClientIDRe = regexp.MustCompile(`(?i)client[_-]?id["']?\s*[:=]\s*["']?([a-f0-9]{32})["']?`)
+
+// dockerHubUserRe finds the Docker Hub username the PAT belongs to, either
+// from a hub.docker.com/u/<name> profile link or a username field near a
+// docker mention. The PAT itself does not encode it.
+var dockerHubUserRe = regexp.MustCompile(`(?i)hub\.docker\.com/u/([a-z0-9][a-z0-9_.-]{2,34})`)
+var dockerHubUserFieldRe = regexp.MustCompile(`(?i)(?:dockerhub|docker[_-]?hub|hub\.docker\.com)[^\n]{0,100}?(?:user(?:name)?|login)["']?\s*[:=]\s*["']?([a-z0-9][a-z0-9_.-]{2,34})`)
+
 // secretVerifyContext builds the context keys a verifier needs but the value
 // does not encode. token_meta_json is the primary seam (offline claims such as
 // the AWS account id); co-location adds what the row's own source line names.
@@ -85,6 +101,29 @@ func secretVerifyContext(r SecretRow) map[string]string {
 				default:
 					ctx["okta_domain"] = "https://" + host
 				}
+			}
+		}
+	}
+	if r.Type == "auth0_client_secret" {
+		hay := r.Context + " " + r.SourceURL
+		if _, ok := ctx["auth0_domain"]; !ok {
+			if m := auth0TenantRe.FindStringSubmatch(hay); len(m) > 1 {
+				ctx["auth0_domain"] = "https://" + strings.ToLower(m[1])
+			}
+		}
+		if _, ok := ctx["auth0_client_id"]; !ok {
+			if m := auth0ClientIDRe.FindStringSubmatch(hay); len(m) > 1 {
+				ctx["auth0_client_id"] = m[1]
+			}
+		}
+	}
+	if r.Type == "dockerhub_access_token" {
+		if _, ok := ctx["dockerhub_username"]; !ok {
+			hay := r.Context + " " + r.SourceURL
+			if m := dockerHubUserRe.FindStringSubmatch(hay); len(m) > 1 {
+				ctx["dockerhub_username"] = strings.ToLower(m[1])
+			} else if m := dockerHubUserFieldRe.FindStringSubmatch(hay); len(m) > 1 {
+				ctx["dockerhub_username"] = strings.ToLower(m[1])
 			}
 		}
 	}

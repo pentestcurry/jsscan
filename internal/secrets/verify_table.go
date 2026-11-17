@@ -18,6 +18,13 @@ var (
 	deepSeekBalanceURL  = "https://api.deepseek.com/user/balance"
 	vercelUserURL       = "https://api.vercel.com/www/user"
 	netlifyUserURL      = "https://api.netlify.com/api/v1/user"
+
+	// Wave 9 endpoints. The two provider identity GETs and the Firebase
+	// project-config read are the providers' own read-only endpoints; the
+	// token only ever goes where the provider's API defines for it.
+	buildkiteUserURL            = "https://api.buildkite.com/v2/user"
+	bitriseMeURL                = "https://api.bitrise.io/v0.1/me"
+	firebaseGetProjectConfigURL = "https://www.googleapis.com/identitytoolkit/v3/relyingparty/getProjectConfig"
 )
 
 // Check is one read-only verification probe. It deliberately covers only the
@@ -371,6 +378,35 @@ var verifierChecks = []Check{
 		FailureBodyUnpinned: true,
 		DocURL:              "https://firebase.google.com/docs/database/rest/retrieve-data",
 	},
+	{
+		Types:      []string{"buildkite_api_token"},
+		URLFunc:    func() string { return buildkiteUserURL },
+		AuthHeader: "Authorization", AuthPrefix: "Bearer ",
+		// Buildkite's 401 body is not pinned in the research, so a bare
+		// rejection status stays inconclusive rather than claiming dead.
+		FailureBodyUnpinned: true,
+		DocURL:              "https://buildkite.com/docs/apis/rest-api",
+	},
+	{
+		Types:   []string{"bitrise_personal_access_token"},
+		URLFunc: func() string { return bitriseMeURL },
+		// Bitrise documents the token as a bare Authorization value — no
+		// Bearer prefix.
+		AuthHeader: "Authorization",
+		// Bitrise's 401 body is not pinned in the research.
+		FailureBodyUnpinned: true,
+		DocURL:              "https://devcenter.bitrise.io/en/apis/api-overview",
+	},
+	{
+		Types:      []string{"firebase_web_api_key"},
+		URLFunc:    func() string { return firebaseGetProjectConfigURL },
+		QueryParam: "key",
+		// Identity Toolkit answers an invalid key with a stable 400 body;
+		// a restricted-but-live key answers a different error and stays
+		// inconclusive rather than "rejected".
+		FailureBody: "API key not valid",
+		DocURL:      "https://firebase.google.com/docs/reference/rest/auth",
+	},
 }
 
 // failureFixtures are the decisive failure bodies. Each is the provider's own
@@ -386,13 +422,16 @@ var failureFixtures = map[string]string{
 	"npm_token":                        "",
 	"contentful_personal_access_token": `{"message":"An access token is required.","sys":{"id":"AccessTokenInvalid","type":"Error"}}`,
 	"okta_api_token":                   `{"errorCode":"E0000011","errorSummary":"Invalid Token provided"}`,
+	"firebase_web_api_key":             `{"error":{"code":400,"message":"API key not valid. Please pass a valid API key."}}`,
 }
 
 // unpinnedFailureBodies are the rows whose provider error body the research has
 // not pinned. They must not claim "rejected" from an unverified shape.
 var unpinnedFailureBodies = map[string]string{
-	"posthog_api_key":       "note 26 names a PostHog error body but does not pin its shape",
-	"firebase_database_url": "no 401/403 body has been captured from RTDB; a status alone is inconclusive",
+	"posthog_api_key":               "note 26 names a PostHog error body but does not pin its shape",
+	"firebase_database_url":         "no 401/403 body has been captured from RTDB; a status alone is inconclusive",
+	"buildkite_api_token":           "Buildkite's 401 body shape is not pinned in the research",
+	"bitrise_personal_access_token": "Bitrise's 401 body shape is not pinned in the research",
 }
 
 // unpinnedDocURLs are fixture rows whose provider reference the research does

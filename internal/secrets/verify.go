@@ -130,6 +130,15 @@ var verifiableTypes = map[string]bool{
 	"pdfshift_api_key":            true,
 	"pdflayer_api_key":            true,
 	"firebase_database_url":       true,
+	// The wave-9 batch (2026-11): Buildkite and Bitrise are plain bearer GETs,
+	// the Firebase web key is a read-only project-config GET, Auth0 is a
+	// client-credentials POST against the tenant the bundle names, and the
+	// Docker Hub PAT validates through the documented login exchange.
+	"buildkite_api_token":           true,
+	"bitrise_personal_access_token": true,
+	"firebase_web_api_key":          true,
+	"auth0_client_secret":           true,
+	"dockerhub_access_token":        true,
 	// Deliberately absent from the long tail: microsoft_teams_webhook (a
 	// webhook answers a GET with an error whether or not it is live, and the
 	// only way to know is to post, which the rules forbid), the keyword-
@@ -221,6 +230,11 @@ var (
 	clerkInstanceURL   = "https://api.clerk.com/v1/instance"
 	pdfshiftUsageURL   = "https://api.pdfshift.io/v3/credits/usage"
 	pdflayerCreditsURL = "https://api.pdflayer.com/api/credits"
+
+	// The wave-9 batch. dockerHubLoginURL is the documented PAT validation
+	// exchange (POST /v2/users/login, PAT as the basic-auth password); it is
+	// a var so the provider test can point it at httptest.
+	dockerHubLoginURL = "https://hub.docker.com/v2/users/login"
 )
 
 // supabaseRESTURL builds the PostgREST root for a project ref; a test swaps it for a
@@ -237,6 +251,19 @@ var discordProbeHosts = []string{
 	"https://discordapp.com/",
 	"https://ptb.discord.com/",
 	"https://canary.discord.com/",
+}
+
+// auth0DomainAllowed pins the tenant domain the Auth0 check dials to
+// Auth0's own suffix. The value comes from bundle text, so without this a
+// crafted context could aim the client-credentials POST at an arbitrary
+// host. A var so a test can admit a loopback server.
+var auth0DomainAllowed = func(domain string) bool {
+	host := domain
+	if u, err := url.Parse(domain); err == nil && u.Hostname() != "" {
+		host = u.Hostname()
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	return strings.HasSuffix(host, ".auth0.com")
 }
 
 // dbDial is netguard's pinned dialer in production; a test swaps it to reach a loopback
@@ -405,6 +432,16 @@ func (c Candidate) provider() string {
 		return "pdfshift"
 	case "pdflayer_api_key":
 		return "pdflayer"
+	case "buildkite_api_token":
+		return "buildkite"
+	case "bitrise_personal_access_token":
+		return "bitrise"
+	case "firebase_web_api_key":
+		return "google"
+	case "auth0_client_secret":
+		return "auth0"
+	case "dockerhub_access_token":
+		return "dockerhub"
 	}
 	return "other"
 }
@@ -534,6 +571,65 @@ func (c Candidate) check(ctx context.Context, client *http.Client, limiter *prov
 
 	case "database_url":
 		return verifyDatabaseReachable(ctx, c.Value)
+
+	case "auth0_client_secret":
+		// The client-credentials exchange at the tenant's own /oauth/token.
+		// Auth0 answers invalid_client for a bad pair and unauthorized_client
+		// for a real pair whose client lacks the grant — the second still
+		// proves the secret is live. The domain is bundle-derived context, so
+		// it is pinned to *.auth0.com before anything is dialed.
+		domain := strings.TrimSpace(c.Context["auth0_domain"])
+		clientID := strings.TrimSpace(c.Context["auth0_client_id"])
+		if domain == "" || clientID == "" {
+			return false, "context missing: auth0_domain/auth0_client_id"
+		}
+		if !auth0DomainAllowed(domain) {
+			return false, "auth0_domain is not an auth0.com tenant"
+		}
+		form := url.Values{}
+		form.Set("grant_type", "client_credentials")
+		form.Set("client_id", clientID)
+		form.Set("client_secret", c.Value)
+		req, err = http.NewRequestWithContext(ctx, http.MethodPost,
+			strings.TrimSuffix(domain, "/")+"/oauth/token", strings.NewReader(form.Encode()))
+		if err != nil {
+			return false, "build error"
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if code, body, err = doProbe(client, req); err != nil {
+			return false, "network error"
+		}
+		if code == http.StatusOK {
+			return true, "token issued"
+		}
+		switch jsonPath(body, "error") {
+		case "invalid_client":
+			return false, probeNote(code)
+		case "unauthorized_client":
+			return true, "credentials accepted; grant not enabled"
+		}
+		return false, "inconclusive (" + probeNote(code) + ")"
+
+	case "dockerhub_access_token":
+		// POST /v2/users/login with the PAT as the basic-auth password mints
+		// a JWT — the documented validation path. The username is not
+		// encoded in the token, so the context facet must supply it.
+		username := strings.TrimSpace(c.Context["dockerhub_username"])
+		if username == "" {
+			return false, "context missing: dockerhub_username"
+		}
+		req, err = http.NewRequestWithContext(ctx, http.MethodPost, dockerHubLoginURL, nil)
+		if err != nil {
+			return false, "build error"
+		}
+		req.SetBasicAuth(username, c.Value)
+		if code, body, err = doProbe(client, req); err != nil {
+			return false, "network error"
+		}
+		if code == http.StatusOK && jsonPath(body, "token") != "" {
+			return true, "login token issued"
+		}
+		return false, "inconclusive (" + probeNote(code) + ")"
 	}
 	return false, "unsupported type"
 }
