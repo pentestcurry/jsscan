@@ -33,7 +33,20 @@ if [ "${JSSCAN_SNAPSHOT:-0}" = "1" ] && [ -f ./data/scans.db ] && command -v sql
     rm -f "${SNAP}" "${SNAP}.sha256"
   fi
 fi
-go build -o /tmp/jsscan-serve ./cmd/serve
+# JSSCAN_GO=1 starts the Go server instead of the Rust one. The Rust release
+# binary is not rebuilt here: after Rust changes run
+# `cargo build --release -p jsscan-server`, or this starts the previous build.
+RUST_BIN="./target/release/jsscan-server"
+USE_GO=0
+if [ "${JSSCAN_GO:-0}" = "1" ]; then
+  USE_GO=1
+elif [ ! -x "$RUST_BIN" ]; then
+  echo "WARN: $RUST_BIN is missing — starting the Go server (build: cargo build --release -p jsscan-server)" >&2
+  USE_GO=1
+fi
+if [ "$USE_GO" = "1" ]; then
+  go build -o /tmp/jsscan-serve ./cmd/serve
+fi
 if [ ! -x ./bin/netprobe ]; then
   echo "WARN: ./bin/netprobe is missing — the Network VAPT tool will refuse to run (build: bash scripts/build-netprobe.sh)" >&2
 fi
@@ -50,5 +63,11 @@ chmod 700 "$DATA_DIR" 2>/dev/null || true
 # no terminal is attached. --pi-auto-policy re-acks the operator-owned policy
 # file whenever it appears or changes; remove that flag to keep /jsscan-policy
 # as the manual gate-open moment.
-exec /tmp/jsscan-serve --addr 127.0.0.1:8080 --data "$DATA_DIR" \
+# The two servers take the store differently: Go takes the directory (--data),
+# Rust takes the database file as its positional argument.
+if [ "$USE_GO" = "1" ]; then
+  exec /tmp/jsscan-serve --addr 127.0.0.1:8080 --data "$DATA_DIR" \
+    --pi-autostart --pi-auto-policy
+fi
+exec "$RUST_BIN" "$DATA_DIR/scans.db" --addr 127.0.0.1:8080 \
   --pi-autostart --pi-auto-policy
