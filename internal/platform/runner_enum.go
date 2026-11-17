@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"fmt"
 	"jsscan/internal/enum"
 	"jsscan/internal/secrets"
 	"strings"
@@ -86,7 +87,18 @@ func isSubdomainInput(domain string) bool {
 // was for — the names themselves are sorted, so the first one is not the
 // apex and cannot stand in for it.
 func (r *Runner) persistEnum(id, scanDomain string, enumRes *enum.Result) error {
-	names := toNameRows(enumRes.Names)
+	// Names a flood family produced are evidence of the source's noise, not
+	// hosts: they stay out of the store, and the count is the warning.
+	var skipped int
+	storedNames := make([]enum.Name, 0, len(enumRes.Names))
+	for _, n := range enumRes.Names {
+		if n.LowConfidence {
+			skipped++
+			continue
+		}
+		storedNames = append(storedNames, n)
+	}
+	names := toNameRows(storedNames)
 	domain := ""
 	if len(enumRes.Names) > 0 {
 		domain = strings.TrimSpace(strings.ToLower(enumRes.Names[0].Name))
@@ -108,6 +120,9 @@ func (r *Runner) persistEnum(id, scanDomain string, enumRes *enum.Result) error 
 	drops := r.detectEnumSourceDrops(scanDomain, id, enumRes)
 	summary.SourceDrops = drops
 	warnings := append([]string{}, enumRes.Warnings...)
+	if skipped > 0 {
+		warnings = append(warnings, fmt.Sprintf("enum: skipped %d low-confidence names (single-source, high drop-rate family)", skipped))
+	}
 	_ = r.Store.SetWarnings(id, warnings)
 	if err := r.Store.SaveEnum(id, summary, names); err != nil {
 		return err

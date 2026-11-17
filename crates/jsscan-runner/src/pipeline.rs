@@ -21,11 +21,11 @@ pub(crate) fn run_pipeline<F, P>(
     hub: Option<&hub::Hub>,
     resolve: &(dyn Fn(&str) -> Vec<String> + Send + Sync),
     cancel: Arc<AtomicBool>,
-    mut fetch: F,
+    fetch: F,
     post: P,
 ) -> anyhow_like::Result<ScanReport>
 where
-    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched> + Send,
+    F: Fn(&str, &[(String, String)]) -> std::io::Result<Fetched> + Send + Sync,
     P: Fn(&str, &str, &[(String, String)], &[u8]) -> std::io::Result<Fetched>
         + Send
         + Sync
@@ -261,6 +261,10 @@ where
         // authoritative NXDOMAIN drops a candidate; a timeout or an empty answer keeps
         // it. `unlimited` lifts the pass, as in Go.
         let mut filter_report = jsscan_enum::fabricate::FilterReport::default();
+        // Names a flood family produced stay seeds — the live stage still probes
+        // them — but they are not stored. Go flags them LowConfidence in
+        // Discover and skips them in persistEnum; this set is the same flag.
+        let mut low_confidence: BTreeSet<String> = BTreeSet::new();
         if !name_sources.is_empty() && !unlimited {
             let names: Vec<jsscan_enum::resolve::Name> = name_sources
                 .iter()
@@ -307,20 +311,35 @@ where
                     existing.push(warning);
                     let _ = store.set_warnings(scan_id, Some(&existing));
                 }
+                low_confidence = jsscan_enum::fabricate::low_confidence_names(&kept, &report);
             }
             filter_report = report;
         }
 
         if !name_sources.is_empty() {
-            let rows: Vec<(String, Vec<String>)> = name_sources
-                .iter()
-                .map(|(name, sources)| {
-                    (
-                        name.clone(),
-                        sources.iter().cloned().collect::<Vec<String>>(),
-                    )
-                })
-                .collect();
+            let mut skipped_low = 0usize;
+            let mut rows: Vec<(String, Vec<String>)> = Vec::with_capacity(name_sources.len());
+            for (name, sources) in &name_sources {
+                if low_confidence.contains(name) {
+                    skipped_low += 1;
+                    continue;
+                }
+                rows.push((
+                    name.clone(),
+                    sources.iter().cloned().collect::<Vec<String>>(),
+                ));
+            }
+            if skipped_low > 0 {
+                let warning = format!(
+                    "enum: skipped {skipped_low} low-confidence names (single-source, high drop-rate family)"
+                );
+                eprintln!("{warning}");
+                let mut existing = store.warnings(scan_id).unwrap_or_default();
+                if !existing.contains(&warning) {
+                    existing.push(warning);
+                    let _ = store.set_warnings(scan_id, Some(&existing));
+                }
+            }
             match jsscan_store::merge_names(store, scan_id, &rows) {
                 Ok(count) => eprintln!("enumeration: stored {count} name(s)"),
                 Err(error) => eprintln!("enumerated names not stored: {error}"),
@@ -479,6 +498,21 @@ where
     let mut finding_rows = 0usize;
     let mut probe_requests = 0usize;
     let mut source_names = 0usize;
+    // Source-map original identifiers, loaded once so a secret whose minified
+    // variable name carries no signal can still be labelled — the same set
+    // Go's EnrichSecretRowWithNames consults. Like Go, the set is fixed at
+    // crawl start: names this crawl discovers are stored as they arrive and
+    // label secrets on the next run.
+    let source_names_set: std::collections::HashSet<String> =
+        jsscan_store::load_source_names(store, scan_id)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|row| {
+                row.get("name")
+                    .and_then(|name| name.as_str())
+                    .map(str::to_string)
+            })
+            .collect();
     // Header findings are per host; the map is shared across the crawl.
     let mut signal_seen: std::collections::HashMap<String, ()> = std::collections::HashMap::new();
     // Root responses feed the config-probe fingerprint; the crawl discards bodies, so
@@ -509,7 +543,7 @@ where
     let mut chunk_urls: Vec<String> = Vec::new();
     // Cross-host scripts discovery drops; the opt-in pass fetches a bounded set after
     // the crawl has drained.
-    let external_candidates: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+    let external_candidates: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     // JavaScript that names or answers like a GraphQL endpoint. The probe runs after
     // the crawl, and only when the scan opted into active confirmation.
     let graphql_urls: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
@@ -517,7 +551,7 @@ where
     // harness measures a fetch in isolation; only the crawl knows about the pages that
     // are slow because of their size, their host, or their timeout.
     let timing = std::env::var("JSSCAN_TIMING").is_ok();
-    let samples: std::cell::RefCell<Vec<Sample>> = std::cell::RefCell::new(Vec::new());
+    let samples: std::sync::Mutex<Vec<Sample>> = std::sync::Mutex::new(Vec::new());
     let crawl_identity = Arc::clone(&identity);
     let outcome = jsscan_crawl::engine::run_with(
         &mut frontier,
@@ -531,10 +565,11 @@ where
                 .max(1),
         ),
         &cancel,
-        &mut {
+        options.workers,
+        {
             // The identity is read per request: a token refresh may replace the bearer
             // mid-crawl, and the next page must carry the new one.
-            let mut timed = timed_fetch(&mut fetch, timing, &samples);
+            let timed = timed_fetch(&fetch, timing, &samples);
             let identity = Arc::clone(&crawl_identity);
             move |url: &str| {
                 let headers = identity
@@ -547,7 +582,9 @@ where
         |url, fetched| {
             let rules = rules_for(&rules_by_host, url);
             for candidate in jsscan_crawl::external::candidates(url, fetched) {
-                external_candidates.borrow_mut().push(candidate);
+                if let Ok(mut candidates) = external_candidates.lock() {
+                    candidates.push(candidate);
+                }
             }
             jsscan_crawl::discover(url, fetched, rules, 0)
         },
@@ -559,11 +596,11 @@ where
             root_fingerprints.observe(url, fetched);
             urls += store_url(store, scan_id, url, fetched);
             if jsscan_crawl::wasm::is_wasm_body(&fetched.body) {
-                let wasm = wasm_stage::scan(store, scan_id, url, &fetched.body);
+                let wasm = wasm_stage::scan(store, scan_id, url, &fetched.body, &source_names_set);
                 secrets += wasm.secrets;
                 route_rows += wasm.routes;
             } else {
-                secrets += scan_and_store(store, scan_id, url, &fetched.body);
+                secrets += scan_and_store(store, scan_id, url, &fetched.body, &source_names_set);
             }
             // Passive: no extra request is issued, so this runs for every response.
             finding_rows += crate::signals_stage::store_signals(
@@ -644,7 +681,9 @@ where
     );
 
     if timing {
-        report_timing(&samples.borrow());
+        if let Ok(samples) = samples.lock() {
+            report_timing(&samples);
+        }
     }
 
     // Evidence: what the target says about itself. Specs are probed after the crawl,
@@ -729,7 +768,13 @@ where
             if let Some(content) = payload.content(index) {
                 // Embedded: no request needed, and the finding cites the original.
                 let original = jsscan_crawl::original_source_url(map_url, name);
-                secrets += scan_and_store(store, scan_id, &original, content.as_bytes());
+                secrets += scan_and_store(
+                    store,
+                    scan_id,
+                    &original,
+                    content.as_bytes(),
+                    &source_names_set,
+                );
                 route_rows +=
                     crate::routes::store_routes(store, scan_id, &original, content, &scope_hosts);
                 param_rows += crate::params::store_params(store, scan_id, &original, content);
@@ -762,7 +807,8 @@ where
                 continue;
             };
             if source.status == 200 {
-                secrets += scan_and_store(store, scan_id, &reachable, &source.body);
+                secrets +=
+                    scan_and_store(store, scan_id, &reachable, &source.body, &source_names_set);
                 let text = String::from_utf8_lossy(&source.body).to_string();
                 route_rows +=
                     crate::routes::store_routes(store, scan_id, &reachable, &text, &scope_hosts);
@@ -904,7 +950,10 @@ where
     // not followed further — a recorded divergence from Go, which enqueues them into the
     // crawl itself.
     let chunk_requests = if !cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        let fetched_chunks = chunk_stage::run(store, scan_id, &chunk_urls, |url| fetch(url, &[]));
+        let fetched_chunks =
+            chunk_stage::run(store, scan_id, &chunk_urls, &source_names_set, |url| {
+                fetch(url, &[])
+            });
         urls += fetched_chunks.urls;
         secrets += fetched_chunks.secrets;
         finding_rows += fetched_chunks.findings;
@@ -927,7 +976,7 @@ where
                 Err(error) => Err(error.to_string()),
             }
         };
-        let run = archive_stage::run(store, scan_id, &options.domain, &mut get);
+        let run = archive_stage::run(store, scan_id, &options.domain, &source_names_set, &mut get);
         urls += run.urls;
         secrets += run.secrets;
         finding_rows += run.findings;
@@ -956,9 +1005,14 @@ where
                 }
             }
         }
-        let probed = config_stage::run(store, scan_id, &probe_hosts, &root_fingerprints, |url| {
-            fetch(url, &[])
-        });
+        let probed = config_stage::run(
+            store,
+            scan_id,
+            &probe_hosts,
+            &root_fingerprints,
+            &source_names_set,
+            |url| fetch(url, &[]),
+        );
         urls += probed.urls;
         secrets += probed.secrets;
         finding_rows += probed.findings;
@@ -1012,8 +1066,12 @@ where
         .flatten()
         .map(|scan| scan.options)
         .unwrap_or_default();
+    let external_seen = external_candidates
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
     let external_targets = jsscan_crawl::external::select(
-        &external_candidates.borrow(),
+        &external_seen,
         &external_options.allowed_external_hosts,
         external_options.unlimited,
     );
@@ -1031,7 +1089,7 @@ where
                 continue;
             }
             urls += store_url_as(store, scan_id, url, &page, "external-script", "js");
-            secrets += scan_and_store(store, scan_id, url, &page.body);
+            secrets += scan_and_store(store, scan_id, url, &page.body, &source_names_set);
             let body = String::from_utf8_lossy(&page.body);
             route_rows += crate::routes::store_routes(store, scan_id, url, &body, &scope_hosts);
             param_rows += crate::params::store_params(store, scan_id, url, &body);

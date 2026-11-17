@@ -179,3 +179,29 @@ func TestHasNumericLabel(t *testing.T) {
 		}
 	}
 }
+
+// TestMarkLowConfidenceFlagsSingleSourceFloodSurvivor covers the corroboration
+// half of the flood fix: a name one source reported inside a family whose drop
+// rate proves fabrication is flagged, not deleted — corroborated names and
+// names outside a flood family are untouched.
+func TestMarkLowConfidenceFlagsSingleSourceFloodSurvivor(t *testing.T) {
+	names := []Name{
+		{Name: "9.9.ops.software.nokia.com", Sources: []string{"anubis"}},
+		{Name: "10.10.ops.software.nokia.com", Sources: []string{"anubis"}},
+		{Name: "real.ops.software.nokia.com", Sources: []string{"anubis", "crtsh"}},
+		{Name: "api-v2.upstox.com", Sources: []string{"findomain"}},
+	}
+	report := FilterReport{Families: []FamilyReport{
+		{Template: "#.ops.software.nokia.com", Size: 20, Dropped: 19},
+	}}
+	markLowConfidence(names, report)
+	if !names[0].LowConfidence || !names[1].LowConfidence {
+		t.Errorf("single-source flood survivors not flagged: %+v", names[:2])
+	}
+	if names[2].LowConfidence {
+		t.Error("a corroborated name must not be flagged")
+	}
+	if names[3].LowConfidence {
+		t.Error("a name outside the flood family must not be flagged")
+	}
+}

@@ -231,6 +231,27 @@ func FilterUnresolvable(ctx context.Context, names []Name, r Resolver, opt Filte
 	return kept, report
 }
 
+// markLowConfidence flags surviving names that a flood family produced: a name
+// exactly one source reported, inside a family whose drop rate proves the
+// source was generating names rather than finding them. Nothing is removed —
+// the flag is evidence the store acts on.
+func markLowConfidence(names []Name, report FilterReport) {
+	rates := make(map[string]float64, len(report.Families))
+	for _, f := range report.Families {
+		if f.Size > 0 {
+			rates[f.Template] = float64(f.Dropped) / float64(f.Size)
+		}
+	}
+	for i := range names {
+		if len(names[i].Sources) != 1 {
+			continue
+		}
+		if rate, ok := rates[FamilyKey(names[i].Name)]; ok && rate > 0.9 {
+			names[i].LowConfidence = true
+		}
+	}
+}
+
 // isAuthoritativeAbsent reports whether the resolver said the name does not
 // exist, as opposed to failing for some other reason.
 func isAuthoritativeAbsent(err error) bool {

@@ -168,6 +168,34 @@ pub fn filter_unresolvable(
     (kept, report)
 }
 
+/// The names a flood family produced: exactly one source reported them inside a
+/// family whose drop rate proves the source was generating names rather than
+/// finding them. Nothing is removed — the flag is evidence the store acts on,
+/// matching Go's `markLowConfidence`.
+pub fn low_confidence_names(names: &[Name], report: &FilterReport) -> BTreeSet<String> {
+    let rates: BTreeMap<String, f64> = report
+        .families
+        .iter()
+        .filter(|family| family.size > 0)
+        .map(|family| {
+            (
+                family.template.clone(),
+                family.dropped as f64 / family.size as f64,
+            )
+        })
+        .collect();
+    names
+        .iter()
+        .filter(|name| name.sources.len() == 1)
+        .filter(|name| {
+            rates
+                .get(&family_key(&name.name))
+                .is_some_and(|rate| *rate > 0.9)
+        })
+        .map(|name| name.name.clone())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,5 +319,41 @@ mod tests {
         assert_eq!(report.families[0].size, 3);
         assert_eq!(report.families[0].dropped, 3);
         assert_eq!(report.families[0].sources, vec!["ct".to_string()]);
+    }
+
+    #[test]
+    fn low_confidence_flags_single_source_flood_survivors() {
+        let names = vec![
+            Name {
+                name: "9.9.ops.software.nokia.com".to_string(),
+                sources: vec!["anubis".to_string()],
+            },
+            Name {
+                name: "10.10.ops.software.nokia.com".to_string(),
+                sources: vec!["anubis".to_string()],
+            },
+            Name {
+                name: "real.ops.software.nokia.com".to_string(),
+                sources: vec!["anubis".to_string(), "crtsh".to_string()],
+            },
+            Name {
+                name: "api-v2.upstox.com".to_string(),
+                sources: vec!["findomain".to_string()],
+            },
+        ];
+        let report = FilterReport {
+            families: vec![FamilyReport {
+                template: "#.ops.software.nokia.com".to_string(),
+                size: 20,
+                dropped: 19,
+                sources: vec!["anubis".to_string()],
+            }],
+            ..FilterReport::default()
+        };
+        let flagged = low_confidence_names(&names, &report);
+        assert!(flagged.contains("9.9.ops.software.nokia.com"));
+        assert!(flagged.contains("10.10.ops.software.nokia.com"));
+        assert!(!flagged.contains("real.ops.software.nokia.com"));
+        assert!(!flagged.contains("api-v2.upstox.com"));
     }
 }

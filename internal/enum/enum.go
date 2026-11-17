@@ -118,6 +118,11 @@ type Result struct {
 type Name struct {
 	Name    string   `json:"name"`
 	Sources []string `json:"sources"`
+	// LowConfidence marks a surviving name a flood family produced: exactly one
+	// source reported it inside a family whose drop rate proves the source was
+	// generating names rather than finding them. The name is kept — the flag is
+	// evidence for the store, which skips it, not a deletion here.
+	LowConfidence bool `json:"low_confidence,omitempty"`
 }
 
 // Counts states what was dropped, so the unique figure can be read in context.
@@ -309,6 +314,7 @@ func DiscoverWithProgressOpts(ctx context.Context, domain string, sources []Sour
 		if dropped.Dropped > 0 || dropped.Unverified > 0 {
 			res.Names = kept
 			res.Dropped = dropped
+			markLowConfidence(res.Names, dropped)
 			res.Warnings = append(res.Warnings, droppedWarning(dropped))
 		}
 	}
