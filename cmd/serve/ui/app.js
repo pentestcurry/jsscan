@@ -6178,9 +6178,11 @@
     app.innerHTML = `<section class="panel"><h2>Auth diff</h2><div class="muted">Loading…</div></section>`;
     let domain = "";
     let rows = [];
+    let hasSecondary = false;
     try {
       const d = await api(`/api/scans/${id}`);
       domain = d.domain;
+      hasSecondary = !!(d.options && d.options.secondary_auth);
     } catch (err) { domain = ""; }
     try {
       rows = await api(`/api/scans/${id}/authdiff`);
@@ -6195,6 +6197,7 @@
     // read; the rows are already in memory and nothing about them is mutable here.
     state.authDiffRows = rows;
     state.authDiffDomain = domain;
+    state.authDiffSecondaryAuth = hasSecondary;
     paintAuthDiff(id);
   }
 
@@ -6214,6 +6217,7 @@
     // roles are compared against each other.
     const secondID = rows.find((r) => r.second_id)?.second_id || "unauthenticated";
     const twoRoles = secondID === "secondary_auth";
+    const hasSecondary = state.authDiffSecondaryAuth === true;
     const shown = filter === "confirmed_idor" ? rows.filter((r) => r.verdict === "confirmed_idor")
       : filter === "potential_bac" ? rows.filter((r) => r.verdict === "potential_bac") : rows;
     app.innerHTML = `
@@ -6228,6 +6232,7 @@
             <br>Compared: the scan's auth config against <strong>${twoRoles ? "the secondary (low-priv) identity" : "an unauthenticated client"}</strong>.${twoRoles ? " Two real roles answering identically is the IDOR case." : " Add a secondary identity to turn this into a role-versus-role IDOR test."}`
             : `No differential replay has run. Turn <strong>Auth diff: on</strong> on the URI page and start a crawl — verified routes are then replayed with the scan's auth config and ${twoRoles ? "the secondary identity" : "an unauthenticated client"}.`}
         </div>
+        ${flagged > 0 && !hasSecondary ? `<p class="warn" style="border-left:3px solid var(--warn);padding:.4rem .7rem;background:var(--warn-soft);border-radius:var(--r-md)">Potential BAC rows were found but no second identity was supplied. The replay compared against an anonymous client — this finds missing auth checks, not one user reaching another's data. Supply a Secondary Auth credential to run the two-real-roles check.</p>` : ""}
         ${rows.length ? `
         <div class="filters" id="authdiff-filters">
           <button type="button" data-adf="all" class="${filter === "all" ? "active" : ""}">All <span class="badge count">${rows.length}</span></button>
