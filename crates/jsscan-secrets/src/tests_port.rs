@@ -1449,6 +1449,18 @@ fn bench_body(context: &str, secret: &str) -> String {
                 "basicauth" => format!(r#"headers = {{ Authorization: "Basic {secret}" }}"#),
                 "monday" => format!(r#"mondayToken: "{secret}";"#),
                 "autodesksecret" => format!(r#"autodeskSecret: "{secret}";"#),
+                // Wave 9: Bitrise has no published token shape, so the keyword
+                // is the only thing that names it; Auth0 needs its tenant word
+                // near the client_secret label; the Firebase web key needs
+                // firebase context on the same line, on either side of the
+                // AIza value.
+                "bitrise" => format!(r#"bitriseToken: "{secret}";"#),
+                "auth0" => format!(
+                    r#"auth0Config={{domain:"t.auth0.com",clientId:"0123456789abcdef0123456789abcdef",client_secret:"{secret}"}};"#
+                ),
+                "firebase" => format!(
+                    r#"firebaseConfig={{apiKey:"{secret}",authDomain:"demo.firebaseapp.com"}};"#
+                ),
                 name => format!(r#"{name}: "{secret}";"#),
             }
         }
@@ -1906,5 +1918,2887 @@ fn test_no_exemption_names_an_unknown_type() {
                 "{name} names {type_name:?}, which no detector declares"
             );
         }
+    }
+}
+
+/// The Firebase web key probes Firestore's document list for the project its
+/// context names: 200 is live, 403 PERMISSION_DENIED is inconclusive (the key
+/// works, the database is locked), 400 API_KEY_INVALID is a decisive rejection.
+#[test]
+fn test_firebase_web_api_key_firestore_probe() {
+    use crate::verify::{run_check, verifier_for, Context, ProbeRequest, ProbeResponse, Transport};
+
+    struct Fake<F>
+    where
+        F: FnMut(&ProbeRequest) -> Option<ProbeResponse>,
+    {
+        respond: F,
+        requests: Vec<ProbeRequest>,
+    }
+
+    impl<F> Transport for Fake<F>
+    where
+        F: FnMut(&ProbeRequest) -> Option<ProbeResponse>,
+    {
+        fn send(&mut self, request: &ProbeRequest) -> Option<ProbeResponse> {
+            self.requests.push(request.clone());
+            (self.respond)(request)
+        }
+    }
+
+    let check = verifier_for("firebase_web_api_key").expect("firebase verifier");
+    let mut context = Context::new();
+    context.insert("firebase_project".to_string(), "acme".to_string());
+
+    let mut live = Fake {
+        respond: |_| {
+            Some(ProbeResponse {
+                status: 200,
+                body: br#"{"documents":[]}"#.to_vec(),
+            })
+        },
+        requests: Vec::new(),
+    };
+    let (verified, _) = run_check(check, "good-key", &context, &mut live);
+    assert!(verified, "a 200 from Firestore is live");
+    assert_eq!(
+        live.requests[0].url,
+        "https://firestore.googleapis.com/v1/projects/acme/databases/(default)/documents?key=good-key"
+    );
+
+    let mut locked = Fake {
+        respond: |_| {
+            Some(ProbeResponse {
+                status: 403,
+                body: br#"{"error":{"code":403,"message":"PERMISSION_DENIED"}}"#.to_vec(),
+            })
+        },
+        requests: Vec::new(),
+    };
+    let (verified, detail) = run_check(check, "locked-key", &context, &mut locked);
+    assert!(!verified);
+    assert!(
+        detail.contains("inconclusive"),
+        "PERMISSION_DENIED must stay inconclusive, got {detail}"
+    );
+
+    let mut dead = Fake {
+        respond: |_| {
+            Some(ProbeResponse {
+                status: 400,
+                body: br#"{"error":{"code":400,"message":"API_KEY_INVALID"}}"#.to_vec(),
+            })
+        },
+        requests: Vec::new(),
+    };
+    let (verified, detail) = run_check(check, "dead-key", &context, &mut dead);
+    assert!(!verified);
+    assert!(
+        !detail.contains("inconclusive"),
+        "API_KEY_INVALID is a decisive rejection, got {detail}"
+    );
+
+    let mut missing = Fake {
+        respond: |_| {
+            Some(ProbeResponse {
+                status: 200,
+                body: Vec::new(),
+            })
+        },
+        requests: Vec::new(),
+    };
+    let (verified, detail) = run_check(check, "noctx", &Context::new(), &mut missing);
+    assert!(!verified);
+    assert!(detail.contains("context missing"), "got {detail}");
+    assert!(
+        missing.requests.is_empty(),
+        "a missing context still probed"
+    );
+}
+
+// ── verify_* suite ports ──────────────────────────────────────────────────────
+// Go's per-provider verify tests drive httptest servers; here the same cases run
+// against a scripted Transport, which is the seam `verify_all` was built around.
+
+mod verify_port {
+    use crate::verify::{
+        table, verifier_for, verify_all, Candidate, Dialer, Endpoint, ProbeRequest, ProbeResponse,
+        Transport, Verdict,
+    };
+    use std::collections::HashMap;
+
+    pub struct VFake<F>
+    where
+        F: FnMut(&ProbeRequest) -> Option<ProbeResponse>,
+    {
+        pub respond: F,
+        pub requests: Vec<ProbeRequest>,
+    }
+
+    impl<F> VFake<F>
+    where
+        F: FnMut(&ProbeRequest) -> Option<ProbeResponse>,
+    {
+        pub fn new(respond: F) -> Self {
+            Self {
+                respond,
+                requests: Vec::new(),
+            }
+        }
+    }
+
+    impl<F> Transport for VFake<F>
+    where
+        F: FnMut(&ProbeRequest) -> Option<ProbeResponse>,
+    {
+        fn send(&mut self, request: &ProbeRequest) -> Option<ProbeResponse> {
+            self.requests.push(request.clone());
+            (self.respond)(request)
+        }
+    }
+
+    pub struct NoDial;
+
+    impl Dialer for NoDial {
+        fn connect(&mut self, _host: &str, _port: &str) -> bool {
+            false
+        }
+    }
+
+    pub fn vfake<F>(respond: F) -> VFake<F>
+    where
+        F: FnMut(&ProbeRequest) -> Option<ProbeResponse>,
+    {
+        VFake::new(respond)
+    }
+
+    pub fn ok(status: u16) -> Option<ProbeResponse> {
+        Some(ProbeResponse {
+            status,
+            body: Vec::new(),
+        })
+    }
+
+    pub fn body(status: u16, text: &str) -> Option<ProbeResponse> {
+        Some(ProbeResponse {
+            status,
+            body: text.as_bytes().to_vec(),
+        })
+    }
+
+    pub fn cand(ty: &str, value: &str) -> Candidate {
+        Candidate {
+            type_name: ty.to_string(),
+            value: value.to_string(),
+            ..Candidate::default()
+        }
+    }
+
+    pub fn verdicts(
+        cands: &[Candidate],
+        fake: &mut VFake<impl FnMut(&ProbeRequest) -> Option<ProbeResponse>>,
+    ) -> Vec<Verdict> {
+        verify_all(cands, fake, &mut NoDial)
+    }
+
+    pub fn header<'a>(request: &'a ProbeRequest, name: &str) -> &'a str {
+        request
+            .headers
+            .iter()
+            .find(|(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn by_value(out: &[Verdict]) -> HashMap<String, Verdict> {
+        out.iter()
+            .map(|verdict| (verdict.value.clone(), verdict.clone()))
+            .collect()
+    }
+
+    // verify_table_test.go
+
+    #[test]
+    fn test_verifier_table_is_well_formed() {
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for chk in table() {
+            assert!(!chk.types.is_empty(), "a check has no types");
+            assert!(
+                !matches!(chk.endpoint, Endpoint::Fixed("")),
+                "a check has no URL builder"
+            );
+            assert!(
+                chk.method.is_empty() || chk.method == "GET" || chk.method == "HEAD",
+                "check method {} is not read-only",
+                chk.method
+            );
+            for ty in chk.types {
+                assert!(crate::verify::is_verifiable(ty), "{ty} not verifiable");
+                assert!(seen.insert(*ty), "{ty} in more than one check");
+            }
+        }
+        // Every verifiable type must be dispatched: the table owns the plain
+        // shapes and check()'s match owns the rest — an index miss would report
+        // the type as unverified forever. Like Go, this scans the source.
+        let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/verify.rs"))
+            .expect("verify.rs readable");
+        let start = source.find("pub fn check(").expect("check() dispatch");
+        let body = &source[start..];
+        let body = body
+            .find("\npub fn ")
+            .map(|end| &body[..end])
+            .unwrap_or(body);
+        let mut dispatched: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let arm_re = regex::Regex::new(r#"(?m)^\s+(?:"[a-z0-9_]+"(?:\s*\|\s*"[a-z0-9_]+")*\s*=>)"#)
+            .expect("arm regex");
+        let name_re = regex::Regex::new(r#""([a-z0-9_]+)""#).expect("name regex");
+        for arm in arm_re.find_iter(body) {
+            for name in name_re.captures_iter(arm.as_str()) {
+                dispatched.insert(name[1].to_string());
+            }
+        }
+        for chk in table() {
+            for ty in chk.types {
+                dispatched.insert((*ty).to_string());
+            }
+        }
+        for ty in crate::verify::VERIFIABLE {
+            assert!(
+                dispatched.contains(ty),
+                "verifiable type {ty} is dispatched nowhere"
+            );
+        }
+        for ty in [
+            "github_token",
+            "gitlab_routable_pat",
+            "openrouter_api_key",
+            "airtable_personal_access_token",
+        ] {
+            assert!(verifier_for(ty).is_some(), "{ty} missing from index");
+        }
+    }
+}
+
+mod verify_table_port {
+    use super::verify_port::*;
+    use crate::verify::{run_check, Candidate, Check, Context, Endpoint, ProbeRequest};
+
+    fn probe_check() -> Check {
+        let mut check = Check::new(&["test_key"], Endpoint::Fixed("http://probe.test/"));
+        check.auth_header = "Authorization";
+        check.auth_prefix = "Bearer ";
+        check
+    }
+
+    // TestTableRunnerSendsTheCredentialAndMapsStatus
+    #[test]
+    fn test_table_runner_sends_the_credential_and_maps_status() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            if header(request, "authorization") == "Bearer live-key" {
+                ok(200)
+            } else {
+                ok(401)
+            }
+        });
+        let check = probe_check();
+        let (verified, detail) = run_check(&check, "live-key", &Context::new(), &mut fake);
+        assert!(verified, "live key: {detail}");
+        assert!(!detail.is_empty());
+        assert_eq!(
+            header(&fake.requests[0], "authorization"),
+            "Bearer live-key"
+        );
+
+        let (verified, detail) = run_check(&check, "dead-key", &Context::new(), &mut fake);
+        assert!(!verified, "dead key verified: {detail}");
+        assert!(!detail.is_empty());
+    }
+
+    // TestTableSuccessSetAndQueryParam
+    #[test]
+    fn test_table_success_set_and_query_param() {
+        let mut forbidden = vfake(|_: &ProbeRequest| ok(403));
+        let mut check = Check::new(&["notion_like"], Endpoint::Fixed("http://probe.test/"));
+        check.success = &[200, 403];
+        let (verified, detail) = run_check(&check, "live-key", &Context::new(), &mut forbidden);
+        assert!(verified, "403 with Success{{200,403}}: {detail}");
+        assert!(!detail.is_empty());
+
+        let mut query = vfake(|request: &ProbeRequest| {
+            if request.url.contains("access_key=query-key") {
+                ok(200)
+            } else {
+                ok(401)
+            }
+        });
+        let mut check = Check::new(&["query_like"], Endpoint::Fixed("http://probe.test/"));
+        check.query_param = "access_key";
+        let (verified, detail) = run_check(&check, "query-key", &Context::new(), &mut query);
+        assert!(verified, "query-param check: {detail}");
+        assert!(!detail.is_empty());
+        assert!(query.requests[0].url.contains("access_key=query-key"));
+
+        let mut basic = vfake(|request: &ProbeRequest| {
+            let auth = header(request, "authorization");
+            // api:basic-key in base64 is "YXBpOmJhc2ljLWtleQ=="
+            if auth == "Basic YXBpOmJhc2ljLWtleQ==" {
+                ok(200)
+            } else {
+                ok(401)
+            }
+        });
+        let mut check = Check::new(&["basic_like"], Endpoint::Fixed("http://probe.test/"));
+        check.basic_user = "api";
+        let (verified, detail) = run_check(&check, "basic-key", &Context::new(), &mut basic);
+        assert!(verified, "basic-auth check: {detail}");
+        assert!(!detail.is_empty());
+    }
+
+    // TestTableContextFacet
+    #[test]
+    fn test_table_context_facet() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            if request.url.ends_with("/APP1234567/keys") {
+                ok(200)
+            } else {
+                ok(404)
+            }
+        });
+        let mut check = Check::new(&["ctx_like"], Endpoint::Fixed("http://probe.test/"));
+        check.require_context = &["app_id"];
+        check.context_headers = &[("X-App-Id", "app_id")];
+        check.auth_header = "X-API-Key";
+        check.endpoint = Endpoint::FromContext(|context: &Context| {
+            format!(
+                "http://probe.test/{}/keys",
+                context.get("app_id").cloned().unwrap_or_default()
+            )
+        });
+        let (verified, detail) = run_check(&check, "secret", &Context::new(), &mut fake);
+        assert!(!verified);
+        assert_eq!(detail, "context missing: app_id");
+        assert_eq!(
+            fake.requests.len(),
+            0,
+            "a missing context still issued a request"
+        );
+
+        let mut context = Context::new();
+        context.insert("app_id".to_string(), "APP1234567".to_string());
+        let (verified, detail) = run_check(&check, "secret", &context, &mut fake);
+        assert!(verified, "present context: {detail}");
+        assert!(!detail.is_empty());
+        let request = &fake.requests[0];
+        assert_eq!(header(request, "x-app-id"), "APP1234567");
+        assert_eq!(header(request, "x-api-key"), "secret");
+        assert_eq!(fake.requests.len(), 1);
+    }
+
+    // TestVerifyAlgoliaWithContext
+    #[test]
+    fn test_verify_algolia_with_context() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            if header(request, "x-algolia-api-key") == "admin-key"
+                && header(request, "x-algolia-application-id") == "APP1234567"
+            {
+                ok(200)
+            } else {
+                ok(401)
+            }
+        });
+        let mut context = Context::new();
+        context.insert("app_id".to_string(), "APP1234567".to_string());
+        let cands = vec![
+            Candidate {
+                type_name: "algolia_admin_key".to_string(),
+                value: "admin-key".to_string(),
+                context: context.clone(),
+                ..Candidate::default()
+            },
+            cand("algolia_admin_key", "no-context"),
+        ];
+        let out = verdicts(&cands, &mut fake);
+        assert_eq!(out.len(), 2);
+        let by_value = by_value(&out);
+        assert!(
+            by_value["admin-key"].verified,
+            "{:?}",
+            by_value["admin-key"]
+        );
+        let missing = &by_value["no-context"];
+        assert!(!missing.verified);
+        assert_eq!(missing.detail, "context missing: app_id");
+        assert_eq!(fake.requests.len(), 1, "the no-context row must not probe");
+    }
+
+    // TestVerifyUsesTheTableForAMigratedProvider
+    #[test]
+    fn test_verify_uses_the_table_for_a_migrated_provider() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            if header(request, "authorization") == "Bearer live-openrouter" {
+                ok(200)
+            } else {
+                ok(401)
+            }
+        });
+        let cands = vec![cand("openrouter_api_key", "live-openrouter")];
+        let out = verdicts(&cands, &mut fake);
+        assert_eq!(out.len(), 1);
+        assert!(
+            out[0].verified,
+            "table-migrated provider did not verify: {:?}",
+            out[0]
+        );
+    }
+}
+
+mod verify_ctx_port {
+    use super::verify_port::*;
+    use super::{has_type as has_hit, has_value, scan};
+    use crate::verify::{verifier_for, Candidate, Context, ProbeRequest};
+
+    // verify_firebase_test.go
+    #[test]
+    fn test_firebase_database_url_detection_and_shape() {
+        let found = scan("const u = 'https://acme-default-rtdb.firebaseio.com';");
+        assert!(
+            has_hit(&found, "firebase_database_url"),
+            "not detected: {found:?}"
+        );
+        assert!(has_value(
+            &found,
+            "https://acme-default-rtdb.firebaseio.com"
+        ));
+
+        let crafted = scan("const u = 'https://acme.firebaseio.com.evil.test';");
+        assert!(
+            !has_hit(&crafted, "firebase_database_url"),
+            "crafted host detected"
+        );
+
+        let check = verifier_for("firebase_database_url").expect("missing verifier row");
+        assert!(check.failure_body_unpinned, "row = {check:?}");
+        assert!(!check.doc_url.is_empty());
+
+        // The endpoint builder appends the shallow read; the fake transport sees it.
+        let mut fake = vfake(|_: &ProbeRequest| ok(200));
+        let (verified, _) = crate::verify::run_check(
+            check,
+            "https://acme-default-rtdb.firebaseio.com",
+            &Context::new(),
+            &mut fake,
+        );
+        assert!(verified);
+        assert_eq!(
+            fake.requests[0].url,
+            "https://acme-default-rtdb.firebaseio.com/.json?shallow=true"
+        );
+
+        let mut fake = vfake(|_: &ProbeRequest| ok(200));
+        let (verified, detail) = crate::verify::run_check(
+            check,
+            "https://acme.firebaseio.com.evil.test",
+            &Context::new(),
+            &mut fake,
+        );
+        assert!(!verified);
+        assert_eq!(detail, "no endpoint");
+        assert!(fake.requests.is_empty(), "a crafted host still probed");
+    }
+
+    // verify_grafana_test.go
+    #[test]
+    fn test_grafana_detector() {
+        let body = r#"grafanaToken: "glsa_Qw3rTy9Pz2Lm5Nv8Qw3rTy9Pz2Lm5Nv8";"#;
+        let found = scan(body);
+        assert!(
+            has_hit(&found, "grafana_service_account_token"),
+            "no grafana token for {body}"
+        );
+        let found = scan("glsa_short");
+        assert!(
+            !has_hit(&found, "grafana_service_account_token"),
+            "a short glsa_ value was reported"
+        );
+    }
+
+    #[test]
+    fn test_verify_grafana_token() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            if !request.url.ends_with("/api/user") {
+                return ok(404);
+            }
+            match header(request, "authorization") {
+                "Bearer good-key" => ok(200),
+                "Bearer weird-key" => body(401, "{}"),
+                _ => body(401, r#"{"message":"Unauthorized"}"#),
+            }
+        });
+        let mut ctx = Context::new();
+        ctx.insert(
+            "grafana_host".to_string(),
+            "https://grafana.test".to_string(),
+        );
+        let shared = ctx.clone();
+        let cands = vec![
+            Candidate {
+                type_name: "grafana_service_account_token".to_string(),
+                value: "good-key".to_string(),
+                context: shared.clone(),
+                ..Candidate::default()
+            },
+            Candidate {
+                type_name: "grafana_service_account_token".to_string(),
+                value: "bad-key".to_string(),
+                context: shared.clone(),
+                ..Candidate::default()
+            },
+            Candidate {
+                type_name: "grafana_service_account_token".to_string(),
+                value: "weird-key".to_string(),
+                context: shared,
+                ..Candidate::default()
+            },
+            cand("grafana_service_account_token", "no-context"),
+        ];
+        let out = verdicts(&cands, &mut fake);
+        let by_value = by_value(&out);
+        assert!(by_value["good-key"].verified, "{:?}", by_value["good-key"]);
+        let bad = &by_value["bad-key"];
+        assert!(
+            !bad.verified && bad.detail == "rejected by provider",
+            "decisive 401 = {bad:?}"
+        );
+        let weird = &by_value["weird-key"];
+        assert!(
+            !weird.verified && weird.detail.contains("inconclusive"),
+            "unexpected 401 body = {weird:?}"
+        );
+        let none = &by_value["no-context"];
+        assert!(
+            !none.verified && none.detail == "context missing: grafana_host",
+            "no-context = {none:?}"
+        );
+        assert_eq!(fake.requests.len(), 3, "the no-context row must not probe");
+    }
+
+    // verify_netlify_test.go
+    #[test]
+    fn test_netlify_detector() {
+        let value = "abcdefghij".repeat(4); // 40 lowercase
+        let body = format!(r#"netlify: "{value}";"#);
+        let found = scan(&body);
+        assert!(
+            has_hit(&found, "netlify_access_token"),
+            "no netlify token for {body}"
+        );
+        let found = scan(r#"netlify: "short";"#);
+        assert!(
+            !has_hit(&found, "netlify_access_token"),
+            "a short value was reported"
+        );
+    }
+
+    #[test]
+    fn test_verify_netlify_token() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            if header(request, "authorization") == "Bearer good"
+                && request.url.ends_with("/api/v1/user")
+            {
+                ok(200)
+            } else {
+                ok(401)
+            }
+        });
+        let cands = vec![
+            cand("netlify_access_token", "good"),
+            cand("netlify_access_token", "bad"),
+        ];
+        let out = verdicts(&cands, &mut fake);
+        let by_value = by_value(&out);
+        assert!(by_value["good"].verified, "{:?}", by_value["good"]);
+        let bad = &by_value["bad"];
+        assert!(
+            !bad.verified && bad.detail.contains("unpinned"),
+            "Netlify 401 = {bad:?}, want inconclusive (failure body unpinned)"
+        );
+    }
+
+    // verify_okta_test.go
+    #[test]
+    fn test_okta_detector() {
+        let value = format!("00{}", "Qw3rQy9Pz2".repeat(4));
+        let body = format!(r#"okta: "{value}";"#);
+        let found = scan(&body);
+        assert!(
+            has_hit(&found, "okta_api_token"),
+            "no okta token for {body}"
+        );
+        // The 00 prefix is part of the shape; a 42-character value without it is not.
+        let body = format!(r#"okta: "11{}";"#, "Qw3rQy9Pz2".repeat(4));
+        let found = scan(&body);
+        assert!(
+            !has_hit(&found, "okta_api_token"),
+            "a value without the 00 prefix was reported"
+        );
+    }
+
+    #[test]
+    fn test_verify_okta_token() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            if header(request, "authorization") == "SSWS good"
+                && request.url.ends_with("/api/v1/users/me")
+            {
+                return ok(200);
+            }
+            match header(request, "authorization") {
+                "SSWS weird" => body(401, "{}"),
+                _ => body(
+                    401,
+                    r#"{"errorCode":"E0000011","errorSummary":"Invalid Token provided"}"#,
+                ),
+            }
+        });
+        let mut ctx = Context::new();
+        ctx.insert("okta_domain".to_string(), "https://okta.test".to_string());
+        let shared = ctx.clone();
+        let cands = vec![
+            Candidate {
+                type_name: "okta_api_token".to_string(),
+                value: "good".to_string(),
+                context: shared.clone(),
+                ..Candidate::default()
+            },
+            Candidate {
+                type_name: "okta_api_token".to_string(),
+                value: "bad".to_string(),
+                context: shared.clone(),
+                ..Candidate::default()
+            },
+            Candidate {
+                type_name: "okta_api_token".to_string(),
+                value: "weird".to_string(),
+                context: shared,
+                ..Candidate::default()
+            },
+            cand("okta_api_token", "no-context"),
+        ];
+        let out = verdicts(&cands, &mut fake);
+        let by_value = by_value(&out);
+        assert!(by_value["good"].verified, "{:?}", by_value["good"]);
+        let bad = &by_value["bad"];
+        assert!(
+            !bad.verified && bad.detail == "rejected by provider",
+            "E0000011 401 = {bad:?}, want rejected"
+        );
+        let weird = &by_value["weird"];
+        assert!(
+            !weird.verified && weird.detail.contains("inconclusive"),
+            "unexpected 401 body = {weird:?}"
+        );
+        let none = &by_value["no-context"];
+        assert!(
+            !none.verified && none.detail == "context missing: okta_domain",
+            "no-context = {none:?}"
+        );
+    }
+}
+
+mod verify_fixtures_port {
+    use super::verify_port::*;
+    use crate::verify::{run_check, Check, Context, ProbeRequest};
+    use std::collections::HashMap;
+
+    fn rows_by_type() -> HashMap<&'static str, &'static Check> {
+        let mut rows = HashMap::new();
+        for chk in crate::verify::table() {
+            for ty in chk.types {
+                rows.insert(*ty, chk);
+            }
+        }
+        rows
+    }
+
+    fn context_for(check: &Check) -> Context {
+        let mut context = Context::new();
+        for key in check.require_context {
+            let value = match *key {
+                // Firebase validates the project id shape; the rest take any host.
+                "firebase_project" => "abc",
+                "okta_domain" | "grafana_host" | "posthog_host" => "https://x",
+                _ => "x",
+            };
+            context.insert(key.to_string(), value.to_string());
+        }
+        context
+    }
+
+    // TestFailureFixturesArePinned
+    #[test]
+    fn test_failure_fixtures_are_pinned() {
+        let rows = rows_by_type();
+        let fixtures: HashMap<&str, &str> =
+            crate::verify::FAILURE_FIXTURES.iter().cloned().collect();
+        for (ty, chk) in &rows {
+            if chk.failure_body.is_empty() && !chk.failure_body_empty {
+                let unpinned = crate::verify::UNPINNED_FAILURE_BODIES
+                    .iter()
+                    .any(|(name, _)| name == ty);
+                if unpinned && !chk.failure_body_unpinned {
+                    panic!("{ty} is listed unpinned but does not set failure_body_unpinned");
+                }
+                continue;
+            }
+            let Some(fixture) = fixtures.get(ty).copied() else {
+                panic!("{ty} has a failure shape but no captured fixture");
+            };
+            if !chk.failure_body.is_empty() && !fixture.contains(chk.failure_body) {
+                panic!(
+                    "{ty} fixture {fixture:?} does not contain its marker {:?}",
+                    chk.failure_body
+                );
+            }
+            if chk.failure_body_empty && !fixture.is_empty() {
+                panic!("{ty} is an empty-body row but its fixture is {fixture:?}");
+            }
+            let unpinned_doc = crate::verify::UNPINNED_DOC_URLS
+                .iter()
+                .any(|(name, _)| name == ty);
+            if chk.doc_url.is_empty() && !unpinned_doc {
+                panic!("{ty} has a failure fixture but neither a doc_url nor an unpinned reason");
+            }
+        }
+        for ty in fixtures.keys() {
+            match rows.get(ty) {
+                Some(chk) if !chk.failure_body.is_empty() || chk.failure_body_empty => {}
+                _ => panic!("orphan fixture for {ty}: no Check row uses it"),
+            }
+        }
+        for (ty, _) in crate::verify::UNPINNED_FAILURE_BODIES {
+            let Some(chk) = rows.get(ty) else {
+                panic!("unpinned entry for unknown type {ty}");
+            };
+            if !chk.failure_body.is_empty() {
+                panic!(
+                    "{ty} is listed unpinned but carries failure_body {:?}",
+                    chk.failure_body
+                );
+            }
+            if !chk.failure_body_unpinned {
+                panic!("{ty} is listed unpinned but does not set the flag");
+            }
+        }
+        for (ty, _) in crate::verify::UNPINNED_DOC_URLS {
+            let Some(chk) = rows.get(ty) else {
+                panic!("unpinned-doc entry for unknown type {ty}");
+            };
+            if !chk.doc_url.is_empty() {
+                panic!(
+                    "{ty} is listed unpinned-doc but carries doc_url {:?}",
+                    chk.doc_url
+                );
+            }
+        }
+    }
+
+    // TestFailureFixturesDriveTheRunner
+    #[test]
+    fn test_failure_fixtures_drive_the_runner() {
+        let rows = rows_by_type();
+        for (ty, fixture) in crate::verify::FAILURE_FIXTURES {
+            let chk = rows[ty];
+            let context = context_for(chk);
+            let fixture = fixture.to_string();
+            let mut fake = vfake(move |_: &ProbeRequest| body(401, &fixture));
+            let (ok, detail) = run_check(chk, "key", &context, &mut fake);
+            assert!(
+                !ok && detail == "rejected by provider",
+                "{ty} fixture verdict = {ok}/{detail}, want rejected"
+            );
+        }
+
+        // A 401 with no recognized body is not a rejection.
+        let chk = rows["circleci_token"];
+        let mut fake = vfake(|_: &ProbeRequest| body(401, "{}"));
+        let (ok, detail) = run_check(chk, "key", &Context::new(), &mut fake);
+        assert!(
+            !ok && detail.contains("inconclusive"),
+            "empty 401 = {ok}/{detail}, want inconclusive"
+        );
+
+        // An unpinned row never claims rejected.
+        let chk = rows["posthog_api_key"];
+        let mut context = Context::new();
+        context.insert("posthog_host".to_string(), "https://x".to_string());
+        let mut fake = vfake(|_: &ProbeRequest| body(401, "{}"));
+        let (ok, detail) = run_check(chk, "key", &context, &mut fake);
+        assert!(
+            !ok && detail.contains("unpinned"),
+            "unpinned PostHog 401 = {ok}/{detail}, want inconclusive"
+        );
+    }
+
+    // verify_fixtures_test.go — npm empty-body pin
+    #[test]
+    fn test_verify_npm_empty_body() {
+        let mut fake = vfake(
+            |request: &ProbeRequest| match header(request, "authorization") {
+                "Bearer good" => ok(200),
+                "Bearer weird" => body(401, "{}"),
+                _ => ok(401),
+            },
+        );
+        let cands = vec![
+            cand("npm_token", "good"),
+            cand("npm_token", "bad"),
+            cand("npm_token", "weird"),
+        ];
+        let out = verdicts(&cands, &mut fake);
+        let by_value = by_value(&out);
+        assert!(by_value["good"].verified, "{:?}", by_value["good"]);
+        let bad = &by_value["bad"];
+        assert!(
+            !bad.verified && bad.detail == "rejected by provider",
+            "empty-body 401 = {bad:?}, want rejected"
+        );
+        let weird = &by_value["weird"];
+        assert!(
+            !weird.verified && weird.detail.contains("inconclusive"),
+            "non-empty 401 = {weird:?}, want inconclusive"
+        );
+    }
+
+    // verify_fixtures_test.go — Contentful AccessTokenInvalid marker
+    #[test]
+    fn test_verify_contentful_marker() {
+        let mut fake = vfake(
+            |request: &ProbeRequest| match header(request, "authorization") {
+                "Bearer good" => ok(200),
+                "Bearer weird" => body(401, r#"{"message":"nope"}"#),
+                _ => body(
+                    401,
+                    r#"{"message":"An access token is required.","sys":{"id":"AccessTokenInvalid"}}"#,
+                ),
+            },
+        );
+        let cands = vec![
+            cand("contentful_personal_access_token", "good"),
+            cand("contentful_personal_access_token", "bad"),
+            cand("contentful_personal_access_token", "weird"),
+        ];
+        let out = verdicts(&cands, &mut fake);
+        let by_value = by_value(&out);
+        assert!(by_value["good"].verified, "{:?}", by_value["good"]);
+        let bad = &by_value["bad"];
+        assert!(
+            !bad.verified && bad.detail == "rejected by provider",
+            "AccessTokenInvalid 401 = {bad:?}, want rejected"
+        );
+        let weird = &by_value["weird"];
+        assert!(
+            !weird.verified && weird.detail.contains("inconclusive"),
+            "unexpected 401 = {weird:?}, want inconclusive"
+        );
+    }
+}
+
+mod verify_wave9_port {
+    use super::verify_port::*;
+    use crate::verify::{Candidate, Context, ProbeRequest};
+    use base64::Engine;
+
+    fn ctx(pairs: &[(&str, &str)]) -> Context {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    // verify_wave9_test.go
+    #[test]
+    fn test_verify_buildkite_token() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            if !request.url.ends_with("/v2/user") {
+                return ok(404);
+            }
+            match header(request, "authorization") {
+                "Bearer good" => body(200, r#"{"id":"u1"}"#),
+                _ => body(401, r#"{"message":"unauthorized"}"#),
+            }
+        });
+        let cands = vec![
+            cand("buildkite_api_token", "good"),
+            cand("buildkite_api_token", "bad"),
+        ];
+        let out = verdicts(&cands, &mut fake);
+        let by_value = by_value(&out);
+        assert!(by_value["good"].verified, "{:?}", by_value["good"]);
+        let bad = &by_value["bad"];
+        assert!(
+            !bad.verified && bad.detail.contains("inconclusive"),
+            "unpinned 401 = {bad:?}, want inconclusive"
+        );
+    }
+
+    #[test]
+    fn test_verify_bitrise_token() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            if !request.url.ends_with("/v0.1/me") {
+                return ok(404);
+            }
+            match header(request, "authorization") {
+                // Bitrise documents a bare Authorization value — no Bearer prefix.
+                "good" => body(200, r#"{"slug":"u"}"#),
+                "Bearer good" => {
+                    panic!("Bitrise check sent a Bearer prefix the provider does not use")
+                }
+                _ => ok(401),
+            }
+        });
+        let cands = vec![
+            cand("bitrise_personal_access_token", "good"),
+            cand("bitrise_personal_access_token", "bad"),
+        ];
+        let out = verdicts(&cands, &mut fake);
+        let by_value = by_value(&out);
+        assert!(by_value["good"].verified, "{:?}", by_value["good"]);
+        let bad = &by_value["bad"];
+        assert!(
+            !bad.verified && bad.detail.contains("inconclusive"),
+            "unpinned 401 = {bad:?}, want inconclusive"
+        );
+    }
+
+    #[test]
+    fn test_verify_firebase_web_api_key() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            let key = request.url.split("key=").nth(1).unwrap_or("").to_string();
+            match key.as_str() {
+                "good" => body(200, r#"{"documents":[]}"#),
+                "locked" => body(
+                    403,
+                    r#"{"error":{"code":403,"message":"PERMISSION_DENIED"}}"#,
+                ),
+                _ => body(
+                    400,
+                    r#"{"error":{"code":400,"message":"API_KEY_INVALID","status":"INVALID_ARGUMENT"}}"#,
+                ),
+            }
+        });
+        let context = ctx(&[("firebase_project", "acme")]);
+        let cands = vec![
+            Candidate {
+                type_name: "firebase_web_api_key".to_string(),
+                value: "good".to_string(),
+                context: context.clone(),
+                ..Candidate::default()
+            },
+            Candidate {
+                type_name: "firebase_web_api_key".to_string(),
+                value: "bad".to_string(),
+                context: context.clone(),
+                ..Candidate::default()
+            },
+            Candidate {
+                type_name: "firebase_web_api_key".to_string(),
+                value: "locked".to_string(),
+                context: context.clone(),
+                ..Candidate::default()
+            },
+            Candidate {
+                type_name: "firebase_web_api_key".to_string(),
+                value: "noctx".to_string(),
+                context: Context::new(),
+                ..Candidate::default()
+            },
+        ];
+        let out = verdicts(&cands, &mut fake);
+        assert!(fake.requests.iter().all(|r| r
+            .url
+            .contains("/v1/projects/acme/databases/(default)/documents")));
+        let by_value = by_value(&out);
+        assert!(by_value["good"].verified, "{:?}", by_value["good"]);
+        let bad = &by_value["bad"];
+        assert!(
+            !bad.verified && !bad.detail.is_empty() && !bad.detail.contains("inconclusive"),
+            "API_KEY_INVALID 400 = {bad:?}, want decisive rejection"
+        );
+        let locked = &by_value["locked"];
+        assert!(
+            !locked.verified && locked.detail.contains("inconclusive"),
+            "locked database = {locked:?}, want inconclusive"
+        );
+        let noctx = &by_value["noctx"];
+        assert!(
+            !noctx.verified && noctx.detail.contains("context missing"),
+            "missing context = {noctx:?}"
+        );
+    }
+
+    #[test]
+    fn test_verify_auth0_client_secret() {
+        let mut saw_form = String::new();
+        let mut fake = vfake(|request: &ProbeRequest| {
+            assert!(
+                request.url.ends_with("/oauth/token"),
+                "unexpected url {}",
+                request.url
+            );
+            assert_eq!(
+                request.method, "POST",
+                "Auth0 check used {}, want POST",
+                request.method
+            );
+            saw_form = String::from_utf8_lossy(&request.body).to_string();
+            if saw_form.contains("client_secret=good") {
+                body(200, r#"{"access_token":"t","token_type":"Bearer"}"#)
+            } else if saw_form.contains("client_secret=no-grant") {
+                body(
+                    403,
+                    r#"{"error":"unauthorized_client","error_description":"Grant type not allowed"}"#,
+                )
+            } else {
+                body(401, r#"{"error":"invalid_client"}"#)
+            }
+        });
+        let context = ctx(&[
+            ("auth0_domain", "https://tenant.auth0.com"),
+            ("auth0_client_id", "0123456789abcdef0123456789abcdef"),
+        ]);
+        let cands = vec![
+            Candidate {
+                type_name: "auth0_client_secret".to_string(),
+                value: "good".to_string(),
+                context: context.clone(),
+                ..Candidate::default()
+            },
+            Candidate {
+                type_name: "auth0_client_secret".to_string(),
+                value: "bad".to_string(),
+                context: context.clone(),
+                ..Candidate::default()
+            },
+            Candidate {
+                type_name: "auth0_client_secret".to_string(),
+                value: "no-grant".to_string(),
+                context: context.clone(),
+                ..Candidate::default()
+            },
+            Candidate {
+                type_name: "auth0_client_secret".to_string(),
+                value: "orphan".to_string(),
+                context: Context::new(),
+                ..Candidate::default()
+            },
+        ];
+        let out = verdicts(&cands, &mut fake);
+        let by_value = by_value(&out);
+        assert!(by_value["good"].verified, "{:?}", by_value["good"]);
+        let bad = &by_value["bad"];
+        assert!(
+            !bad.verified && bad.detail == "rejected by provider",
+            "invalid_client = {bad:?}, want rejected"
+        );
+        let no_grant = &by_value["no-grant"];
+        assert!(
+            no_grant.verified && no_grant.detail.contains("grant"),
+            "unauthorized_client = {no_grant:?}, want verified-no-grant"
+        );
+        let orphan = &by_value["orphan"];
+        assert!(
+            !orphan.verified && orphan.detail.contains("context missing"),
+            "missing context = {orphan:?}, want context-missing verdict"
+        );
+        assert!(
+            saw_form.contains("grant_type=client_credentials"),
+            "token request form = {saw_form:?}"
+        );
+        assert!(
+            saw_form.contains("client_id=0123456789abcdef0123456789abcdef"),
+            "token request form = {saw_form:?}"
+        );
+    }
+
+    // TestVerifyAuth0DomainPinned — the production pin, exercised through verify_all.
+    #[test]
+    fn test_verify_auth0_domain_pinned() {
+        let mut fake = vfake(|_: &ProbeRequest| ok(200));
+        let context = ctx(&[
+            ("auth0_domain", "https://evil.example.com"),
+            ("auth0_client_id", "0123456789abcdef0123456789abcdef"),
+        ]);
+        let cands = vec![Candidate {
+            type_name: "auth0_client_secret".to_string(),
+            value: "whateversecretvalue1234567890abcdef".to_string(),
+            context,
+            ..Candidate::default()
+        }];
+        let out = verdicts(&cands, &mut fake);
+        assert_eq!(out.len(), 1);
+        assert!(!out[0].verified);
+        assert!(
+            out[0].detail.contains("not an auth0.com"),
+            "off-tenant domain verdict = {:?}",
+            out[0]
+        );
+        assert!(fake.requests.is_empty(), "an off-tenant domain was dialed");
+    }
+
+    #[test]
+    fn test_verify_dockerhub_access_token() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            assert!(
+                request.url.ends_with("/v2/users/login"),
+                "unexpected url {}",
+                request.url
+            );
+            assert_eq!(
+                request.method, "POST",
+                "Docker check used {}, want POST",
+                request.method
+            );
+            let auth = header(request, "authorization");
+            let encoded = auth.strip_prefix("Basic ").unwrap_or("");
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+                .unwrap_or_default();
+            let (user, pass) = decoded.split_once(':').unwrap_or(("", ""));
+            assert_eq!(user, "octocat", "basic auth user");
+            if pass == "good" {
+                body(200, r#"{"token":"jwt"}"#)
+            } else {
+                // Docker's failure body is not pinned: inconclusive, never "dead".
+                ok(401)
+            }
+        });
+        let context = ctx(&[("dockerhub_username", "octocat")]);
+        let cands = vec![
+            Candidate {
+                type_name: "dockerhub_access_token".to_string(),
+                value: "good".to_string(),
+                context: context.clone(),
+                ..Candidate::default()
+            },
+            Candidate {
+                type_name: "dockerhub_access_token".to_string(),
+                value: "bad".to_string(),
+                context: context.clone(),
+                ..Candidate::default()
+            },
+            Candidate {
+                type_name: "dockerhub_access_token".to_string(),
+                value: "orphan".to_string(),
+                context: Context::new(),
+                ..Candidate::default()
+            },
+        ];
+        let out = verdicts(&cands, &mut fake);
+        let by_value = by_value(&out);
+        assert!(by_value["good"].verified, "{:?}", by_value["good"]);
+        let bad = &by_value["bad"];
+        assert!(
+            !bad.verified && bad.detail.contains("inconclusive"),
+            "unpinned 401 = {bad:?}, want inconclusive"
+        );
+        let orphan = &by_value["orphan"];
+        assert!(
+            !orphan.verified && orphan.detail.contains("context missing"),
+            "missing username = {orphan:?}, want context-missing verdict"
+        );
+    }
+}
+
+mod verify_core_port {
+    use super::verify_port::*;
+    use crate::verify::{is_verifiable, verify_all, Dialer, ProbeRequest};
+    use base64::Engine;
+
+    // verify_test.go
+
+    // Unsupported and empty types are filtered before any network happens.
+    #[test]
+    fn test_verify_filters_unsupported_and_dedupes() {
+        let mut fake = vfake(|_: &ProbeRequest| ok(200));
+        let cands = vec![
+            cand("slack_token", "xoxb-dup"),
+            cand("slack_token", "xoxb-dup"),
+            cand("publishable_key", "pk-live-nope"),
+            cand("github_token", ""),
+        ];
+        let out = verify_all(&cands, &mut fake, &mut NoDial);
+        assert_eq!(out.len(), 1, "expected one deduped candidate: {out:?}");
+        assert_eq!(out[0].value, "xoxb-dup");
+        assert!(
+            !is_verifiable("stripe_publishable_key"),
+            "public-by-design keys must never be actively probed"
+        );
+    }
+
+    // GitHub check: bearer accepted or rejected.
+    #[test]
+    fn test_verify_github() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            if header(request, "authorization") == "Bearer good-token" {
+                ok(200)
+            } else {
+                ok(401)
+            }
+        });
+        let cands = vec![
+            cand("github_token", "good-token"),
+            cand("github_token", "bad-token"),
+        ];
+        let out = verdicts(&cands, &mut fake);
+        assert_eq!(out.len(), 2, "unexpected verdict count: {out:?}");
+        let by_value = by_value(&out);
+        assert!(
+            by_value["good-token"].verified,
+            "good token should verify: {:?}",
+            by_value["good-token"]
+        );
+        let bad = &by_value["bad-token"];
+        assert!(!bad.verified, "401 token should not verify: {bad:?}");
+        assert!(
+            !bad.detail.is_empty(),
+            "rejected verdict should carry a note"
+        );
+        assert_eq!(fake.requests.len(), 2, "each value must probe once");
+    }
+
+    // TestProviderLimiterSpaces — Go spaces same-provider probes; the Rust seam has
+    // no limiter (the transport owns pacing), so this pins that verify_all itself
+    // does not serialize or delay.
+    #[test]
+    fn test_provider_limiter_spaces() {
+        let mut fake = vfake(|_: &ProbeRequest| ok(200));
+        let cands = vec![
+            cand("github_token", "a"),
+            cand("github_token", "b"),
+            cand("github_token", "c"),
+        ];
+        let start = std::time::Instant::now();
+        let out = verify_all(&cands, &mut fake, &mut NoDial);
+        assert_eq!(out.len(), 3);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "verify_all must not pace"
+        );
+    }
+
+    // Twilio: basic-auth with the key as username against Accounts/{SID}.json.
+    #[test]
+    fn test_verify_twilio_live_key() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            let auth = header(request, "authorization");
+            let encoded = auth.strip_prefix("Basic ").unwrap_or("");
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+                .unwrap_or_default();
+            let (user, pass) = decoded.split_once(':').unwrap_or(("", "x"));
+            if user == "SKlive" && pass.is_empty() && request.url.ends_with("/SKlive.json") {
+                ok(200)
+            } else {
+                ok(401)
+            }
+        });
+        let cands = vec![cand("twilio_api_key", "SKlive")];
+        let out = verdicts(&cands, &mut fake);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].verified, "live twilio key should verify: {:?}", out);
+    }
+
+    // OpenAI: GET /v1/models with the Bearer token.
+    #[test]
+    fn test_verify_openai_live_key() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            if header(request, "authorization") == "Bearer sk-good" {
+                ok(200)
+            } else {
+                ok(401)
+            }
+        });
+        let cands = vec![
+            cand("openai_api_key", "sk-good"),
+            cand("openai_api_key", "sk-bad"),
+        ];
+        let out = verdicts(&cands, &mut fake);
+        let by_value = by_value(&out);
+        assert!(
+            by_value["sk-good"].verified,
+            "good openai key should verify: {out:?}"
+        );
+        assert!(
+            !by_value["sk-bad"].verified,
+            "rejected openai key must not verify: {out:?}"
+        );
+    }
+
+    struct AlwaysDial;
+    impl Dialer for AlwaysDial {
+        fn connect(&mut self, _host: &str, _port: &str) -> bool {
+            true
+        }
+    }
+    struct NeverDial;
+    impl Dialer for NeverDial {
+        fn connect(&mut self, _host: &str, _port: &str) -> bool {
+            false
+        }
+    }
+
+    // database_url verifies by TCP connect only; the dialer is the seam.
+    #[test]
+    fn test_verify_database_url_reachable() {
+        let mut dialer = AlwaysDial;
+        let cands = vec![cand(
+            "database_url",
+            "postgres://user:pass@db.example.com:5432/app",
+        )];
+        let out = verify_all(&cands, &mut vfake(|_: &ProbeRequest| ok(500)), &mut dialer);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].verified, "reachable database should verify: {out:?}");
+
+        let mut dialer = NeverDial;
+        let out = verify_all(&cands, &mut vfake(|_: &ProbeRequest| ok(500)), &mut dialer);
+        assert_eq!(out.len(), 1);
+        assert!(
+            !out[0].verified,
+            "unreachable database must not verify: {out:?}"
+        );
+    }
+
+    // The Tier-1 providers without a safe read-only probe stay out of the active verifier.
+    #[test]
+    fn test_verifiable_types_exclude_unprobeable_types() {
+        for ty in [
+            "google_oauth_client_secret", // needs the paired client_id and a POST exchange
+            "slack_app_token",            // Socket Mode only
+            "razorpay_key_secret",        // needs the paired key_id
+        ] {
+            assert!(!is_verifiable(ty), "{ty} must not be probed");
+        }
+    }
+
+    // Telegram: GET /bot<token>/getMe; 200 with ok:true = live.
+    #[test]
+    fn test_verify_telegram_bot_token() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            if request.url.contains("/bot1234567890:AAgood/getMe") {
+                body(200, r#"{"ok":true,"result":{"username":"smokebot"}}"#)
+            } else {
+                ok(401)
+            }
+        });
+        let cands = vec![
+            cand("telegram_bot_token", "1234567890:AAgood"),
+            cand("telegram_bot_token", "1234567890:AAbad"),
+        ];
+        let out = verdicts(&cands, &mut fake);
+        let by_value = by_value(&out);
+        assert!(
+            by_value["1234567890:AAgood"].verified,
+            "live telegram bot should verify: {out:?}"
+        );
+        assert!(
+            !by_value["1234567890:AAbad"].verified,
+            "rejected telegram bot must not verify: {out:?}"
+        );
+    }
+
+    // Discord: the webhook URL itself is the probe target; only GET is issued, and a
+    // host outside the allowlist is refused before any request.
+    #[test]
+    fn test_verify_discord_webhook() {
+        let good = "https://discord.com/api/webhooks/123456789012345678/AAgood";
+        let mut fake = vfake(|request: &ProbeRequest| {
+            assert_eq!(request.method, "GET");
+            if request.url == good {
+                body(200, r#"{"id":"123456789012345678","name":"hook"}"#)
+            } else {
+                ok(401)
+            }
+        });
+        let bad = "https://discord.com/api/webhooks/123456789012345678/AAbad";
+        let foreign = "https://evil.example.com/api/webhooks/123456789012345678/AAgood";
+        let cands = vec![
+            cand("discord_webhook_url", good),
+            cand("discord_webhook_url", bad),
+            cand("discord_webhook_url", foreign),
+        ];
+        let out = verdicts(&cands, &mut fake);
+        let by_value = by_value(&out);
+        assert!(
+            by_value[good].verified,
+            "live webhook should verify: {out:?}"
+        );
+        assert!(
+            !by_value[bad].verified,
+            "rejected webhook must not verify: {out:?}"
+        );
+        let foreign_v = &by_value[foreign];
+        assert!(
+            !foreign_v.verified && foreign_v.detail == "host not allowed",
+            "foreign host must be refused without a request: {foreign_v:?}"
+        );
+        assert_eq!(
+            fake.requests.len(),
+            2,
+            "the foreign host must not be dialed"
+        );
+    }
+
+    // Mapbox: GET /tokens/v2?access_token=... ; 200 = live.
+    #[test]
+    fn test_verify_mapbox_secret_token() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            if request.url.contains("access_token=sk.good") {
+                body(200, "[]")
+            } else {
+                ok(401)
+            }
+        });
+        let cands = vec![
+            cand("mapbox_secret_token", "sk.good"),
+            cand("mapbox_secret_token", "sk.bad"),
+        ];
+        let out = verdicts(&cands, &mut fake);
+        let by_value = by_value(&out);
+        assert!(
+            by_value["sk.good"].verified,
+            "live mapbox token should verify: {out:?}"
+        );
+        assert!(
+            !by_value["sk.bad"].verified,
+            "rejected mapbox token must not verify: {out:?}"
+        );
+    }
+
+    // Supabase: the project host is derived from the token's ref claim.
+    #[test]
+    fn test_verify_supabase_service_role_jwt() {
+        let b64url =
+            |raw: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw.as_bytes());
+        let payload = b64url(r#"{"role":"service_role","ref":"abcdefghijklmnopqrst"}"#);
+        let no_ref = b64url(r#"{"role":"service_role"}"#);
+        let good = format!("eyJhbGciOiJIUzI1NiJ9.{payload}.sigsigsig");
+        let orphan = format!("eyJhbGciOiJIUzI1NiJ9.{no_ref}.sigsigsig");
+
+        let good_key = good.clone();
+        let mut fake = vfake(move |request: &ProbeRequest| {
+            if header(request, "apikey") == good_key {
+                body(200, "{}")
+            } else {
+                ok(401)
+            }
+        });
+        let cands = vec![
+            cand("supabase_service_role_jwt", &good),
+            cand("supabase_service_role_jwt", &orphan),
+        ];
+        let out = verdicts(&cands, &mut fake);
+        let by_value = by_value(&out);
+        assert!(
+            by_value[&good].verified,
+            "accepted supabase key should verify: {out:?}"
+        );
+        let orphan_v = &by_value[&orphan];
+        assert!(
+            !orphan_v.verified && orphan_v.detail == "no project ref in token",
+            "token without ref must be reported, not probed: {orphan_v:?}"
+        );
+        assert_eq!(fake.requests.len(), 1, "the orphan must not be probed");
+        assert!(fake.requests[0]
+            .url
+            .contains("abcdefghijklmnopqrst.supabase.co"));
+    }
+
+    // The bearer/api-key endpoints share one shape: provider URL, one auth header,
+    // 200 = live.
+    #[test]
+    fn test_verify_tier1_header_endpoints() {
+        let cases: [(&str, &str, &str); 4] = [
+            ("huggingface", "huggingface_token", "Bearer live-value"),
+            ("sentry", "sentry_auth_token", "Bearer live-value"),
+            ("brevo", "brevo_api_key", "live-value"),
+            ("resend", "resend_token", "Bearer live-value"),
+        ];
+        for (name, ty, expected) in cases {
+            let mut fake = vfake(move |request: &ProbeRequest| {
+                let auth = if name == "brevo" {
+                    header(request, "api-key").to_string()
+                } else {
+                    header(request, "authorization").to_string()
+                };
+                if auth == expected {
+                    body(200, "{}")
+                } else {
+                    ok(401)
+                }
+            });
+            let cands = vec![cand(ty, "live-value"), cand(ty, "dead-value")];
+            let out = verdicts(&cands, &mut fake);
+            let by_value = by_value(&out);
+            assert!(
+                by_value["live-value"].verified,
+                "live {name} key should verify: {out:?}"
+            );
+            assert!(
+                !by_value["dead-value"].verified,
+                "rejected {name} key must not verify: {out:?}"
+            );
+        }
+    }
+}
+
+mod verify_e1_ai_port {
+    use super::verify_port::*;
+    use super::{has_type, scan};
+    use crate::verify::{is_verifiable, Candidate, ProbeRequest};
+
+    fn rep(n: usize, s: &str) -> String {
+        s.repeat(n)
+    }
+
+    // verify_e1_test.go
+    #[test]
+    fn test_e1_detector_matches() {
+        let a = rep(58, "a");
+        let admin = format!("sk-admin-{a}T3BlbkFJ{a}");
+        let svc = format!("sk-svcacct-{a}T3BlbkFJ{a}");
+        let anthropic_body = format!("sk-ant-api03-{}AA", &"aB3xK9".repeat(16)[..93]);
+        let cases: Vec<(&str, String)> = vec![
+            (
+                "deepseek_api_key",
+                r#"deepseek: "Qw3rTy9Pz2Lm5Nv8Qw3rTy9Pz2Lm5Nv8";"#.to_string(),
+            ),
+            (
+                "cohere_api_key",
+                format!(r#"cohere: "{}";"#, rep(4, "Qw3rTy9Pz2")),
+            ),
+            (
+                "vercel_api_token",
+                r#"vercel: "Qw3rTy9Pz2Lm5Nv8Qw3rTy9";"#.to_string(),
+            ),
+            (
+                "mistral_api_key",
+                r#"mistral: "Qw3rTy9Pz2Lm5Nv8Qw3rTy9Pz2Lm5Nv8";"#.to_string(),
+            ),
+            (
+                "huggingface_org_token",
+                "api_org_abcdefghijklmnopqrstuvwxyzabcdefgh".to_string(),
+            ),
+            (
+                "huggingface_token",
+                "hf_Qw3rQw3rQw3rQw3rQw3rQw3rQw3rQw3rQw".to_string(),
+            ),
+            ("openai_api_key", format!(r#"k = "{admin}";"#)),
+            ("openai_api_key", format!(r#"k = "{svc}";"#)),
+            ("anthropic_api_key", format!(r#"k = "{anthropic_body}";"#)),
+        ];
+        for (ty, body) in cases {
+            let found = scan(&body);
+            assert!(has_type(&found, ty), "no {ty} reported for {body:?}");
+        }
+    }
+
+    #[test]
+    fn test_e1_detectors_reject_near_misses() {
+        let cases: Vec<(&str, String)> = vec![
+            ("deepseek_api_key", r#"deepseek: "short";"#.to_string()),
+            ("cohere_api_key", r#"cohere: "short";"#.to_string()),
+            (
+                "vercel_api_token",
+                r#"vercel: "prj_aaaaaaaaaaaaaaaaaaaa";"#.to_string(),
+            ),
+            ("mistral_api_key", r#"mistral: "short";"#.to_string()),
+            ("huggingface_org_token", "api_org_short".to_string()),
+            (
+                "huggingface_org_token",
+                "api_org_ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGH".to_string(),
+            ),
+            (
+                "openai_api_key",
+                format!(r#"k = "sk-admin-{}";"#, rep(58, "a")),
+            ),
+            (
+                "anthropic_api_key",
+                format!(r#"k = "sk-ant-api03-{}";"#, rep(20, "a")),
+            ),
+        ];
+        for (ty, body) in cases {
+            let found = scan(&body);
+            assert!(
+                !has_type(&found, ty),
+                "a near-miss was reported as {ty}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_e1_no_verify_types() {
+        for ty in ["cohere_api_key", "mistral_api_key"] {
+            assert!(!is_verifiable(ty), "{ty} should not be marked verifiable");
+        }
+    }
+
+    #[test]
+    fn test_verify_deepseek_key() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            if header(request, "authorization") == "Bearer good" {
+                ok(200)
+            } else {
+                ok(401)
+            }
+        });
+        let cands = vec![
+            cand("deepseek_api_key", "good"),
+            cand("deepseek_api_key", "bad"),
+        ];
+        let out = verdicts(&cands, &mut fake);
+        let by_value = by_value(&out);
+        assert!(by_value["good"].verified, "{:?}", by_value["good"]);
+        let bad = &by_value["bad"];
+        assert!(
+            !bad.verified && bad.detail.contains("unpinned"),
+            "DeepSeek 401 = {bad:?}, want inconclusive (failure body unpinned)"
+        );
+    }
+
+    #[test]
+    fn test_verify_vercel_token() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            if header(request, "authorization") == "Bearer good" {
+                ok(200)
+            } else {
+                ok(401)
+            }
+        });
+        let cands = vec![cand("vercel_api_token", "good")];
+        let out = verdicts(&cands, &mut fake);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].verified, "live Vercel token did not verify: {out:?}");
+    }
+
+    #[test]
+    fn test_verify_huggingface_org_token() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            if header(request, "authorization") == "Bearer org-good" {
+                ok(200)
+            } else {
+                ok(401)
+            }
+        });
+        let cands = vec![cand("huggingface_org_token", "org-good")];
+        let out = verdicts(&cands, &mut fake);
+        assert_eq!(out.len(), 1);
+        assert!(
+            out[0].verified,
+            "live Hugging Face org token did not verify: {out:?}"
+        );
+    }
+
+    // verify_ai_test.go
+    #[test]
+    fn test_verify_ai_provider_identity_endpoints() {
+        let mut fake = vfake(
+            |request: &ProbeRequest| match header(request, "authorization") {
+                "Bearer or-good" | "Bearer gq-good" | "Bearer xa-good" | "Bearer rp-good" => {
+                    ok(200)
+                }
+                _ => ok(401),
+            },
+        );
+        let pairs: [(&str, &str); 8] = [
+            ("openrouter_api_key", "or-good"),
+            ("openrouter_api_key", "or-dead"),
+            ("groq_api_key", "gq-good"),
+            ("groq_api_key", "gq-dead"),
+            ("xai_api_key", "xa-good"),
+            ("xai_api_key", "xa-dead"),
+            ("replicate_api_token", "rp-good"),
+            ("replicate_api_token", "rp-dead"),
+        ];
+        let cands: Vec<Candidate> = pairs.iter().map(|(ty, v)| cand(ty, v)).collect();
+        let out = verdicts(&cands, &mut fake);
+        assert_eq!(out.len(), 8, "expected eight verdicts: {out:?}");
+        let by_value = by_value(&out);
+        for (value, want) in [
+            ("or-good", true),
+            ("or-dead", false),
+            ("gq-good", true),
+            ("gq-dead", false),
+            ("xa-good", true),
+            ("xa-dead", false),
+            ("rp-good", true),
+            ("rp-dead", false),
+        ] {
+            let v = &by_value[value];
+            assert_eq!(
+                v.verified, want,
+                "{value} verified = {}, want {want} ({})",
+                v.verified, v.detail
+            );
+            assert!(
+                !v.detail.is_empty(),
+                "{value}: the verdict carries no reason"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ai_provider_shapes_are_exact() {
+        let alnum = |n: usize| {
+            const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+            (0..n)
+                .map(|i| CHARS[i % CHARS.len()] as char)
+                .collect::<String>()
+        };
+        let hexs = |n: usize| {
+            const CHARS: &[u8] = b"0123456789abcdef";
+            (0..n)
+                .map(|i| CHARS[i % CHARS.len()] as char)
+                .collect::<String>()
+        };
+        let cases: Vec<(String, &str)> = vec![
+            (format!("sk-or-v1-{}", hexs(64)), "openrouter_api_key"),
+            (format!("gsk_{}", alnum(52)), "groq_api_key"),
+            (format!("xai-{}", alnum(80)), "xai_api_key"),
+            (format!("r8_{}", alnum(37)), "replicate_api_token"),
+            (format!("pplx-{}", alnum(48)), "perplexity_api_key"),
+        ];
+        for (value, want) in cases {
+            let body = format!(r#"var k = "{value}";"#);
+            let found = scan(&body);
+            let typed = found
+                .iter()
+                .find(|hit| hit.value == value)
+                .map(|hit| hit.type_name)
+                .unwrap_or("");
+            assert_eq!(
+                typed, want,
+                "{value:?} reported as {typed:?}, want {want:?}"
+            );
+        }
+
+        // The near-misses: a value that is not the provider's shape is not that provider's key.
+        for near in [
+            format!("sk-or-v1-{}", hexs(63)), // one short
+            format!("gsk_{}", alnum(51)),     // one short
+            format!("xai-{}", alnum(81)),     // one long
+            format!("r8_{}", alnum(36)),      // one short
+        ] {
+            let body = format!(r#"var k = "{near}";"#);
+            let found = scan(&body);
+            for hit in &found {
+                assert!(
+                    !matches!(
+                        hit.type_name,
+                        "openrouter_api_key"
+                            | "groq_api_key"
+                            | "xai_api_key"
+                            | "replicate_api_token"
+                    ),
+                    "near-miss {near:?} reported as {}",
+                    hit.type_name
+                );
+            }
+        }
+    }
+}
+
+mod verify_keyword_port {
+    use super::verify_port::*;
+    use super::{has_type, scan};
+    use crate::verify::{Candidate, ProbeRequest};
+    use base64::Engine;
+
+    pub(super) fn alnum(n: usize) -> String {
+        const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        (0..n).map(|i| CHARS[i % CHARS.len()] as char).collect()
+    }
+    pub(super) fn lower(n: usize) -> String {
+        const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+        (0..n).map(|i| CHARS[i % CHARS.len()] as char).collect()
+    }
+    pub(super) fn hexs(n: usize) -> String {
+        const CHARS: &[u8] = b"0123456789abcdef";
+        (0..n).map(|i| CHARS[i % CHARS.len()] as char).collect()
+    }
+
+    fn typed_value(body: &str, value: &str) -> String {
+        scan(body)
+            .iter()
+            .find(|hit| hit.value == value)
+            .map(|hit| hit.type_name.to_string())
+            .unwrap_or_default()
+    }
+
+    // verify_keyword_test.go
+    #[test]
+    fn test_verify_keyword_batch_identity_endpoints() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            match header(request, "authorization") {
+                "Bearer bl-good" | "Bearer mi-good" | "Bearer ck-good" => return ok(200),
+                _ => {}
+            }
+            if header(request, "x-api-key") == "ap-good" {
+                return ok(200);
+            }
+            if header(request, "x-figma-token") == "fg-good" {
+                return ok(200);
+            }
+            // PDFShift authenticates with the key as a basic-auth password.
+            let auth = header(request, "authorization");
+            if let Some(encoded) = auth.strip_prefix("Basic ") {
+                if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded) {
+                    if String::from_utf8_lossy(&decoded) == "api:ps-good" {
+                        return ok(200);
+                    }
+                }
+            }
+            // PDFLayer takes the key as a query parameter.
+            if request.url.contains("access_key=pl-good") {
+                return ok(200);
+            }
+            ok(401)
+        });
+        let pairs: [(&str, &str); 14] = [
+            ("apollo_api_key", "ap-good"),
+            ("apollo_api_key", "ap-dead"),
+            ("bitly_access_token", "bl-good"),
+            ("bitly_access_token", "bl-dead"),
+            ("miro_api_token", "mi-good"),
+            ("miro_api_token", "mi-dead"),
+            ("figma_personal_access_token", "fg-good"),
+            ("figma_personal_access_token", "fg-dead"),
+            ("clerk_secret_key", "ck-good"),
+            ("clerk_secret_key", "ck-dead"),
+            ("pdfshift_api_key", "ps-good"),
+            ("pdfshift_api_key", "ps-dead"),
+            ("pdflayer_api_key", "pl-good"),
+            ("pdflayer_api_key", "pl-dead"),
+        ];
+        let cands: Vec<Candidate> = pairs.iter().map(|(ty, v)| cand(ty, v)).collect();
+        let out = verdicts(&cands, &mut fake);
+        assert_eq!(out.len(), 14, "expected fourteen verdicts: {out:?}");
+        let by_value = by_value(&out);
+        for (value, want) in [
+            ("ap-good", true),
+            ("ap-dead", false),
+            ("bl-good", true),
+            ("bl-dead", false),
+            ("mi-good", true),
+            ("mi-dead", false),
+            ("fg-good", true),
+            ("fg-dead", false),
+            ("ck-good", true),
+            ("ck-dead", false),
+            ("ps-good", true),
+            ("ps-dead", false),
+            ("pl-good", true),
+            ("pl-dead", false),
+        ] {
+            let v = &by_value[value];
+            assert_eq!(
+                v.verified, want,
+                "{value} verified = {}, want {want} ({})",
+                v.verified, v.detail
+            );
+            assert!(
+                !v.detail.is_empty(),
+                "{value}: the verdict carries no reason"
+            );
+        }
+    }
+
+    #[test]
+    fn test_keyword_batch_shapes_are_exact() {
+        let cases: Vec<(String, String, &str)> = vec![
+            (
+                format!(r#"apollo: "{}";"#, alnum(22)),
+                alnum(22),
+                "apollo_api_key",
+            ),
+            (
+                format!(r#"autodesk: "{}";"#, alnum(32)),
+                alnum(32),
+                "autodesk_client_id",
+            ),
+            (
+                format!(r#"autodeskSecret: "{}";"#, alnum(16)),
+                alnum(16),
+                "autodesk_client_secret",
+            ),
+            (
+                format!(r#"bitly: "{}";"#, alnum(40)),
+                alnum(40),
+                "bitly_access_token",
+            ),
+            (
+                format!(r#"miro: "{}";"#, alnum(27)),
+                alnum(27),
+                "miro_api_token",
+            ),
+            (
+                format!("figd_{}", alnum(40)),
+                format!("figd_{}", alnum(40)),
+                "figma_personal_access_token",
+            ),
+            (
+                format!(r#"sk_live_{}-x";"#, alnum(20)),
+                format!("sk_live_{}-x", alnum(20)),
+                "clerk_secret_key",
+            ),
+            (
+                format!(r#"pdfshift: "{}";"#, hexs(32)),
+                hexs(32),
+                "pdfshift_api_key",
+            ),
+            (
+                format!(r#"pdflayer: "{}";"#, lower(32)),
+                lower(32),
+                "pdflayer_api_key",
+            ),
+            (
+                format!(r#"html2pdf: "{}";"#, alnum(64)),
+                alnum(64),
+                "html2pdf_api_key",
+            ),
+            (
+                format!(r#"mailerlite: "{}";"#, lower(32)),
+                lower(32),
+                "mailerlite_api_key",
+            ),
+            (
+                format!(r#"convertkit: "{}_";"#, alnum(21)),
+                format!("{}_", alnum(21)),
+                "convertkit_api_key",
+            ),
+            (
+                format!(r#"algolia: "{}";"#, alnum(32)),
+                alnum(32),
+                "algolia_admin_key",
+            ),
+        ];
+        for (body, value, want) in cases {
+            let typed = typed_value(&body, &value);
+            assert_eq!(
+                typed, want,
+                "{value:?} reported as {typed:?}, want {want:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_keyword_batch_needs_the_providers_name() {
+        for ty in [
+            "apollo_api_key",
+            "autodesk_client_id",
+            "autodesk_client_secret",
+            "bitly_access_token",
+            "miro_api_token",
+            "pdfshift_api_key",
+            "pdflayer_api_key",
+            "html2pdf_api_key",
+            "mailerlite_api_key",
+            "convertkit_api_key",
+            "algolia_admin_key",
+        ] {
+            let body = format!(r#"var k = "{}";"#, alnum(32));
+            let found = scan(&body);
+            assert!(
+                !has_type(&found, ty),
+                "{ty} claimed a value with no provider's name next to it"
+            );
+        }
+    }
+
+    #[test]
+    fn test_keyword_batch_matches_every_binding_form() {
+        let value = alnum(22);
+        for body in [
+            format!(r#"apollo: "{value}";"#),
+            format!(r#"apolloKey: "{value}";"#),
+            format!(r#"apolloApiKey: "{value}";"#),
+            format!(r#"APOLLO_KEY: "{value}";"#),
+            format!(r#""apollo": "{value}""#),
+        ] {
+            let typed = typed_value(&body, &value);
+            assert_eq!(
+                typed, "apollo_api_key",
+                "{body:?} reported as {typed:?}, want apollo_api_key"
+            );
+        }
+    }
+
+    // Clerk and Stripe share the sk_live_/sk_test_ prefix; the shape tells them apart.
+    #[test]
+    fn test_clerk_does_not_claim_a_stripe_key() {
+        let stripe = format!("sk_live_{}", "abcdefghijklmnopqrstuvwx");
+        let body = format!(r#"var k = "{stripe}";"#);
+        let typed = typed_value(&body, &stripe);
+        assert_ne!(
+            typed, "clerk_secret_key",
+            "a Stripe key was claimed as a Clerk secret key"
+        );
+        assert_eq!(
+            typed, "stripe_secret_key",
+            "a Stripe key was reported as {typed:?}, want stripe_secret_key"
+        );
+    }
+}
+
+mod verify_providers_port {
+    use super::scan;
+    use super::verify_keyword_port::{alnum, hexs};
+    use super::verify_port::*;
+    use crate::verify::{Candidate, ProbeRequest};
+    use base64::Engine;
+
+    // verify_providers_test.go
+    #[test]
+    fn test_verify_provider_identity_endpoints() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            match header(request, "authorization") {
+                "Bearer cf-good" | "Bearer dp-good" | "Bearer at-good" => return ok(200),
+                _ => {}
+            }
+            // Mailgun authenticates with the key as a basic-auth password.
+            let auth = header(request, "authorization");
+            if let Some(encoded) = auth.strip_prefix("Basic ") {
+                if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded) {
+                    if String::from_utf8_lossy(&decoded) == "api:mg-good" {
+                        return ok(200);
+                    }
+                }
+            }
+            ok(401)
+        });
+        let pairs: [(&str, &str); 8] = [
+            ("contentful_personal_access_token", "cf-good"),
+            ("contentful_personal_access_token", "cf-dead"),
+            ("doppler_token", "dp-good"),
+            ("doppler_token", "dp-dead"),
+            ("airtable_personal_access_token", "at-good"),
+            ("airtable_personal_access_token", "at-dead"),
+            ("mailgun_private_key", "mg-good"),
+            ("mailgun_private_key", "mg-dead"),
+        ];
+        let cands: Vec<Candidate> = pairs.iter().map(|(ty, v)| cand(ty, v)).collect();
+        let out = verdicts(&cands, &mut fake);
+        assert_eq!(out.len(), 8, "expected eight verdicts: {out:?}");
+        let by_value = by_value(&out);
+        for (value, want) in [
+            ("cf-good", true),
+            ("cf-dead", false),
+            ("dp-good", true),
+            ("dp-dead", false),
+            ("at-good", true),
+            ("at-dead", false),
+            ("mg-good", true),
+            ("mg-dead", false),
+        ] {
+            let v = &by_value[value];
+            assert_eq!(
+                v.verified, want,
+                "{value} verified = {}, want {want} ({})",
+                v.verified, v.detail
+            );
+            assert!(
+                !v.detail.is_empty(),
+                "{value}: the verdict carries no reason"
+            );
+        }
+    }
+
+    #[test]
+    fn test_provider_shapes_are_exact() {
+        let cases: Vec<(String, &str)> = vec![
+            (
+                format!("CFPAT-{}", alnum(43)),
+                "contentful_personal_access_token",
+            ),
+            (format!("dp.ct.{}", alnum(40)), "doppler_token"),
+            (
+                format!("pat{}.{}", alnum(14), hexs(64)),
+                "airtable_personal_access_token",
+            ),
+            (format!("key-{}", hexs(32)), "mailgun_private_key"),
+            (
+                format!("account-{}", "aB3xK9mQ7pR2wTzL5nCd"),
+                "gemini_api_key",
+            ),
+        ];
+        for (value, want) in cases {
+            let body = format!(r#"var k = "{value}";"#);
+            let found = scan(&body);
+            let typed = found
+                .iter()
+                .find(|hit| hit.value == value)
+                .map(|hit| hit.type_name)
+                .unwrap_or("");
+            assert_eq!(
+                typed, want,
+                "{value:?} reported as {typed:?}, want {want:?}"
+            );
+        }
+
+        // The near-misses: a value that is not the provider's shape is not that provider's key.
+        for near in [
+            format!("CFPAT-{}", alnum(42)),                // one short
+            format!("dp.ct.{}", alnum(39)),                // one short
+            format!("pat{}.{}", alnum(14), hexs(63)),      // one short
+            format!("key-{}", hexs(31)),                   // one short
+            format!("account-{}", "12345678901234567890"), // digits only: an account id
+        ] {
+            let body = format!(r#"var k = "{near}";"#);
+            let found = scan(&body);
+            for hit in &found {
+                assert!(
+                    !matches!(
+                        hit.type_name,
+                        "contentful_personal_access_token"
+                            | "doppler_token"
+                            | "airtable_personal_access_token"
+                            | "mailgun_private_key"
+                            | "gemini_api_key"
+                    ),
+                    "near-miss {near:?} reported as {}",
+                    hit.type_name
+                );
+            }
+        }
+    }
+}
+
+mod verify_providers2_port {
+    use super::scan;
+    use super::verify_keyword_port::{alnum, hexs};
+    use super::verify_port::*;
+    use crate::no_verifier_reason;
+    use crate::verify::{is_verifiable, Candidate, ProbeRequest};
+
+    fn typed_value(body: &str, value: &str) -> String {
+        scan(body)
+            .iter()
+            .find(|hit| hit.value == value)
+            .map(|hit| hit.type_name.to_string())
+            .unwrap_or_default()
+    }
+
+    // verify_providers2_test.go
+    #[test]
+    fn test_verify_provider_identity_endpoints_second_half() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            match header(request, "authorization") {
+                "Bearer sb-good" => return ok(200),
+                "Bearer ni-good" => return ok(200),
+                // Notion answers 403 for a live key whose integration may not read
+                // this endpoint — still a working key.
+                "Bearer ni-restricted" => return ok(403),
+                _ => {}
+            }
+            ok(401)
+        });
+        let pairs: [(&str, &str); 5] = [
+            ("supabase_project_key", "sb-good"),
+            ("supabase_project_key", "sb-dead"),
+            ("notion_integration_secret", "ni-good"),
+            ("notion_integration_secret", "ni-restricted"),
+            ("notion_integration_secret", "ni-dead"),
+        ];
+        let cands: Vec<Candidate> = pairs.iter().map(|(ty, v)| cand(ty, v)).collect();
+        let out = verdicts(&cands, &mut fake);
+        assert_eq!(out.len(), 5, "expected five verdicts: {out:?}");
+        let by_value = by_value(&out);
+        for (value, want) in [
+            ("sb-good", true),
+            ("sb-dead", false),
+            ("ni-good", true),
+            ("ni-restricted", true),
+            ("ni-dead", false),
+        ] {
+            let v = &by_value[value];
+            assert_eq!(
+                v.verified, want,
+                "{value} verified = {}, want {want} ({})",
+                v.verified, v.detail
+            );
+            assert!(
+                !v.detail.is_empty(),
+                "{value}: the verdict carries no reason"
+            );
+        }
+    }
+
+    #[test]
+    fn test_provider_shapes_second_half_are_exact() {
+        // A JWT: a base64url header, a base64url payload and a signature.
+        let jwt = || format!("eyJhbGciOiJIUzI1NiJ9.eyJpZCI6MTIzNDU2Nzg5MH0.{}", alnum(40));
+
+        let cases: Vec<(String, String, &str)> = vec![
+            (
+                format!(r#"var k = "sbp_{}";"#, hexs(40)),
+                format!("sbp_{}", hexs(40)),
+                "supabase_project_key",
+            ),
+            (
+                format!(r#"var k = "secret_{}";"#, alnum(43)),
+                format!("secret_{}", alnum(43)),
+                "notion_integration_secret",
+            ),
+            (
+                format!(
+                    r#"var k = "https://hooks.zapier.com/hooks/catch/{}/{}";"#,
+                    alnum(12),
+                    alnum(16)
+                ),
+                format!(
+                    "https://hooks.zapier.com/hooks/catch/{}/{}",
+                    alnum(12),
+                    alnum(16)
+                ),
+                "zapier_catch_hook",
+            ),
+            (
+                format!(r#"var mondayToken = "{}";"#, jwt()),
+                jwt(),
+                "monday_api_token",
+            ),
+        ];
+        for (body, value, want) in cases {
+            let typed = typed_value(&body, &value);
+            assert_eq!(
+                typed, want,
+                "{value:?} reported as {typed:?}, want {want:?}"
+            );
+        }
+
+        // The near-misses: a value that is not the provider's shape is not that provider's key.
+        for (body, value) in [
+            (
+                r#"var k = "sbp_short";"#.to_string(),
+                "sbp_short".to_string(),
+            ),
+            (
+                r#"var k = "secret_short";"#.to_string(),
+                "secret_short".to_string(),
+            ),
+            (
+                r#"var k = "https://hooks.zapier.com/hooks/catch/short";"#.to_string(),
+                "https://hooks.zapier.com/hooks/catch/short".to_string(),
+            ),
+            (
+                r#"var mondayToken = "notajwt";"#.to_string(),
+                "notajwt".to_string(),
+            ),
+        ] {
+            let found = scan(&body);
+            for hit in &found {
+                assert!(
+                    !matches!(
+                        hit.type_name,
+                        "supabase_project_key"
+                            | "notion_integration_secret"
+                            | "zapier_catch_hook"
+                            | "monday_api_token"
+                    ),
+                    "near-miss {value:?} reported as {}",
+                    hit.type_name
+                );
+            }
+        }
+
+        // The length rule is the discriminator. Go calls the validators directly;
+        // the Rust validators are crate-private, so the same guarantee is pinned
+        // through the detector: one character short is not that provider's key.
+        let supabase_short = format!("sbp_{}", hexs(39));
+        let notion_short = format!("secret_{}", alnum(42));
+        let zapier_short = format!("https://hooks.zapier.com/hooks/catch/{}", alnum(12));
+        for (name, value, keyword_body) in [
+            (
+                "supabase one short",
+                supabase_short.clone(),
+                format!(r#"var sbp = "{supabase_short}";"#),
+            ),
+            (
+                "notion one short",
+                notion_short.clone(),
+                format!(r#"var secret = "{notion_short}";"#),
+            ),
+            (
+                "zapier one segment short",
+                zapier_short.clone(),
+                format!(r#"var hook = "{zapier_short}";"#),
+            ),
+        ] {
+            let typed = typed_value(&keyword_body, &value);
+            assert!(
+                !matches!(
+                    typed.as_str(),
+                    "supabase_project_key" | "notion_integration_secret" | "zapier_catch_hook"
+                ),
+                "{name}: {value:?} was claimed as {typed}"
+            );
+        }
+    }
+
+    // A Monday token is only Monday's when the source says so.
+    #[test]
+    fn test_monday_token_needs_both_the_keyword_and_the_shape() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJpZCI6MTIzNDU2Nzg5MH0.abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRST";
+        let body = format!(r#"var mondayToken = "{jwt}";"#);
+        let found = scan(&body);
+        assert!(
+            found.iter().any(|hit| hit.type_name == "monday_api_token"),
+            "a Monday-named JWT was not reported as a monday_api_token"
+        );
+
+        // Without the keyword the same value is a JWT and nothing more.
+        let plain = scan(&format!(r#"var k = "{jwt}";"#));
+        for hit in &plain {
+            assert_ne!(
+                hit.type_name, "monday_api_token",
+                "a JWT with no Monday keyword was reported as a monday_api_token"
+            );
+        }
+    }
+
+    // The Zapier hook ships with no verifier, and says why.
+    #[test]
+    fn test_zapier_hook_has_no_verifier() {
+        assert!(
+            !is_verifiable("zapier_catch_hook"),
+            "the Zapier catch-hook is listed as verifiable — a GET fires the hook"
+        );
+        let reason = no_verifier_reason("zapier_catch_hook")
+            .expect("the Zapier catch-hook states no verifier status");
+        assert!(
+            !reason.is_empty(),
+            "the Zapier catch-hook's verifier status carries no reason"
+        );
+    }
+}
+
+mod verify_providers3_port {
+    use super::verify_port::*;
+    use super::{has_type, scan};
+    use crate::verify::{Candidate, Context, ProbeRequest};
+
+    // verify_providers3_test.go
+    #[test]
+    fn test_new_provider_detectors() {
+        let cases: [(&str, &str); 3] = [
+            ("pagerduty_token", r#"pagerduty: "y_NbAkKc66ryYTWUXYEu";"#),
+            (
+                "circleci_token",
+                r#"circleci: "a3f5c9d1b7e2f4069a5c8d3b1e7f2c04d6e8f0a1";"#,
+            ),
+            (
+                "posthog_api_key",
+                r#"posthog: "phx_Qw3rTy9Pz2Lm5Nv8Qw3rTy9Pz2Lm5Nv8Qw3rTy9Pz2";"#,
+            ),
+        ];
+        for (ty, body) in cases {
+            let found = scan(body);
+            assert!(has_type(&found, ty), "no {ty} reported for {body:?}");
+        }
+    }
+
+    #[test]
+    fn test_new_provider_detectors_reject_near_misses() {
+        let cases: [(&str, &str); 5] = [
+            ("pagerduty_token", r#"pagerduty: "short";"#),
+            ("pagerduty_token", r#"pagerduty: "y_NbAkKc66ryYTWUXYE";"#), // 19 characters
+            ("circleci_token", r#"circleci: "short";"#),
+            (
+                "circleci_token",
+                r#"circleci: "a3f5c9d1b7e2f4069a5c8d3b1e7f2c04d6e8f0a";"#,
+            ), // 39 hex
+            ("posthog_api_key", r#"posthog: "phx_short";"#),
+        ];
+        for (ty, body) in cases {
+            let found = scan(body);
+            assert!(
+                !has_type(&found, ty),
+                "a near-miss was reported as {ty}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_verify_pagerduty_token() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            if header(request, "accept") != "application/vnd.pagerduty+json;version=2" {
+                return ok(400);
+            }
+            match header(request, "authorization") {
+                "Token token=good-key" => ok(200),
+                "Token token=weird-key" => body(401, r#"{"oops":true}"#),
+                _ => body(
+                    401,
+                    r#"{"error":{"message":"Invalid Input Provided","code":2001}}"#,
+                ),
+            }
+        });
+        let cands = vec![
+            cand("pagerduty_token", "good-key"),
+            cand("pagerduty_token", "bad-key"),
+            cand("pagerduty_token", "weird-key"),
+        ];
+        let out = verdicts(&cands, &mut fake);
+        let by_value = by_value(&out);
+        assert!(by_value["good-key"].verified, "{:?}", by_value["good-key"]);
+        let bad = &by_value["bad-key"];
+        assert!(
+            !bad.verified && bad.detail == "rejected by provider",
+            "decisive 401 = {bad:?}, want rejected"
+        );
+        let weird = &by_value["weird-key"];
+        assert!(
+            !weird.verified && weird.detail.contains("inconclusive"),
+            "unexpected 401 body = {weird:?}, want inconclusive"
+        );
+    }
+
+    #[test]
+    fn test_verify_circleci_token() {
+        let mut fake = vfake(
+            |request: &ProbeRequest| match header(request, "circle-token") {
+                "good-key" => ok(200),
+                "weird-key" => body(401, "{}"),
+                _ => body(401, r#"{"message":"You must log in first."}"#),
+            },
+        );
+        let cands = vec![
+            cand("circleci_token", "good-key"),
+            cand("circleci_token", "bad-key"),
+            cand("circleci_token", "weird-key"),
+        ];
+        let out = verdicts(&cands, &mut fake);
+        let by_value = by_value(&out);
+        assert!(by_value["good-key"].verified, "{:?}", by_value["good-key"]);
+        let bad = &by_value["bad-key"];
+        assert!(
+            !bad.verified && bad.detail == "rejected by provider",
+            "decisive 401 = {bad:?}, want rejected"
+        );
+        let weird = &by_value["weird-key"];
+        assert!(
+            !weird.verified && weird.detail.contains("inconclusive"),
+            "unexpected 401 body = {weird:?}, want inconclusive"
+        );
+    }
+
+    #[test]
+    fn test_verify_posthog_key() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            if header(request, "authorization") == "Bearer good-key"
+                && request.url.ends_with("/api/users/@me/")
+            {
+                return ok(200);
+            }
+            body(
+                401,
+                r#"{"type":"authentication_error","code":"authentication_failed"}"#,
+            )
+        });
+        let mut context = Context::new();
+        context.insert(
+            "posthog_host".to_string(),
+            "https://posthog.test".to_string(),
+        );
+        let shared = context.clone();
+        let cands = vec![
+            Candidate {
+                type_name: "posthog_api_key".to_string(),
+                value: "good-key".to_string(),
+                context: shared.clone(),
+                ..Candidate::default()
+            },
+            Candidate {
+                type_name: "posthog_api_key".to_string(),
+                value: "bad-key".to_string(),
+                context: shared,
+                ..Candidate::default()
+            },
+            cand("posthog_api_key", "no-context"),
+        ];
+        let out = verdicts(&cands, &mut fake);
+        let by_value = by_value(&out);
+        assert!(by_value["good-key"].verified, "{:?}", by_value["good-key"]);
+        let bad = &by_value["bad-key"];
+        assert!(
+            !bad.verified && bad.detail.contains("unpinned"),
+            "unpinned 401 = {bad:?}, want inconclusive"
+        );
+        let none = &by_value["no-context"];
+        assert!(
+            !none.verified && none.detail == "context missing: posthog_host",
+            "no-context key = {none:?}"
+        );
+        assert_eq!(fake.requests.len(), 2, "the no-context row must not probe");
+    }
+}
+
+mod verify_longtail_port {
+    use super::verify_port::*;
+    use crate::verify::{is_verifiable, Candidate, ProbeRequest};
+
+    // verify_longtail_test.go
+    #[test]
+    fn test_verify_long_tail_identity_endpoints() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            let private_token = header(request, "private-token");
+            if private_token == "glpat-good" {
+                return ok(200);
+            }
+            if private_token.is_empty() {
+                match header(request, "authorization") {
+                    "Bearer nt-good" => return ok(200),
+                    "Bearer nt-dead" => return ok(401),
+                    _ => {}
+                }
+            }
+            if header(request, "dd-api-key") == "dd-good" {
+                return ok(200);
+            }
+            ok(401)
+        });
+        let pairs: [(&str, &str); 6] = [
+            ("gitlab_routable_pat", "glpat-good"),
+            ("gitlab_routable_pat", "glpat-dead"),
+            ("notion_api_token", "nt-good"),
+            ("notion_api_token", "nt-dead"),
+            ("datadog_access_token", "dd-good"),
+            ("datadog_access_token", "dd-dead"),
+        ];
+        let cands: Vec<Candidate> = pairs.iter().map(|(ty, v)| cand(ty, v)).collect();
+        let out = verdicts(&cands, &mut fake);
+        assert_eq!(out.len(), 6, "expected six verdicts: {out:?}");
+        let by_value = by_value(&out);
+        for (value, want) in [
+            ("glpat-good", true),
+            ("glpat-dead", false),
+            ("nt-good", true),
+            ("nt-dead", false),
+            ("dd-good", true),
+            ("dd-dead", false),
+        ] {
+            let v = &by_value[value];
+            assert_eq!(
+                v.verified, want,
+                "{value} verified={want}, got {} ({})",
+                v.verified, v.detail
+            );
+            assert!(
+                !v.detail.is_empty(),
+                "{value} has no detail; a verdict must say what the provider answered"
+            );
+        }
+    }
+
+    // The types with no read-only endpoint must never be probed.
+    #[test]
+    fn test_verify_skips_the_unprovable_long_tail() {
+        for ty in [
+            "microsoft_teams_webhook",
+            "linear_client_secret",
+            "bitbucket_client_secret",
+            "mailchimp_api_key",
+            "intercom_api_key",
+            "hubspot_api_key",
+            "atlassian_api_token",
+            "age_secret_key",
+            "http_basic_auth_header",
+            "npmrc_auth_token",
+            "bitbucket_client_id",
+            "linear_api_key",
+        ] {
+            assert!(!is_verifiable(ty), "{ty} must not be actively probed");
+        }
+    }
+}
+
+mod knowledge_port {
+    use super::{scan, CORPUS_KEY};
+    use serde_json::Value;
+    use std::collections::HashSet;
+
+    fn knowledge_dir() -> String {
+        format!(
+            "{}/../../data/knowledge/jsdetect",
+            env!("CARGO_MANIFEST_DIR")
+        )
+    }
+
+    fn catalog() -> Value {
+        let path = format!("{}/catalog.json", knowledge_dir());
+        let text = std::fs::read_to_string(&path).expect("catalog.json readable");
+        serde_json::from_str(&text).expect("catalog.json parses")
+    }
+
+    fn unmigrated_types() -> HashSet<String> {
+        let path = format!("{}/unmigrated.json", knowledge_dir());
+        let text = std::fs::read_to_string(&path).expect("unmigrated.json readable");
+        let doc: Value = serde_json::from_str(&text).expect("unmigrated.json parses");
+        doc["types"]
+            .as_array()
+            .expect("types array")
+            .iter()
+            .filter_map(|ty| ty.as_str().map(str::to_string))
+            .collect()
+    }
+
+    // knowledge_test.go
+    #[test]
+    fn test_knowledge_catalog_compiles() {
+        let catalog = catalog();
+        let version = catalog["knowledge_version"].as_str().unwrap_or("");
+        assert!(!version.is_empty(), "empty knowledge_version");
+        let rows = catalog["rows"].as_array().expect("rows array");
+        assert!(rows.len() >= 10, "only {} rows", rows.len());
+    }
+
+    #[test]
+    fn test_knowledge_pack_covers_registry() {
+        let catalog = catalog();
+        let rows = catalog["rows"].as_array().expect("rows array");
+        let packed: HashSet<String> = rows
+            .iter()
+            .filter_map(|row| row["type"].as_str().map(str::to_string))
+            .filter(|ty| !ty.is_empty())
+            .collect();
+        let unmigrated = unmigrated_types();
+        // Go's allDetectorTypes sees only pattern-declared and literally-assigned
+        // types: labelled_credential is assigned through a constant and
+        // supabase_service_role_jwt through a tuple assignment, so neither is in
+        // Go's set — the registry here is the pattern declarations alone.
+        let registry: HashSet<String> = crate::registry()
+            .iter()
+            .map(|pattern| pattern.type_name.to_string())
+            .collect();
+        for ty in &packed {
+            assert!(
+                registry.contains(ty),
+                "pack type {ty:?} is not in the Rust registry"
+            );
+        }
+        for ty in &registry {
+            assert!(
+                packed.contains(ty) || unmigrated.contains(ty),
+                "registry type {ty:?} is neither packed nor explicitly unmigrated"
+            );
+        }
+    }
+
+    #[test]
+    fn test_knowledge_rows_are_never_unsafe() {
+        let catalog = catalog();
+        let rows = catalog["rows"].as_array().expect("rows array");
+        for row in rows {
+            let id = row["id"].as_str().unwrap_or("?");
+            let status = row["status"].as_str().unwrap_or("");
+            let safety = row["safety"].as_str().unwrap_or("");
+            let pattern = row["pattern"].as_str().unwrap_or("");
+            let bench_rows = row["bench_rows"].as_u64().unwrap_or(0);
+            if status == "implemented" {
+                assert_eq!(
+                    safety, "passive",
+                    "{id}: implemented detector is {safety:?}, not passive"
+                );
+            }
+            if status == "retired" && pattern.is_empty() && bench_rows > 0 {
+                panic!("{id}: retired row carries bench rows without a pattern");
+            }
+        }
+    }
+
+    // discipline_test.go — the dispatch half that the table well-formedness test
+    // does not name on its own.
+    #[test]
+    fn test_every_verifiable_type_is_dispatched() {
+        let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/verify.rs"))
+            .expect("verify.rs readable");
+        let start = source.find("pub fn check(").expect("check() dispatch");
+        let body = &source[start..];
+        let body = body
+            .find("\npub fn ")
+            .map(|end| &body[..end])
+            .unwrap_or(body);
+        let mut dispatched: HashSet<String> = HashSet::new();
+        let arm_re = regex::Regex::new(r#"(?m)^\s+(?:"[a-z0-9_]+"(?:\s*\|\s*"[a-z0-9_]+")*\s*=>)"#)
+            .expect("arm regex");
+        let name_re = regex::Regex::new(r#""([a-z0-9_]+)""#).expect("name regex");
+        for arm in arm_re.find_iter(body) {
+            for name in name_re.captures_iter(arm.as_str()) {
+                dispatched.insert(name[1].to_string());
+            }
+        }
+        for chk in crate::verify::table() {
+            for ty in chk.types {
+                dispatched.insert((*ty).to_string());
+            }
+        }
+        for ty in crate::verify::VERIFIABLE {
+            assert!(
+                dispatched.contains(ty),
+                "verifiable type {ty} is dispatched nowhere — the verifier would report it as unverified"
+            );
+        }
+    }
+
+    // secrets_corpus_test.go — known-fake placeholder values must never be
+    // reported as unnamed high-entropy strings.
+    #[test]
+    fn test_value_stopwords_suppress_known_placeholders() {
+        let placeholders = [
+            "0123456789abcdef0123456789abcdef",
+            "1234567890abcdef1234567890abcdef",
+            "U0VDUkVUX0tFWV9IRVJFX1JFUExBQ0VfTUU",
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo",
+            "0000000000000000000000000000000000000000",
+            "ffffffffffffffffffffffffffffffffffffffff",
+        ];
+        let mut body = String::new();
+        for p in placeholders {
+            body.push_str(&format!(r#"k:"{p}","#));
+        }
+        body.push_str(&format!(r#"k:"{CORPUS_KEY}""#));
+        let found = scan(&body);
+        for p in placeholders {
+            for hit in &found {
+                assert_ne!(
+                    hit.value, p,
+                    "placeholder {p:?} was reported as {}",
+                    hit.type_name
+                );
+            }
+        }
+        assert!(
+            found.iter().any(|hit| hit.value == CORPUS_KEY),
+            "control key was suppressed — the stopword list is eating real values"
+        );
+    }
+
+    // secrets_bench_test.go — the labelled SecretBench dataset is fetched
+    // separately; with no dataset the Go test skips, so the port does the same
+    // and otherwise runs the identical tp/fp/fn/tn accounting.
+    #[test]
+    fn test_secret_bench_benchmark() {
+        let dir = std::env::var("SECRETBENCH_DIR").unwrap_or_else(|_| {
+            let local = format!("{}/testdata/secretbench", env!("CARGO_MANIFEST_DIR"));
+            if std::path::Path::new(&local).is_dir() {
+                local
+            } else {
+                format!("{}/../../testdata/secretbench", env!("CARGO_MANIFEST_DIR"))
+            }
+        });
+        let rows = load_bench_rows(&dir);
+        if rows.is_empty() {
+            // No dataset committed: the Go test t.Skip()s here.
+            return;
+        }
+        let (tp, fp, fn_, tn) = bench_score(&rows);
+        let total = tp + fp + fn_ + tn;
+        assert!(
+            total > 0,
+            "no rows were evaluated — CSV parsing produced nothing usable"
+        );
+        let _ = (tp, fp, fn_, tn);
+    }
+
+    struct BenchRow {
+        secret: String,
+        true_secret: bool,
+    }
+
+    fn load_bench_rows(dir: &str) -> Vec<BenchRow> {
+        let mut rows = Vec::new();
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return rows;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("csv") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let mut lines = text.lines();
+            let Some(header) = lines.next() else {
+                continue;
+            };
+            let cols: Vec<String> = parse_csv_line(header)
+                .iter()
+                .map(|c| c.trim().to_lowercase())
+                .collect();
+            let find = |names: &[&str]| cols.iter().position(|c| names.contains(&c.as_str()));
+            let (Some(secret_col), Some(label_col)) = (
+                find(&["secret", "value"]),
+                find(&["label", "truth", "true"]),
+            ) else {
+                continue;
+            };
+            for line in lines {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let fields = parse_csv_line(line);
+                let get =
+                    |i: Option<usize>| i.and_then(|i| fields.get(i)).cloned().unwrap_or_default();
+                let secret = get(Some(secret_col));
+                if secret.is_empty() {
+                    continue;
+                }
+                let label = get(Some(label_col)).to_lowercase();
+                rows.push(BenchRow {
+                    secret,
+                    true_secret: matches!(label.as_str(), "true" | "1" | "yes"),
+                });
+            }
+        }
+        rows
+    }
+
+    fn parse_csv_line(line: &str) -> Vec<String> {
+        let mut fields = Vec::new();
+        let mut field = String::new();
+        let mut quoted = false;
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' if quoted && chars.peek() == Some(&'"') => {
+                    field.push('"');
+                    chars.next();
+                }
+                '"' => quoted = !quoted,
+                ',' if !quoted => {
+                    fields.push(field.trim().to_string());
+                    field.clear();
+                }
+                _ => field.push(c),
+            }
+        }
+        fields.push(field.trim().to_string());
+        fields
+    }
+
+    fn bench_score(rows: &[BenchRow]) -> (usize, usize, usize, usize) {
+        let (mut tp, mut fp, mut fn_, mut tn) = (0, 0, 0, 0);
+        for row in rows {
+            let body = format!("var k0 = \"{}\";", row.secret);
+            let reported = scan(&body).iter().any(|hit| hit.value == row.secret);
+            match (reported, row.true_secret) {
+                (true, true) => tp += 1,
+                (true, false) => fp += 1,
+                (false, true) => fn_ += 1,
+                (false, false) => tn += 1,
+            }
+        }
+        (tp, fp, fn_, tn)
     }
 }
