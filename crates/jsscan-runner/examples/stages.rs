@@ -50,7 +50,13 @@ fn main() {
     let url_write_time = start.elapsed();
 
     let start = Instant::now();
-    let stored = jsscan_runner::scan_and_store(&store, "timing", &url, &fetched.body);
+    let stored = jsscan_runner::scan_and_store(
+        &store,
+        "timing",
+        &url,
+        &fetched.body,
+        &std::collections::HashSet::new(),
+    );
     let secret_write_time = start.elapsed();
 
     // Five writes, to see whether the cost is per transaction or per first use.

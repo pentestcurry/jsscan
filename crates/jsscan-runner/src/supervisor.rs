@@ -294,6 +294,7 @@ mod tests {
                 auth_headers: Vec::new(),
                 second_headers: Vec::new(),
                 archived_bundles: false,
+                workers: 0,
             },
             seeds: vec!["https://a.test/".to_string()],
         }));

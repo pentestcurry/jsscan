@@ -30,7 +30,13 @@ pub struct ArchiveOutcome {
     pub warnings: Vec<String>,
 }
 
-pub fn run<F>(store: &Store, scan_id: &str, domain: &str, mut fetch: F) -> ArchiveOutcome
+pub fn run<F>(
+    store: &Store,
+    scan_id: &str,
+    domain: &str,
+    names: &std::collections::HashSet<String>,
+    mut fetch: F,
+) -> ArchiveOutcome
 where
     F: FnMut(&str, &[(String, String)]) -> Result<(u16, Vec<u8>), String>,
 {
@@ -60,7 +66,7 @@ where
         }
 
         let url = &item.original;
-        outcome.secrets += crate::scan_and_store(store, scan_id, url, &body);
+        outcome.secrets += crate::scan_and_store(store, scan_id, url, &body, names);
         let text = String::from_utf8_lossy(&body).to_string();
         outcome.params += crate::params::store_params(store, scan_id, url, &text);
         outcome.routes += crate::routes::store_routes(store, scan_id, url, &text, &[]);
@@ -150,16 +156,22 @@ mod tests {
         let dir = TestDir::new();
         let store = store_with_scan(&dir);
         let listing = cdx("https://a.test/static/old-bundle.js");
-        let outcome = run(&store, "ar1", "a.test", |url, _headers| {
-            if url.contains("cdx") {
-                Ok((200, listing.clone().into_bytes()))
-            } else {
-                Ok((
+        let outcome = run(
+            &store,
+            "ar1",
+            "a.test",
+            &std::collections::HashSet::new(),
+            |url, _headers| {
+                if url.contains("cdx") {
+                    Ok((200, listing.clone().into_bytes()))
+                } else {
+                    Ok((
                     200,
                     br#"fetch("/api/retired"); const key = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";"#.to_vec(),
                 ))
-            }
-        });
+                }
+            },
+        );
 
         assert_eq!(outcome.bundles, 1);
         assert_eq!(outcome.urls, 1);
@@ -180,9 +192,13 @@ mod tests {
     fn a_missing_listing_is_a_warning_not_a_failure() {
         let dir = TestDir::new();
         let store = store_with_scan(&dir);
-        let outcome = run(&store, "ar1", "a.test", |_url, _headers| {
-            Ok((503, Vec::new()))
-        });
+        let outcome = run(
+            &store,
+            "ar1",
+            "a.test",
+            &std::collections::HashSet::new(),
+            |_url, _headers| Ok((503, Vec::new())),
+        );
         assert_eq!(outcome.bundles, 0);
         assert!(outcome
             .warnings

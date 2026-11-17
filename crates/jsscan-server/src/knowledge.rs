@@ -53,6 +53,10 @@ pub struct Profile {
     pub top_ports: bool,
     #[serde(default)]
     pub advanced: bool,
+    /// Sweep every UDP port and confirm candidates with payloads. Deliberately
+    /// opt-in: a firewalled host makes a wide sweep slow and mostly noise.
+    #[serde(default)]
+    pub udp_wide: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]

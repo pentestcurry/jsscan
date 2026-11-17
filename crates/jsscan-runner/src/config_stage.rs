@@ -67,6 +67,7 @@ pub fn run<F>(
     scan_id: &str,
     hosts: &[String],
     roots: &RootFingerprints,
+    names: &std::collections::HashSet<String>,
     mut fetch: F,
 ) -> ProbeOutcome
 where
@@ -112,7 +113,7 @@ where
             }
 
             outcome.urls += crate::store_url(store, scan_id, &url, &fetched);
-            outcome.secrets += crate::scan_and_store(store, scan_id, &url, &fetched.body);
+            outcome.secrets += crate::scan_and_store(store, scan_id, &url, &fetched.body, names);
             outcome.findings += crate::signals_stage::store_signals(
                 store,
                 scan_id,
@@ -170,16 +171,23 @@ mod tests {
         let dir = TestDir::new();
         let store = store_with_scan(&dir);
         let roots = RootFingerprints::default();
-        let outcome = run(&store, "c1", &["a.test".to_string()], &roots, |url| {
-            if url.ends_with("/.env") {
-                Ok(fetched(
-                    200,
-                    b"API_KEY=sk-live-abcdefghijklmnopqrstuvwxyz012345",
-                ))
-            } else {
-                Ok(fetched(404, b"not found"))
-            }
-        });
+        let outcome = run(
+            &store,
+            "c1",
+            &["a.test".to_string()],
+            &roots,
+            &std::collections::HashSet::new(),
+            |url| {
+                if url.ends_with("/.env") {
+                    Ok(fetched(
+                        200,
+                        b"API_KEY=sk-live-abcdefghijklmnopqrstuvwxyz012345",
+                    ))
+                } else {
+                    Ok(fetched(404, b"not found"))
+                }
+            },
+        );
         assert_eq!(outcome.urls, 1, "only the served path is a URL row");
         assert_eq!(outcome.secrets, 1, "the served body is scanned");
 
@@ -193,9 +201,14 @@ mod tests {
         let dir = TestDir::new();
         let store = store_with_scan(&dir);
         let roots = RootFingerprints::default();
-        let outcome = run(&store, "c1", &["a.test".to_string()], &roots, |_url| {
-            Ok(fetched(404, b""))
-        });
+        let outcome = run(
+            &store,
+            "c1",
+            &["a.test".to_string()],
+            &roots,
+            &std::collections::HashSet::new(),
+            |_url| Ok(fetched(404, b"")),
+        );
         assert!(outcome.requested <= MAX_CONFIG_PROBES_PER_HOST);
         assert!(outcome.urls == 0);
     }

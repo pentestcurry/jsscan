@@ -54,6 +54,8 @@ pub struct ScanOptions {
     /// Ask the public archive for the bundles this domain used to serve. Off unless the
     /// scan opted in.
     pub archived_bundles: bool,
+    /// Crawl fetch workers. `0` means the engine default (20, Go's count).
+    pub workers: usize,
 }
 
 /// The result of running one scan.
@@ -93,10 +95,10 @@ pub fn run_scan<F>(
     scan_id: &str,
     options: &ScanOptions,
     seeds: &[String],
-    mut fetch: F,
+    fetch: F,
 ) -> anyhow_like::Result<ScanReport>
 where
-    F: FnMut(&str) -> std::io::Result<Fetched> + Send,
+    F: Fn(&str) -> std::io::Result<Fetched> + Send + Sync,
 {
     // The anonymous crawl does not need to set headers; the auth-diff replay does. The
     // wrapper keeps every existing caller and test on the simple signature while the
@@ -117,7 +119,7 @@ pub fn run_scan_with_auth<F>(
     fetch: F,
 ) -> anyhow_like::Result<ScanReport>
 where
-    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched> + Send,
+    F: Fn(&str, &[(String, String)]) -> std::io::Result<Fetched> + Send + Sync,
 {
     run_pipeline(
         store,
@@ -142,7 +144,7 @@ pub fn run_scan_with_post<F, P>(
     post: P,
 ) -> anyhow_like::Result<ScanReport>
 where
-    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched> + Send,
+    F: Fn(&str, &[(String, String)]) -> std::io::Result<Fetched> + Send + Sync,
     P: Fn(&str, &str, &[(String, String)], &[u8]) -> std::io::Result<Fetched>
         + Send
         + Sync
@@ -172,7 +174,7 @@ pub fn run_scan_with_hub<F>(
     fetch: F,
 ) -> anyhow_like::Result<ScanReport>
 where
-    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched> + Send,
+    F: Fn(&str, &[(String, String)]) -> std::io::Result<Fetched> + Send + Sync,
 {
     run_pipeline(
         store,
@@ -199,7 +201,7 @@ pub fn run_scan_with_resolver<F>(
     fetch: F,
 ) -> anyhow_like::Result<ScanReport>
 where
-    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched> + Send,
+    F: Fn(&str, &[(String, String)]) -> std::io::Result<Fetched> + Send + Sync,
 {
     run_pipeline(
         store,
@@ -226,7 +228,7 @@ pub fn run_scan_cancellable<F>(
     fetch: F,
 ) -> anyhow_like::Result<ScanReport>
 where
-    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched> + Send,
+    F: Fn(&str, &[(String, String)]) -> std::io::Result<Fetched> + Send + Sync,
 {
     run_pipeline(
         store,
@@ -254,7 +256,7 @@ pub fn run_scan_cancellable_with_post<F, P>(
     post: P,
 ) -> anyhow_like::Result<ScanReport>
 where
-    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched> + Send,
+    F: Fn(&str, &[(String, String)]) -> std::io::Result<Fetched> + Send + Sync,
     P: Fn(&str, &str, &[(String, String)], &[u8]) -> std::io::Result<Fetched>
         + Send
         + Sync
@@ -368,7 +370,13 @@ mod tests {
             serde_json::from_value(json!({ "domain": "a.test" })).expect("options");
         store.create_scan("scan1", &options).expect("create");
 
-        let written = scan_and_store(&store, "scan1", "https://a.test/app.js", &token_body());
+        let written = scan_and_store(
+            &store,
+            "scan1",
+            "https://a.test/app.js",
+            &token_body(),
+            &std::collections::HashSet::new(),
+        );
         assert_eq!(written, 1, "one credential is one row");
 
         let rows = jsscan_store::load_secrets(&store, "scan1").expect("load");
@@ -387,7 +395,13 @@ mod tests {
         store.create_scan("scan-pub", &options).expect("create");
 
         let body = b"const k = 'pk_live_0123456789abcdefghijklmn';";
-        let written = scan_and_store(&store, "scan-pub", "https://a.test/app.js", body);
+        let written = scan_and_store(
+            &store,
+            "scan-pub",
+            "https://a.test/app.js",
+            body,
+            &std::collections::HashSet::new(),
+        );
         assert_eq!(written, 0, "a publishable key cannot authenticate");
         assert!(jsscan_store::load_secrets(&store, "scan-pub")
             .expect("load")
@@ -414,6 +428,7 @@ mod tests {
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
+            workers: 0,
         };
         let seeds = vec!["https://a.test/app.js".to_string()];
 
@@ -462,6 +477,7 @@ mod tests {
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
+            workers: 0,
         };
 
         let report = run_scan(
@@ -524,6 +540,7 @@ mod tests {
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
+            workers: 0,
         };
 
         let report = run_scan(
@@ -579,6 +596,7 @@ mod tests {
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
+            workers: 0,
         };
         let requested = std::sync::Mutex::new(Vec::new());
 
@@ -638,6 +656,7 @@ mod tests {
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
+            workers: 0,
         };
         let requested = std::sync::Mutex::new(Vec::new());
 
@@ -709,6 +728,7 @@ mod tests {
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
+            workers: 0,
         };
 
         let requested = std::sync::Mutex::new(Vec::new());
@@ -782,6 +802,7 @@ mod tests {
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
+            workers: 0,
         };
 
         let result = run_scan(
@@ -823,6 +844,7 @@ mod tests {
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
+            workers: 0,
         };
         let requested = std::sync::Mutex::new(Vec::new());
 
@@ -936,6 +958,7 @@ mod tests {
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
+            workers: 0,
         };
         let spec = br#"{"openapi":"3.0.0","info":{"title":"API","version":"1"},
             "paths":{"/v1/items":{"get":{"summary":"List"}}}}"#;
@@ -1046,6 +1069,7 @@ mod tests {
             auth_headers: vec![("authorization".to_string(), "Bearer t".to_string())],
             second_headers: Vec::new(),
             archived_bundles: false,
+            workers: 0,
         };
 
         let report = run_scan(
@@ -1091,7 +1115,13 @@ mod tests {
             serde_json::from_value(json!({ "domain": "a.test" })).expect("options");
         store.create_scan("scan2", &options).expect("create");
 
-        let written = scan_and_store(&store, "scan2", "https://a.test/", b"<html>hi</html>");
+        let written = scan_and_store(
+            &store,
+            "scan2",
+            "https://a.test/",
+            b"<html>hi</html>",
+            &std::collections::HashSet::new(),
+        );
         assert_eq!(written, 0);
         assert!(jsscan_store::load_secrets(&store, "scan2")
             .expect("load")
@@ -1110,6 +1140,7 @@ mod tests {
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
+            workers: 0,
         };
         let seeds = vec!["https://a.test/app.js".to_string()];
 
@@ -1154,6 +1185,7 @@ mod tests {
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
+            workers: 0,
         };
         let seeds = vec!["https://a.test/app.js".to_string()];
 
@@ -1203,6 +1235,7 @@ mod tests {
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
+            workers: 0,
         };
         let seeds = vec!["https://a.test/".to_string()];
 
@@ -1242,6 +1275,7 @@ mod tests {
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
+            workers: 0,
         };
         let seeds = vec!["https://a.test/".to_string()];
 
@@ -1290,6 +1324,7 @@ mod tests {
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
+            workers: 0,
         };
         let seeds = vec![
             "https://a.test/src/auth.js".to_string(),
@@ -1336,6 +1371,7 @@ mod tests {
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
+            workers: 0,
         };
         let seeds = vec!["https://a.test/app.js".to_string()];
         let map = br#"{
@@ -1398,6 +1434,7 @@ mod tests {
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
+            workers: 0,
         };
         let seeds = vec!["https://a.test/app.js".to_string()];
 
@@ -1441,6 +1478,7 @@ mod tests {
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
+            workers: 0,
         };
         let seeds = vec!["https://a.test/".to_string()];
 
@@ -1487,6 +1525,7 @@ mod tests {
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
+            workers: 0,
         };
         let report = run_scan(&store, "scan-quiet", &quiet, &seeds, |_url| {
             Ok(Fetched {
@@ -1510,6 +1549,7 @@ mod tests {
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: true,
+            workers: 0,
         };
         let report = run_scan(&store, "scan-archive", &opted_in, &seeds, |url| {
             let (status, body): (u16, Vec<u8>) = if url.contains("cdx") {
@@ -1572,6 +1612,7 @@ mod tests {
                 auth_headers: Vec::new(),
                 second_headers: Vec::new(),
                 archived_bundles: false,
+                workers: 0,
             },
             &["https://a.test/".to_string()],
             move |_url, headers| {
@@ -1638,6 +1679,7 @@ mod tests {
                 auth_headers: Vec::new(),
                 second_headers: Vec::new(),
                 archived_bundles: false,
+                workers: 0,
             },
             &seeds,
             |url| {
@@ -1684,6 +1726,7 @@ mod tests {
                 auth_headers: Vec::new(),
                 second_headers: Vec::new(),
                 archived_bundles: false,
+                workers: 0,
             },
             &seeds,
             |url| {

@@ -740,6 +740,7 @@ impl App {
                 second_headers: Vec::new(),
                 // A resume of an opted-in scan keeps asking the archive.
                 archived_bundles: scan.options.archived_bundles,
+                workers: 0,
             },
             seeds,
         };
@@ -1106,6 +1107,7 @@ impl App {
                             auth_headers: Vec::new(),
                             second_headers: Vec::new(),
                             archived_bundles: options.archived_bundles,
+                            workers: 0,
                             max_requests: std::env::var("JSSCAN_MAX_REQUESTS")
                                 .ok()
                                 .and_then(|value| value.parse().ok())

@@ -1,9 +1,8 @@
-//! The Rust server, startable.
+//! The Rust server binary.
 //!
-//! Usage: `jsscan-server [db-path]` — defaults to `data/scans.db`, the same store the
-//! dashboard reads. **This binary is not the default yet.** The Go server still serves
-//! the operator's dashboard, and two processes writing one SQLite file is a corruption
-//! risk, not a migration. Point it at a copy until the port is complete.
+//! Started by `_start_serve.sh` by default since 2026-11-17.
+//! To start the Go server instead: `JSSCAN_GO=1 bash _start_serve.sh`.
+//! Two processes must never open the same SQLite file simultaneously.
 
 use std::sync::Arc;
 

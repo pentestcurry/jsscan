@@ -15,6 +15,7 @@ The server renders these; no port list lives in Rust.
 | remote | Remote access | 22,23,111,512,513,514,873,2049,3389,5900,5901,5985,5986,10000 | false | false | false | false | SSH, telnet, VNC, NFS, rsync and the remote-management surfaces. |
 | ctf | CTF / challenge | 21,22,23,25,53,79,80,110,111,135,139,143,443,445,465,587,993,995,1080,1433,1521,2049,2375,3000,3128,3306,3389,4444,5000,5432,5555,5900,5985,6379,6666,7001,7777,8000,8008,8080,8081,8443,8888,9000,9090,9200,9999,10000,11211,12345,1337,27017,31337,44444,50000 | false | false | false | false | The usual challenge services plus the high ports CTF boxes like to hide behind. |
 | full | Full TCP (1-65535) | default | true | true | false | false | Every TCP port. Needs nmap, RustScan or Naabu and can take a long time; Stop is always available. |
+| full-identify | Full TCP+UDP with identification | default | true | true | false | true | Every TCP port plus UDP top-1000 with `-sV` version probes. Every open port is identified before hypothesis generation; the generic `service-exposed` stubs are only for ports no probe could name. Needs nmap. |
 
 `default` means "the engine's default set"; the catalog's `default_ports` is the explicit list
 an external engine receives.

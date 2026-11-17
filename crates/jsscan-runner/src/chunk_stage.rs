@@ -55,7 +55,13 @@ pub fn collect_chunks(body: &str, base_url: &str, host: &str) -> Vec<String> {
 }
 
 /// Fetch and analyse the chunks, bounded per run.
-pub fn run<F>(store: &Store, scan_id: &str, chunks: &[String], mut fetch: F) -> ChunkOutcome
+pub fn run<F>(
+    store: &Store,
+    scan_id: &str,
+    chunks: &[String],
+    names: &std::collections::HashSet<String>,
+    mut fetch: F,
+) -> ChunkOutcome
 where
     F: FnMut(&str) -> std::io::Result<Fetched>,
 {
@@ -79,7 +85,7 @@ where
         }
 
         outcome.urls += crate::store_url(store, scan_id, chunk, &fetched);
-        outcome.secrets += crate::scan_and_store(store, scan_id, chunk, &fetched.body);
+        outcome.secrets += crate::scan_and_store(store, scan_id, chunk, &fetched.body, names);
         outcome.findings += crate::signals_stage::store_signals(
             store,
             scan_id,
@@ -143,9 +149,13 @@ mod tests {
         );
         assert_eq!(chunks, vec!["https://a.test/assets/lazy-1.js"]);
 
-        let outcome = run(&store, "k1", &chunks, |_url| {
-            Ok(fetched(br#"fetch("/api/lazy");"#))
-        });
+        let outcome = run(
+            &store,
+            "k1",
+            &chunks,
+            &std::collections::HashSet::new(),
+            |_url| Ok(fetched(br#"fetch("/api/lazy");"#)),
+        );
         assert_eq!(outcome.urls, 1);
         assert!(outcome.routes >= 1, "the chunk's own route is recorded");
 
@@ -160,7 +170,13 @@ mod tests {
         let chunks: Vec<String> = (0..(MAX_CHUNKS_PER_RUN + 50))
             .map(|index| format!("https://a.test/c{index}.js"))
             .collect();
-        let outcome = run(&store, "k1", &chunks, |_url| Ok(fetched(b"")));
+        let outcome = run(
+            &store,
+            "k1",
+            &chunks,
+            &std::collections::HashSet::new(),
+            |_url| Ok(fetched(b"")),
+        );
         assert_eq!(outcome.requested, MAX_CHUNKS_PER_RUN);
     }
 }

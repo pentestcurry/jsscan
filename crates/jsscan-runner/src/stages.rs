@@ -15,26 +15,29 @@ pub(crate) struct Sample {
 }
 
 /// Wrap a fetch so each call's duration and size are recorded when timing is on.
+/// The wrapper is `Fn`/`Sync` because the crawl's worker pool shares it.
 pub(crate) fn timed_fetch<'a, F>(
-    fetch: &'a mut F,
+    fetch: &'a F,
     timing: bool,
-    samples: &'a std::cell::RefCell<Vec<Sample>>,
-) -> impl FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched> + 'a
+    samples: &'a std::sync::Mutex<Vec<Sample>>,
+) -> impl Fn(&str, &[(String, String)]) -> std::io::Result<Fetched> + Sync + 'a
 where
-    F: FnMut(&str, &[(String, String)]) -> std::io::Result<Fetched> + Send,
+    F: Fn(&str, &[(String, String)]) -> std::io::Result<Fetched> + Sync,
 {
     move |url: &str, headers: &[(String, String)]| {
         let start = std::time::Instant::now();
         let result = fetch(url, headers);
         if timing {
             let elapsed = start.elapsed();
-            samples.borrow_mut().push(Sample {
-                url: url.to_string(),
-                duration: elapsed,
-                size: result.as_ref().map(|page| page.body.len()).unwrap_or(0),
-                ok: result.is_ok(),
-                reused: jsscan_crawl::session::last_was_reuse(),
-            });
+            if let Ok(mut samples) = samples.lock() {
+                samples.push(Sample {
+                    url: url.to_string(),
+                    duration: elapsed,
+                    size: result.as_ref().map(|page| page.body.len()).unwrap_or(0),
+                    ok: result.is_ok(),
+                    reused: jsscan_crawl::session::last_was_reuse(),
+                });
+            }
         }
         result
     }
@@ -323,7 +326,18 @@ pub(crate) fn store_candidate_url(store: &Store, scan_id: &str, url: &str) -> us
 
 /// Scan one body and write its findings. Separated from `run_scan` so the write path
 /// can be tested directly while the loop keeps its own tests.
-pub fn scan_and_store(store: &Store, scan_id: &str, url: &str, body: &[u8]) -> usize {
+///
+/// `names` is the scan's source-map original identifiers, loaded once per crawl:
+/// a secret whose minified variable name carries no signal is labelled with the
+/// nearest original name in its context window — the same enrichment Go's
+/// `EnrichSecretRowWithNames` applies. Values are never touched.
+pub fn scan_and_store(
+    store: &Store,
+    scan_id: &str,
+    url: &str,
+    body: &[u8],
+    names: &std::collections::HashSet<String>,
+) -> usize {
     let hits = scan_body(url, body);
     if hits.is_empty() {
         return 0;
@@ -352,6 +366,7 @@ pub fn scan_and_store(store: &Store, scan_id: &str, url: &str, body: &[u8]) -> u
             // Advisory only: a publishable or test key is meant to be in the
             // bundle, so the row says so. Severity is left exactly as detected.
             "note": jsscan_secrets::note_for(hit.type_name, &hit.value),
+            "enclosing_symbol_path": source_name_label(&hit.context, &hit.value, names),
         })) else {
             continue;
         };
@@ -374,4 +389,49 @@ pub fn scan_and_store(store: &Store, scan_id: &str, url: &str, body: &[u8]) -> u
         }
     }
     written
+}
+
+/// Identifier-shaped tokens in a context window, as source-map `names[]`
+/// entries are original identifiers: only tokens that appear verbatim can
+/// match — a fully minified token never does, and that is the honest limit of
+/// this label. Ported from `sourceIdentRe`/`SourceNameLabel` in
+/// `internal/platform/ingest_enrich.go`.
+fn source_ident_re() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"[A-Za-z_$][A-Za-z0-9_$]*").expect("source ident regex"))
+}
+
+/// The source-map name nearest the secret value in the context window, or ""
+/// when no name appears. The nearest match wins so a window naming several
+/// identifiers labels the binding, not a neighbour.
+pub(crate) fn source_name_label(
+    context: &str,
+    value: &str,
+    names: &std::collections::HashSet<String>,
+) -> String {
+    if names.is_empty() || context.is_empty() {
+        return String::new();
+    }
+    let value_at = context.find(value);
+    let mut best = String::new();
+    let mut best_dist: Option<isize> = None;
+    for captures in source_ident_re().captures_iter(context) {
+        let whole = captures.get(0).expect("whole match");
+        let name = whole.as_str();
+        if !names.contains(name) {
+            continue;
+        }
+        // Go's distance is signed: a match overlapping the value's start counts
+        // negative and wins over every separated candidate.
+        let dist = match value_at {
+            Some(at) if whole.end() <= at => (at - whole.end()) as isize,
+            Some(at) => whole.start() as isize - at as isize,
+            None => whole.start() as isize,
+        };
+        if best_dist.is_none_or(|current| dist < current) {
+            best = name.to_string();
+            best_dist = Some(dist);
+        }
+    }
+    best
 }

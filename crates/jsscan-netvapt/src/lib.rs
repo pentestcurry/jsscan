@@ -104,6 +104,9 @@ pub struct Options {
     pub service_detection: bool,
     /// Use the deeper version probe (no `--version-light`) for the service pass.
     pub advanced: bool,
+    /// Sweep every UDP port and confirm candidates with protocol payloads,
+    /// instead of the curated service list. Slow; proof over coverage.
+    pub udp_wide: bool,
 }
 
 /// What the run found.

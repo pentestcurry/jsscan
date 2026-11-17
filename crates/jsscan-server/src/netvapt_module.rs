@@ -17,7 +17,7 @@ mod engines;
 mod enrich;
 
 pub use engines::profiles;
-use engines::{engine_binary, enrich_services, run_external};
+use engines::{discover_udp, engine_binary, enrich_services, probe_banners, run_external};
 use enrich::enrich_routed_hosts;
 
 const DEFAULT_LIMIT: usize = 50;
@@ -494,6 +494,7 @@ pub fn start_run(guard: &RunGuard, store: Option<&Store>, request: &Request) -> 
     let full_ports = profile.full_ports;
     let top_ports = profile.top_ports;
     let advanced = profile.advanced;
+    let udp_wide = profile.udp_wide;
     if profile.external_only && engine == "netprobe" {
         return Response::json(
             400,
@@ -613,6 +614,7 @@ pub fn start_run(guard: &RunGuard, store: Option<&Store>, request: &Request) -> 
         top_ports,
         service_detection,
         advanced,
+        udp_wide,
     };
     let guard_key = key.clone();
     let worker = store.clone();
@@ -693,7 +695,19 @@ fn run_probe(
             let mut result = outcome.result;
             enrich_routed_hosts(&mut result.hosts, options.routed);
             if options.service_detection {
-                enrich_services(&mut result.hosts, cancel, options.advanced);
+                let _ = enrich_services(&mut result.hosts, cancel, options.advanced);
+                // nmap's version probe leaves vendor agents and dynamic-RPC
+                // ports unnamed. One read-only banner round names what it can.
+                let _ = probe_banners(&mut result.hosts, cancel);
+                // TCP discovery cannot see a UDP port, so UDP gets its own
+                // sweep. It runs last so a slow UDP probe never delays the
+                // TCP labels the report is built from.
+                let _ = discover_udp(
+                    &mut result.hosts,
+                    cancel,
+                    options.advanced,
+                    options.udp_wide,
+                );
             }
             // The run row is the anchor for every host/port row below: a delete
             // that committed while the helper was finishing would otherwise leave

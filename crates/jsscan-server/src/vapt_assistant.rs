@@ -60,11 +60,13 @@ struct HostEvidence {
     services: BTreeMap<i32, ServiceEvidence>,
 }
 
-/// Every open port must produce at least one hypothesis. Specific rules above
-/// describe known services; this is the deterministic fallback for the rest
-/// (dynamic RPC ports, vendor agents, unknown listeners).
+/// Every open port that no probe could name must produce at least one hypothesis.
+/// Specific rules above describe known services; this is the deterministic fallback
+/// for the rest (dynamic RPC ports, vendor agents, unknown listeners). An identified
+/// port (product, service or probe method populated) never gets this stub — the
+/// rule hypotheses are enough, and a stub would dilute the identified signal.
 const GENERIC_RULE_ID: &str = "service-exposed";
-const GENERIC_CLAIM: &str = "Open {service} service on {ip}:{port} needs validation";
+const GENERIC_CLAIM: &str = "Unidentified service on {ip}:{port} needs validation";
 const GENERIC_RATIONALE: &str =
     "The {service} port is reachable ({service_detail}). Nmap safe checks can tell us more: {scripts}.";
 const GENERIC_CHECK: &str = "nmap -Pn -p{port} -sV --script \"safe and not broadcast and not external\" --script-timeout 20s {ip}";
@@ -689,6 +691,17 @@ struct Features {
     identity: BTreeSet<String>,
 }
 
+/// Whether a service row carries a positive identification: a probed service
+/// name, a product string, or the method that produced it. `unknown` is the
+/// stored form of "nothing named this port", so it does not count. An identified
+/// port never needs the `GENERIC_RULE_ID` stub, and it counts toward coverage as
+/// "identified".
+fn service_identified(service: &ServiceEvidence) -> bool {
+    let name = service.service.trim();
+    let named = !name.is_empty() && !name.eq_ignore_ascii_case("unknown");
+    !service.product.trim().is_empty() || named || service.method == "banner"
+}
+
 fn features(host: &HostEvidence) -> Features {
     let mut features = Features::default();
     for service in open_services(host) {
@@ -1277,6 +1290,7 @@ fn false_positive_reason(hypothesis: &Hypothesis, hosts: &[HostEvidence]) -> Opt
 #[derive(Default, Clone)]
 struct PortCoverage {
     service: String,
+    identified: usize,
     safe: usize,
     safe_ran: usize,
     confirmed: usize,
@@ -1293,10 +1307,17 @@ fn port_coverage(hosts: &[HostEvidence], hypotheses: &[Hypothesis]) -> Vec<Value
     let mut coverage: BTreeMap<(String, i32, String), PortCoverage> = BTreeMap::new();
     for host in hosts {
         for service in open_services(host) {
+            let identified = usize::from(service_identified(service));
+            let proto = if service.proto.is_empty() {
+                "tcp".to_string()
+            } else {
+                service.proto.clone()
+            };
             coverage
-                .entry((host.ip.clone(), service.port, "tcp".to_string()))
+                .entry((host.ip.clone(), service.port, proto))
                 .or_insert_with(|| PortCoverage {
                     service: service.service.clone(),
+                    identified,
                     ..PortCoverage::default()
                 });
         }
@@ -1363,6 +1384,7 @@ fn port_coverage(hosts: &[HostEvidence], hypotheses: &[Hypothesis]) -> Vec<Value
                 "port": port,
                 "proto": proto,
                 "service": row.service,
+                "identified": row.identified,
                 "safe": row.safe,
                 "safe_ran": row.safe_ran,
                 "confirmed": row.confirmed,
@@ -1535,7 +1557,7 @@ fn analyze_engagement(
                     created += 1;
                 }
             }
-            if !port_has_safe {
+            if !port_has_safe && !service_identified(service) {
                 let fp = fingerprint(service.port, generic_id, &service.service, "");
                 let template = match store.cached_hypothesis(&fp).map_err(|e| e.to_string())? {
                     Some(cached) => {
@@ -1600,10 +1622,10 @@ fn analyze_engagement(
                         &check_action,
                     )
                     .map_err(|e| e.to_string())?;
-                if store
+                let inserted = store
                     .add_hypothesis(&hypothesis)
-                    .map_err(|e| e.to_string())?
-                {
+                    .map_err(|e| e.to_string())?;
+                if inserted {
                     created += 1;
                 }
             }
@@ -1813,9 +1835,13 @@ fn prune_stale_generics(
     }
     let mut specific = std::collections::HashSet::new();
     for hypothesis in &hypotheses {
+        // A version lead is a note about a product version, not an active
+        // approach. It must not retire the connectivity check for a port: a
+        // lead on an unnamed listener says nothing about what is listening.
         if !hypothesis.check_id.is_empty()
             && hypothesis.check_id != GENERIC_RULE_ID
             && hypothesis.check_id != GENERIC_CONNECT_ID
+            && hypothesis.check_class != "version"
         {
             specific.insert((hypothesis.host.clone(), hypothesis.port as i32));
         }
@@ -2450,16 +2476,36 @@ fn tls_details(output: &str) -> Value {
     let mut not_after = String::new();
     for line in output.lines() {
         let lower = line.to_ascii_lowercase();
-        let Some((_, value)) = line.split_once(':') else {
-            continue;
-        };
-        let value = value.trim();
-        if lower.contains("subject:") {
-            subject = value.to_string();
-        } else if lower.contains("issuer:") {
-            issuer = value.to_string();
-        } else if lower.contains("not valid after") {
-            not_after = value.to_string();
+        // openssl prints `subject=CN = app.example.com` (3.x) and
+        // `subject: /CN=app.example.com` (older), and the nmap wrapper prefixes
+        // each line with `|`. The field name is what precedes the separator on
+        // the line; the value follows it.
+        for separator in ['=', ':'] {
+            let Some((name, value)) = line.split_once(separator) else {
+                continue;
+            };
+            let field = name
+                .trim()
+                .trim_start_matches('|')
+                .trim()
+                .trim_start_matches(|c: char| !c.is_ascii_alphabetic());
+            let value = value.trim();
+            if field.eq_ignore_ascii_case("subject") && subject.is_empty() {
+                subject = value.to_string();
+                break;
+            }
+            if field.eq_ignore_ascii_case("issuer") && issuer.is_empty() {
+                issuer = value.to_string();
+                break;
+            }
+        }
+        if lower.contains("not valid after") || lower.contains("notafter") {
+            if let Some((_, value)) = line.split_once(':') {
+                let value = value.trim();
+                if !value.is_empty() {
+                    not_after = value.to_string();
+                }
+            }
         }
     }
     json!({
@@ -3889,6 +3935,7 @@ fn run_action(check_id: &str, host: &str, port: i32) -> Result<(String, String),
         "deep-vuln" => nmap_safe(host, port),
         "unidentified-probe" => unidentified_probe(host, port),
         "http-headers" => http_get(host, port, "http", "/"),
+        "tls-cert" => tls_cert(host, port),
         "udp-vuln" => udp_safe(host, port),
         "ntp-info" => udp_ntp(host, port),
         "snmp-info" => udp_snmp(host, port, "public"),
@@ -3899,6 +3946,31 @@ fn run_action(check_id: &str, host: &str, port: i32) -> Result<(String, String),
         "udp-service" => udp_version(host, port),
         _ => Err(format!("no catalog tools registered for {check_id}")),
     }
+}
+
+/// One TLS handshake that reports the peer certificate.
+///
+/// The SNI name is the host's own name when it has one, so a vhost certificate
+/// is the one the server would actually present. `read-only` is the point:
+/// this only reads the handshake and the certificate.
+fn tls_cert(host: &str, port: i32) -> Result<(String, String), String> {
+    let servername = if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        "localhost"
+    } else {
+        host
+    };
+    let args = vec![
+        "s_client".to_string(),
+        "-connect".to_string(),
+        format!("{host}:{port}"),
+        "-servername".to_string(),
+        servername.to_string(),
+        "-showcerts".to_string(),
+    ];
+    let command =
+        format!("openssl s_client -connect {host}:{port} -servername {servername} -showcerts");
+    let output = run_command("openssl", &args, Duration::from_secs(15))?;
+    Ok((command, output))
 }
 
 fn check_view(check: &EngagementCheck) -> Value {
@@ -4933,7 +5005,7 @@ fn add_followup_hypotheses(
                 port,
                 "tcp",
                 &service_label,
-                "unidentified-probe",
+                "tls-cert",
                 "safe",
                 &action,
             )
@@ -5008,7 +5080,7 @@ fn seed_deep_discovery(store: &Store, engagement: &Engagement, host: &str) -> Re
     let fp = fingerprint(0, "deep-discovery", "host", "");
     let stamp = now_rfc3339_nano();
     let check_action = format!(
-        "nmap -Pn -n -p- -sV --version-light --max-retries 1 --max-rate 1000 -oG - {host}; nmap -Pn -n -sU --top-ports 100 -sV --version-light --max-retries 1 --max-rate 300 --host-timeout 120s -oG - {host}"
+                "nmap -Pn -n -p- -sV --version-light --max-retries 1 --max-rate 1000 -oG - {host}; nmap -Pn -n -sU -p 53,67,68,69,111,123,137,138,161,162,389,427,500,512,513,514,520,546,547,623,631,1701,1900,2049,3478,3702,4500,5060,5353,5355,11211 --max-retries 1 --max-rate 300 --host-timeout 120s -oG - {host}"
     );
     let hypothesis = Hypothesis {
         id: new_id("hyp"),
@@ -5834,7 +5906,7 @@ pub fn summary_csv(store: Option<&Store>, id: &str) -> Response {
     let hypotheses = visible_hypotheses(&all_hypotheses, &hosts);
     let findings = store.findings(id).unwrap_or_default();
     let mut csv = String::from(
-        "ip,device_type,firewall,filtered_ports,names,vendor,os,port,service,product,version,cpe,tunnel,method,hypotheses,high,medium,low,findings\n",
+        "ip,device_type,firewall,filtered_ports,names,vendor,os,port,service,product,version,identified,cpe,tunnel,method,hypotheses,high,medium,low,findings\n",
     );
     for host in &hosts {
         let (firewall, filtered) = firewall_state(host);
@@ -5865,7 +5937,7 @@ pub fn summary_csv(store: Option<&Store>, id: &str) -> Response {
                 })
                 .count();
             csv.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
                 csv_cell(&host.ip),
                 csv_cell(device_type(host)),
                 csv_cell(firewall),
@@ -5877,6 +5949,7 @@ pub fn summary_csv(store: Option<&Store>, id: &str) -> Response {
                 csv_cell(&service.service),
                 csv_cell(&service.product),
                 csv_cell(&service.version),
+                u8::from(service_identified(service)),
                 csv_cell(&service.cpe.join(", ")),
                 csv_cell(&service.tunnel),
                 csv_cell(&service.method),
@@ -5922,6 +5995,7 @@ pub fn summary(store: Option<&Store>, id: &str) -> Response {
     }
     let mut open_total = 0usize;
     let mut covered_services = 0usize;
+    let mut identified_services = 0usize;
     let devices: Vec<Value> = hosts
         .iter()
         .map(|host| {
@@ -5930,6 +6004,10 @@ pub fn summary(store: Option<&Store>, id: &str) -> Response {
             covered_services += services
                 .iter()
                 .filter(|service| covered.contains(&(host.ip.clone(), service.port)))
+                .count();
+            identified_services += services
+                .iter()
+                .filter(|service| service_identified(service))
                 .count();
             let host_hypotheses: Vec<&Hypothesis> = hypotheses
                 .iter()
@@ -5955,6 +6033,10 @@ pub fn summary(store: Option<&Store>, id: &str) -> Response {
                 "firewall": firewall,
                 "filtered_ports": filtered_ports,
                 "open_services": services.len(),
+                "identified_services": services
+                    .iter()
+                    .filter(|service| service_identified(service))
+                    .count(),
                 "hypotheses": host_hypotheses.len(),
                 "high": high,
                 "medium": medium,
@@ -5980,6 +6062,8 @@ pub fn summary(store: Option<&Store>, id: &str) -> Response {
             "totals": {
                 "devices": hosts.len(),
                 "open_services": open_total,
+                "identified_services": identified_services,
+                "unidentified_services": open_total.saturating_sub(identified_services),
                 "covered_services": covered_services,
                 "uncovered_services": open_total.saturating_sub(covered_services),
                 "hypotheses": hypotheses.len(),
@@ -6234,16 +6318,25 @@ pub fn report(store: Option<&Store>, id: &str, request: &Request) -> Response {
             ));
         }
 
+        let identified = coverage
+            .iter()
+            .filter(|row| row["identified"].as_u64().unwrap_or(0) > 0)
+            .count();
+        md.push_str(&format!(
+            "\nService identification: **{identified} / {}** open ports have a known service.\n",
+            coverage.len()
+        ));
         md.push_str("\n## Per-port coverage\n\n");
-        md.push_str("| Host | Port | Proto | Service | Safe | Ran | Confirmed | Negative | Opaque | Manual | Status |\n");
-        md.push_str("|---|---:|---|---|---:|---:|---:|---:|---:|---:|---|\n");
+        md.push_str("| Host | Port | Proto | Service | Identified | Safe | Ran | Confirmed | Negative | Opaque | Manual | Status |\n");
+        md.push_str("|---|---:|---|---|---|---:|---:|---:|---:|---:|---:|---|\n");
         for row in &coverage {
             md.push_str(&format!(
-                "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
                 row["ip"].as_str().unwrap_or(""),
                 row["port"].as_i64().unwrap_or(0),
                 row["proto"].as_str().unwrap_or("tcp"),
                 row["service"].as_str().unwrap_or(""),
+                row["identified"].as_u64().unwrap_or(0),
                 row["safe"].as_u64().unwrap_or(0),
                 row["safe_ran"].as_u64().unwrap_or(0),
                 row["confirmed"].as_u64().unwrap_or(0),
@@ -7242,5 +7335,131 @@ mod tests {
             http_details("HTTP/1.1 200 OK\nServer: nginx/1.24.0\n|_http-title: Admin portal");
         assert_eq!(details["server"], "nginx/1.24.0");
         assert_eq!(details["title"], "Admin portal");
+    }
+
+    #[test]
+    fn tls_details_read_subject_issuer_and_expiry_from_showcerts() {
+        let details = tls_details(
+            "subject=CN = app.example.com\nissuer=C = US, O = Example CA\n* Not valid before: 2026-11-06 12:00:00\n* Not valid after: 2026-12-01T00:00:00\n",
+        );
+        assert_eq!(details["subject"], "CN = app.example.com", "{details}");
+        assert_eq!(details["issuer"], "C = US, O = Example CA", "{details}");
+        assert_eq!(details["not_after"], "2026-12-01T00:00:00", "{details}");
+    }
+
+    fn engagement_with_ports(ports: &[(i64, &str, &str)]) -> (TestDir, Store, Engagement) {
+        let dir = TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let run = jsscan_store::netvapt::NetRun::queued(
+            "run1",
+            "192.168.1.0/24",
+            "eth0",
+            false,
+            "netprobe",
+            "probe",
+        );
+        store.create_net_run(&run).expect("run");
+        let (engagement, _, _, _) =
+            create_for_run(&store, "run1", "signed policy", "").expect("create");
+        store
+            .add_net_host(&jsscan_store::netvapt::NetHost {
+                run_id: "run1".into(),
+                ip: "192.168.1.10".into(),
+                ..Default::default()
+            })
+            .expect("host");
+        for (port, service, product) in ports {
+            store
+                .add_net_port(&jsscan_store::netvapt::NetPort {
+                    run_id: "run1".into(),
+                    ip: "192.168.1.10".into(),
+                    port: *port,
+                    proto: "tcp".into(),
+                    state: "open".into(),
+                    service: (*service).to_string(),
+                    product: (*product).to_string(),
+                    ..Default::default()
+                })
+                .expect("port");
+        }
+        (dir, store, engagement)
+    }
+
+    #[test]
+    fn an_identified_port_does_not_get_the_generic_stub() {
+        // 445 is named by the version pass; 5040 is a bare listener.
+        let (_dir, store, engagement) = engagement_with_ports(&[
+            (445, "microsoft-ds", "Microsoft Windows SMB"),
+            (5040, "", ""),
+        ]);
+        analyze_engagement(&store, &engagement, &std::collections::HashSet::new())
+            .expect("analyze");
+        let rows = store.hypotheses(&engagement.id).expect("hypotheses");
+        let generic: Vec<&Hypothesis> = rows
+            .iter()
+            .filter(|row| row.check_id == GENERIC_RULE_ID)
+            .collect();
+        assert_eq!(generic.len(), 1, "{generic:?}");
+        assert_eq!(generic[0].port, 5040);
+        assert!(
+            generic[0].claim.contains("Unidentified"),
+            "{}",
+            generic[0].claim
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.port == 445 && row.check_id == GENERIC_RULE_ID),
+            "445 was identified, so it needs no stub"
+        );
+    }
+
+    #[test]
+    fn a_port_named_only_by_its_banner_is_still_identified() {
+        let (_dir, store, engagement) = engagement_with_ports(&[(5040, "", ""), (5555, "", "")]);
+        store
+            .add_net_port(&jsscan_store::netvapt::NetPort {
+                run_id: "run1".into(),
+                ip: "192.168.1.10".into(),
+                port: 5555,
+                proto: "tcp".into(),
+                state: "open".into(),
+                service: "redis".into(),
+                method: "banner".into(),
+                ..Default::default()
+            })
+            .expect("port");
+        analyze_engagement(&store, &engagement, &std::collections::HashSet::new())
+            .expect("analyze");
+        let rows = store.hypotheses(&engagement.id).expect("hypotheses");
+        let generic: Vec<&Hypothesis> = rows
+            .iter()
+            .filter(|row| row.check_id == GENERIC_RULE_ID)
+            .collect();
+        assert_eq!(generic.len(), 1, "{generic:?}");
+        assert_eq!(generic[0].port, 5040);
+    }
+
+    #[test]
+    fn port_coverage_counts_identified_services() {
+        let mut host = host_with_ports(&[(445, "microsoft-ds")]);
+        host.ip = "192.168.1.10".into();
+        host.services.get_mut(&445).expect("service").product = "Microsoft Windows SMB".to_string();
+        host.services.insert(
+            5040,
+            ServiceEvidence {
+                port: 5040,
+                state: "open".to_string(),
+                ..Default::default()
+            },
+        );
+        let coverage = port_coverage(&[host], &[]);
+        let identified: Vec<i64> = coverage
+            .iter()
+            .filter(|row| row["identified"].as_u64().unwrap_or(0) > 0)
+            .map(|row| row["port"].as_i64().unwrap_or(0))
+            .collect();
+        assert_eq!(identified, vec![445]);
+        assert_eq!(coverage.len(), 2);
     }
 }

@@ -18,7 +18,13 @@ pub struct WasmOutcome {
     pub routes: usize,
 }
 
-pub fn scan(store: &Store, scan_id: &str, source_url: &str, body: &[u8]) -> WasmOutcome {
+pub fn scan(
+    store: &Store,
+    scan_id: &str,
+    source_url: &str,
+    body: &[u8],
+    names: &std::collections::HashSet<String>,
+) -> WasmOutcome {
     let mut outcome = WasmOutcome::default();
     let host = jsscan_crawl::normalize::host_of(source_url);
     if host.is_empty() {
@@ -62,6 +68,11 @@ pub fn scan(store: &Store, scan_id: &str, source_url: &str, body: &[u8]) -> Wasm
                 "description": hit.description,
                 "entropy": hit.entropy,
                 "confidence": hit.confidence,
+                "enclosing_symbol_path": crate::stages::source_name_label(
+                    &hit.context,
+                    &hit.value,
+                    names,
+                ),
             })) {
                 Ok(row) => row,
                 Err(_) => continue,
@@ -96,7 +107,13 @@ mod tests {
         body.extend_from_slice(b"/api/v1/orders\x00");
         body.extend_from_slice(b"github_pat_11ABCDEFG0abcdefghijklmnopqrstuvwxyz0123456789\x00");
 
-        let outcome = scan(&store, "w1", "https://a.test/app.wasm", &body);
+        let outcome = scan(
+            &store,
+            "w1",
+            "https://a.test/app.wasm",
+            &body,
+            &std::collections::HashSet::new(),
+        );
         assert_eq!(outcome.routes, 1);
         assert_eq!(
             outcome.secrets, 1,
@@ -117,7 +134,13 @@ mod tests {
         let store = store_with_scan(&dir);
         let mut body = b"\x00asm".to_vec();
         body.extend_from_slice(b"/app.wasm\x00");
-        let outcome = scan(&store, "w1", "https://a.test/app.wasm", &body);
+        let outcome = scan(
+            &store,
+            "w1",
+            "https://a.test/app.wasm",
+            &body,
+            &std::collections::HashSet::new(),
+        );
         assert_eq!(outcome.routes, 0);
     }
 }

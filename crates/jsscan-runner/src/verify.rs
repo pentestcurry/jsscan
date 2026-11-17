@@ -275,6 +275,62 @@ fn secret_verify_context(row: &SecretRow) -> Context {
             }
         }
     }
+    if row.r#type == "auth0_client_secret" {
+        let haystack = format!("{} {}", row.context, row.source_url);
+        if !context.contains_key("auth0_domain") {
+            if let Some(captures) = auth0_tenant_re().captures(&haystack) {
+                if let Some(tenant) = captures.get(1) {
+                    context.insert(
+                        "auth0_domain".to_string(),
+                        format!("https://{}", tenant.as_str().to_lowercase()),
+                    );
+                }
+            }
+        }
+        if !context.contains_key("auth0_client_id") {
+            if let Some(captures) = auth0_client_id_re().captures(&haystack) {
+                if let Some(id) = captures.get(1) {
+                    context.insert("auth0_client_id".to_string(), id.as_str().to_string());
+                }
+            }
+        }
+    }
+    if row.r#type == "dockerhub_access_token" && !context.contains_key("dockerhub_username") {
+        let haystack = format!("{} {}", row.context, row.source_url);
+        let username = dockerhub_user_re()
+            .captures(&haystack)
+            .and_then(|captures| captures.get(1).map(|user| user.as_str().to_string()))
+            .or_else(|| {
+                dockerhub_user_field_re()
+                    .captures(&haystack)
+                    .and_then(|captures| captures.get(1).map(|user| user.as_str().to_string()))
+            });
+        if let Some(username) = username {
+            context.insert("dockerhub_username".to_string(), username.to_lowercase());
+        }
+    }
+    if row.r#type == "firebase_web_api_key" && !context.contains_key("firebase_project") {
+        let haystack = format!("{} {}", row.context, row.source_url);
+        let project = firebase_project_field_re()
+            .captures(&haystack)
+            .and_then(|captures| captures.get(1).map(|m| m.as_str().to_lowercase()))
+            .or_else(|| {
+                firebase_host_re()
+                    .captures(&haystack)
+                    .and_then(|captures| captures.get(1).map(|m| m.as_str().to_lowercase()))
+            })
+            .or_else(|| {
+                let aud = jsscan_secrets::verify::jwt_claim_string(&row.value, "aud");
+                if aud.is_empty() {
+                    None
+                } else {
+                    Some(aud.to_lowercase())
+                }
+            });
+        if let Some(project) = project {
+            context.insert("firebase_project".to_string(), project);
+        }
+    }
     context
 }
 
@@ -318,6 +374,68 @@ fn grafana_host_re() -> &'static Regex {
 fn okta_host_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)https://([a-z0-9-]+)\.okta\.com").expect("okta"))
+}
+
+/// Finds the tenant domain the bundle names; the verifier pins the dialed host
+/// to *.auth0.com itself, so a lookalike domain extracted here is refused
+/// rather than probed.
+fn auth0_tenant_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:https://)?([a-z0-9][a-z0-9-]{0,60}\.auth0\.com)").expect("auth0 tenant")
+    })
+}
+
+/// Finds the client id paired with an Auth0 client secret. Auth0 client ids
+/// are 32 hex characters; anything looser would pair the secret with an
+/// unrelated identifier.
+fn auth0_client_id_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)client[_-]?id["']?\s*[:=]\s*["']?([a-f0-9]{32})["']?"#)
+            .expect("auth0 client id")
+    })
+}
+
+/// Finds the Docker Hub username the PAT belongs to, either from a
+/// hub.docker.com/u/<name> profile link or a username field near a docker
+/// mention. The PAT itself does not encode it.
+fn dockerhub_user_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)hub\.docker\.com/u/([a-z0-9][a-z0-9_.-]{2,34})").expect("dockerhub user")
+    })
+}
+
+fn dockerhub_user_field_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?:dockerhub|docker[_-]?hub|hub\.docker\.com)[^\n]{0,100}?(?:user(?:name)?|login)["']?\s*[:=]\s*["']?([a-z0-9][a-z0-9_.-]{2,34})"#,
+        )
+        .expect("dockerhub user field")
+    })
+}
+
+/// Finds the project id a Firebase web config names beside its API key.
+fn firebase_project_field_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)project[_-]?id["']?\s*[:=]\s*["']([a-z][a-z0-9-]{2,29})["']"#)
+            .expect("firebase project field")
+    })
+}
+
+/// Finds the Firebase project in a *.firebaseapp.com / *.web.app /
+/// *.firebaseio.com / *.appspot.com host — the referrer the key was issued for.
+fn firebase_host_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:https?://)?([a-z][a-z0-9-]{2,29})\.(?:firebaseapp\.com|web\.app|firebaseio\.com|firebasedatabase\.app|appspot\.com)",
+        )
+        .expect("firebase host")
+    })
 }
 
 #[cfg(test)]
