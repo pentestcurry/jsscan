@@ -415,7 +415,19 @@ CREATE INDEX IF NOT EXISTS idx_net_runs_created ON net_runs(created_at DESC);
 	if err := s.migrateURLRows(); err != nil {
 		return err
 	}
-	return s.migrateSecretRows()
+	if err := s.migrateSecretRows(); err != nil {
+		return err
+	}
+	// Host-level findings (header, cookie, jwt, waf) collapse to one fact per
+	// host at read time; the partial unique index keeps the same
+	// (kind, host, param, evidence) from being stored twice for url='' rows
+	// across rescans. Per-URL findings keep their URL in the key and are
+	// untouched.
+	_, _ = s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS
+		idx_scan_signals_host_dedup
+		ON scan_findings(scan_id, kind, host, param, evidence)
+		WHERE url = ''`)
+	return nil
 }
 
 // migrateParamsPrimaryKey rebuilds scan_params so its primary key includes the
