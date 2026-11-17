@@ -75,6 +75,17 @@ var benchContexts = map[string]func(string) []byte{
 	"kw:mistral":        func(s string) []byte { return []byte(`mistral: "` + s + `";`) },
 	"kw:okta":           func(s string) []byte { return []byte(`okta: "` + s + `";`) },
 	"kw:netlify":        func(s string) []byte { return []byte(`netlify: "` + s + `";`) },
+	// Wave 9: Bitrise has no published token shape, so the keyword is the
+	// only thing that names it; Auth0 needs its tenant word near the
+	// client_secret label; the Firebase web key needs firebase context on
+	// the same line, on either side of the AIza value.
+	"kw:bitrise": func(s string) []byte { return []byte(`bitriseToken: "` + s + `";`) },
+	"kw:auth0": func(s string) []byte {
+		return []byte(`auth0Config={domain:"t.auth0.com",clientId:"0123456789abcdef0123456789abcdef",client_secret:"` + s + `"};`)
+	},
+	"kw:firebase": func(s string) []byte {
+		return []byte(`firebaseConfig={apiKey:"` + s + `",authDomain:"demo.firebaseapp.com"};`)
+	},
 }
 
 // selfBenchPEMBody stands in for key material: real base64, mixed character classes.

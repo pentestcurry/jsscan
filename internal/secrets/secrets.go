@@ -103,7 +103,7 @@ type pattern struct {
 // then the supplemental claimless detectors, and the generic entropy family
 // last, so a value a specific pattern claimed is not also reported as an
 // unnamed string.
-var patterns = append(append(append(append(append(append(append(extendedPatterns, aiPatterns...), providerPatterns...), providerPatterns2...), mondayPatterns...), keywordPatterns...), corePatterns...), entropyPattern)
+var patterns = append(append(append(append(append(append(append(append(extendedPatterns, aiPatterns...), providerPatterns...), providerPatterns2...), mondayPatterns...), keywordPatterns...), wave9Patterns...), corePatterns...), entropyPattern)
 
 var corePatterns = []pattern{
 	{
@@ -967,11 +967,12 @@ func valueInsideURL(chunk, value string) bool {
 // Firebase config, Google/Maps keys, Sentry DSNs). Format matching cannot tell them
 // apart from stolen secrets, so they stay in the findings but cap low with a note.
 var publicByDesignTypes = map[string]bool{
-	"google_api_key":      true,
-	"google_maps_api_key": true,
-	"firebase_api_key":    true,
-	"youtube_api_key":     true,
-	"sentry_dsn":          true,
+	"google_api_key":       true,
+	"google_maps_api_key":  true,
+	"firebase_api_key":     true,
+	"firebase_web_api_key": true,
+	"youtube_api_key":      true,
+	"sentry_dsn":           true,
 }
 
 // hasMixedCharacterClasses reports whether a value draws on at least two of
