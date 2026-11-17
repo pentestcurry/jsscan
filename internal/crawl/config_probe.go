@@ -90,10 +90,33 @@ var configProbeSets = []struct {
 	}},
 	{"devserver", []string{
 		"/.npmrc", "/.netrc", "/.pypirc", "/.htpasswd",
-		"/.aws/credentials", "/.kube/config",
+		"/.aws/credentials", "/.aws/config",
+		"/.kube/config",
 		"/terraform.tfstate", "/terraform.tfstate.backup",
 		"/swagger.json", "/openapi.json", "/docker-compose.yml",
+		"/docker-compose.override.yml",
 		"/error_log", "/.DS_Store",
+		"/.env.backup", "/.env.bak2", "/.env.staging", "/.env.test",
+		"/backup.sql", "/database.sql", "/dump.sql",
+		"/.git-credentials",
+		"/CI/config.yml",
+	}},
+	{"ci", []string{
+		"/.github/workflows/deploy.yml",
+		"/.github/workflows/release.yml",
+		"/.circleci/config.yml",
+		"/Jenkinsfile",
+		"/.travis.yml",
+		"/.gitlab-ci.yml",
+		"/bitbucket-pipelines.yml",
+		"/azure-pipelines.yml",
+		"/Makefile",
+	}},
+	{"nextjs", []string{
+		"/.next/server/app-paths-manifest.json",
+		"/.next/BUILD_ID",
+		"/.next/server/middleware-manifest.json",
+		"/.next/server/pages-manifest.json",
 	}},
 	{"graphql", []string{
 		"/api/graphql", "/api/graphiql", "/v1/graphql", "/v2/graphql",
@@ -102,10 +125,9 @@ var configProbeSets = []struct {
 }
 
 const (
-	// maxConfigProbesPerHost bounds the guesswork per host. The base list is 47
-	// (39 config paths + 2 GraphQL + 6 agentic paths); a host that matches a
-	// fingerprint may spend up to 64, and the set order above decides which extras
-	// survive when the budget is tight.
+	// maxConfigProbesPerHost bounds the guesswork per host: the base list plus
+	// up to 25 conditional paths across the matched sets (the set order above
+	// decides which extras survive when the budget is tight).
 	maxConfigProbesPerHost = 64
 	// maxConfigProbesPerRun bounds the guesswork across a scan, so a 500-host enumeration
 	// cannot turn into 20,000 probe requests. An unlimited crawl lifts it.
@@ -140,6 +162,10 @@ func fingerprintHost(headers http.Header, body string) map[string]bool {
 	server := strings.ToLower(headers.Get("Server"))
 	if strings.Contains(low, "__next_data__") || strings.Contains(low, "/_next/") || headers.Get("X-Nextjs-Cache") != "" {
 		fps["frontend"] = true
+		fps["nextjs"] = true
+	}
+	if headers.Get("X-GitHub-Actions") != "" || strings.Contains(low, "github actions") {
+		fps["ci"] = true
 	}
 	if headers.Get("X-Application-Context") != "" || strings.Contains(low, "whitelabel error page") ||
 		strings.Contains(low, "/actuator") || strings.Contains(server, "spring") {

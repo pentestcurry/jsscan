@@ -26,6 +26,8 @@ func TestFingerprintHost(t *testing.T) {
 		{"github", http.Header{"Server": {"GitHub.com"}}, "", []string{"git"}},
 		{"directory listing", nil, "<title>Index of /</title>", []string{"devserver"}},
 		{"graphql mention", nil, `<script>const gql = "/graphql"</script>`, []string{"graphql"}},
+		{"ci header", http.Header{"X-Github-Actions": {"run"}}, "", []string{"ci"}},
+		{"nextjs manifest", nil, `/_next/static/chunks/main.js`, []string{"frontend", "nextjs"}},
 	}
 	for _, tc := range cases {
 		got := fingerprintHost(tc.headers, tc.body)
@@ -65,6 +67,37 @@ func TestConfigProbeExtraPaths(t *testing.T) {
 	}
 	if containsPath(gql, "/graphql") {
 		t.Errorf("a base path was repeated in the extra set: %v", gql)
+	}
+	// The CI set is gated on a CI fingerprint: a plain host must not pay for
+	// pipeline files, and a GitHub-Actions host must get them.
+	plain := configProbeExtraPaths(nil, "<html>plain</html>")
+	for _, p := range []string{"/Jenkinsfile", "/.gitlab-ci.yml", "/Makefile"} {
+		if containsPath(plain, p) {
+			t.Errorf("plain host got CI path %q: %v", p, plain)
+		}
+	}
+	ci := configProbeExtraPaths(http.Header{"X-Github-Actions": {"run"}}, "")
+	for _, p := range []string{"/Jenkinsfile", "/.gitlab-ci.yml", "/Makefile", "/.github/workflows/deploy.yml"} {
+		if !containsPath(ci, p) {
+			t.Errorf("CI host did not get %q: %v", p, ci)
+		}
+	}
+	// The Next.js set is gated on the framework fingerprint.
+	next := configProbeExtraPaths(nil, "__NEXT_DATA__")
+	for _, p := range []string{"/.next/BUILD_ID", "/.next/server/app-paths-manifest.json"} {
+		if !containsPath(next, p) {
+			t.Errorf("next host did not get %q: %v", p, next)
+		}
+	}
+	if containsPath(plain, "/.next/BUILD_ID") {
+		t.Error("a non-next host got nextjs paths")
+	}
+	// The devserver set carries the credential-bearing dotfiles and dumps.
+	dev := configProbeExtraPaths(nil, "index of /")
+	for _, p := range []string{"/.env.backup", "/.git-credentials", "/backup.sql", "/.aws/config", "/docker-compose.override.yml"} {
+		if !containsPath(dev, p) {
+			t.Errorf("devserver host did not get %q: %v", p, dev)
+		}
 	}
 	// The agentic files are static base paths: nothing links to them, so no
 	// fingerprint can select them.
