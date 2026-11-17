@@ -1,8 +1,22 @@
 package secrets
 
 import (
+	"encoding/base64"
 	"strings"
 	"testing"
+)
+
+// Test JWTs: payload claims decide, signature is irrelevant to the gate.
+func testJWT(payload string) string {
+	h := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	p := base64.RawURLEncoding.EncodeToString([]byte(payload))
+	return h + "." + p + ".c2lnbmF0dXJl"
+}
+
+var (
+	anonSupabaseJWT   = testJWT(`{"role":"anon","iss":"https://abcdefghijkl.supabase.co/auth/v1"}`)
+	serviceRoleJWT    = testJWT(`{"role":"service_role","iss":"https://abcdefghijkl.supabase.co/auth/v1"}`)
+	otherAnonJWT      = testJWT(`{"role":"anon","iss":"https://login.example.com"}`)
 )
 
 func TestNoteForPublishablePrefixes(t *testing.T) {
@@ -49,6 +63,17 @@ func TestIsPublicByDesign(t *testing.T) {
 		{"firebase_api_key", "AIzaSyD-abcdefghijklmnopqrstuvwxyz12345", false},
 		{"high_entropy_string", "sk_live_51H8notPublishable", false},
 		{"sendgrid_api_key", "SG.oV3nRqKzXbLmPw9yJs8k.4dT9fG2hZ7cVbXmNqWs8", false},
+		// Public-by-design additions: PostHog project keys, Clerk publishable
+		// keys, Sentry DSNs and Supabase anon JWTs are all issued to browsers.
+		{"high_entropy_string", "phc_7f8a9b2c4d6e8f0a1b3c5d7e9f0a2b4c", true},
+		{"posthog_project_key", "phc_7f8a9b2c4d6e8f0a1b3c5d7e9f0a2b4c", true},
+		{"clerk_publishable_key", "pk_live_Y2xlcmsuZXhhbXBsZS5jb20k", true},
+		{"sentry_dsn", "https://0123456789abcdef0123456789abcdef@o123.ingest.sentry.io/456", true},
+		{"jwt", anonSupabaseJWT, true},
+		// The service_role JWT is the same shape with the RLS-bypassing claim —
+		// it must never be suppressed.
+		{"jwt", serviceRoleJWT, false},
+		{"jwt", otherAnonJWT, false},
 	}
 	for _, tc := range cases {
 		if _, got := IsPublicByDesign(tc.typ, tc.value); got != tc.want {

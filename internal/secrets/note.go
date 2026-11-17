@@ -45,6 +45,18 @@ func IsPublicByDesign(secretType, value string) (string, bool) {
 		return "publishable Mapbox key", true
 	case secretType == "ga4_api_secret":
 		return "GA4 Measurement Protocol secret", true
+	case strings.HasPrefix(value, "phc_"):
+		// PostHog project API key — the write-only key shipped to browsers.
+		return "PostHog public project key", true
+	case secretType == "clerk_publishable_key" && strings.HasPrefix(value, "pk_"):
+		return "Clerk publishable key", true
+	case secretType == "sentry_dsn":
+		return "Sentry DSN — public by design", true
+	case secretType == "jwt" && jwtClaimString(value, "role") == "anon" &&
+		strings.Contains(jwtClaimString(value, "iss"), "supabase"):
+		// The Supabase anon JWT is the public half of the project's keys; row
+		// level security is what protects the data behind it.
+		return "Supabase anon key — public by design", true
 	}
 	return "", false
 }
