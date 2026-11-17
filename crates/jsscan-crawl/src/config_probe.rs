@@ -62,7 +62,7 @@ pub const CONFIG_PROBE_PATHS: [&str; 47] = [
 ];
 
 /// Paths that only a matching stack is likely to serve, in priority order.
-pub const CONFIG_PROBE_SETS: [(&str, &[&str]); 5] = [
+pub const CONFIG_PROBE_SETS: [(&str, &[&str]); 7] = [
     (
         "git",
         &[
@@ -110,14 +110,48 @@ pub const CONFIG_PROBE_SETS: [(&str, &[&str]); 5] = [
             "/.pypirc",
             "/.htpasswd",
             "/.aws/credentials",
+            "/.aws/config",
             "/.kube/config",
             "/terraform.tfstate",
             "/terraform.tfstate.backup",
             "/swagger.json",
             "/openapi.json",
             "/docker-compose.yml",
+            "/docker-compose.override.yml",
             "/error_log",
             "/.DS_Store",
+            "/.env.backup",
+            "/.env.bak2",
+            "/.env.staging",
+            "/.env.test",
+            "/backup.sql",
+            "/database.sql",
+            "/dump.sql",
+            "/.git-credentials",
+            "/CI/config.yml",
+        ],
+    ),
+    (
+        "ci",
+        &[
+            "/.github/workflows/deploy.yml",
+            "/.github/workflows/release.yml",
+            "/.circleci/config.yml",
+            "/Jenkinsfile",
+            "/.travis.yml",
+            "/.gitlab-ci.yml",
+            "/bitbucket-pipelines.yml",
+            "/azure-pipelines.yml",
+            "/Makefile",
+        ],
+    ),
+    (
+        "nextjs",
+        &[
+            "/.next/server/app-paths-manifest.json",
+            "/.next/BUILD_ID",
+            "/.next/server/middleware-manifest.json",
+            "/.next/server/pages-manifest.json",
         ],
     ),
     (
@@ -163,6 +197,10 @@ pub fn fingerprint_host(
 
     if low.contains("__next_data__") || low.contains("/_next/") || has("x-nextjs-cache") {
         found.insert("frontend");
+        found.insert("nextjs");
+    }
+    if has("x-github-actions") || low.contains("github actions") {
+        found.insert("ci");
     }
     if has("x-application-context")
         || low.contains("whitelabel error page")
@@ -258,15 +296,50 @@ mod tests {
     }
 
     #[test]
-    fn a_nextjs_host_also_gets_the_frontend_set() {
+    fn a_nextjs_host_also_gets_the_frontend_and_nextjs_sets() {
         let paths = paths_for(&head(&[]), "<script>__NEXT_DATA__</script>");
         assert!(paths.contains(&"/.env.bak".to_string()));
         assert!(paths.contains(&"/vite.config.ts".to_string()));
+        assert!(paths.contains(&"/.next/BUILD_ID".to_string()));
         assert_eq!(
             paths.len(),
-            CONFIG_PROBE_PATHS.len() + 10,
-            "no duplicates, one set"
+            CONFIG_PROBE_PATHS.len() + 14,
+            "no duplicates, two sets"
         );
+    }
+
+    #[test]
+    fn a_ci_host_gets_the_pipeline_set_only_when_fingerprinted() {
+        let plain = paths_for(&head(&[("server", "nginx")]), "<html>hello</html>");
+        assert!(!plain.contains(&"/Jenkinsfile".to_string()));
+        assert!(!plain.contains(&"/.gitlab-ci.yml".to_string()));
+
+        let ci = paths_for(&head(&[("x-github-actions", "run")]), "");
+        for path in [
+            "/.github/workflows/deploy.yml",
+            "/Jenkinsfile",
+            "/.gitlab-ci.yml",
+            "/azure-pipelines.yml",
+            "/Makefile",
+        ] {
+            assert!(ci.contains(&path.to_string()), "missing {path}");
+        }
+        assert!(!ci.contains(&"/.git/config".to_string()));
+    }
+
+    #[test]
+    fn a_devserver_host_gets_the_credential_bearing_paths() {
+        let paths = extra_paths(&head(&[]), "index of /");
+        for path in [
+            "/.env.backup",
+            "/.git-credentials",
+            "/backup.sql",
+            "/.aws/config",
+            "/docker-compose.override.yml",
+            "/CI/config.yml",
+        ] {
+            assert!(paths.contains(&path.to_string()), "missing {path}");
+        }
     }
 
     #[test]

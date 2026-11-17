@@ -46,12 +46,13 @@ pub struct Pattern {
 /// Specific shapes first, supplemental claimless detectors next, the generic
 /// entropy family last. The detector files fill these slices; the extraction
 /// engine walks the concatenation and never reorders it.
-pub const REGISTRY_ORDER: [&str; 7] = [
+pub const REGISTRY_ORDER: [&str; 8] = [
     "extended",
     "ai",
     "provider",
     "provider2",
     "monday",
     "keyword",
+    "wave9",
     "core",
 ];

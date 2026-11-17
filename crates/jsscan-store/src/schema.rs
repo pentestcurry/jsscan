@@ -256,7 +256,7 @@ CREATE TABLE IF NOT EXISTS net_ports (
   tls_subject TEXT NOT NULL DEFAULT '',
   tls_issuer TEXT NOT NULL DEFAULT '',
   tls_not_after TEXT NOT NULL DEFAULT '',
-  PRIMARY KEY (run_id, ip, port)
+  PRIMARY KEY (run_id, ip, port, proto)
 );
 CREATE INDEX IF NOT EXISTS idx_net_hosts_run ON net_hosts(run_id);
 CREATE INDEX IF NOT EXISTS idx_net_runs_created ON net_runs(created_at DESC);

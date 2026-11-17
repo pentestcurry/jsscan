@@ -49,5 +49,23 @@ pub fn is_public_by_design(secret_type: &str, value: &str) -> Option<&'static st
     if secret_type == "ga4_api_secret" {
         return Some("GA4 Measurement Protocol secret");
     }
+    if value.starts_with("phc_") {
+        // PostHog project API key — the write-only key shipped to browsers.
+        return Some("PostHog public project key");
+    }
+    if secret_type == "clerk_publishable_key" && value.starts_with("pk_") {
+        return Some("Clerk publishable key");
+    }
+    if secret_type == "sentry_dsn" {
+        return Some("Sentry DSN — public by design");
+    }
+    if secret_type == "jwt"
+        && crate::verify::jwt_claim_string(value, "role") == "anon"
+        && crate::verify::jwt_claim_string(value, "iss").contains("supabase")
+    {
+        // The Supabase anon JWT is the public half of the project's keys; row
+        // level security is what protects the data behind it.
+        return Some("Supabase anon key — public by design");
+    }
     None
 }

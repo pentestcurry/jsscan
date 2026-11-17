@@ -331,7 +331,7 @@ impl Store {
                (run_id, ip, port, proto, state, service, product, version, extrainfo, cpe,
                 tunnel, method, tls_subject, tls_issuer, tls_not_after)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
-             ON CONFLICT(run_id, ip, port) DO UPDATE SET
+             ON CONFLICT(run_id, ip, port, proto) DO UPDATE SET
                proto=excluded.proto,
                state=excluded.state, service=excluded.service,
                product=excluded.product, version=excluded.version,
@@ -558,6 +558,37 @@ mod tests {
         assert_eq!(ports[0].port, 443);
         assert_eq!(ports[0].proto, "tcp");
         assert_eq!(ports[0].service, "nginx 1.24");
+    }
+
+    #[test]
+    fn tcp_and_udp_on_the_same_port_number_are_two_rows() {
+        let dir = TestDir::new();
+        let store = open(&dir);
+        let run = NetRun::queued("r1", "10.0.0.0/30", "eth0", false, "nmap", "full");
+        store.create_net_run(&run).expect("create");
+        for (proto, state, service) in [
+            ("tcp", "open", "domain"),
+            ("udp", "open|filtered", "domain"),
+        ] {
+            store
+                .add_net_port(&NetPort {
+                    run_id: "r1".into(),
+                    ip: "10.0.0.5".into(),
+                    port: 53,
+                    proto: proto.into(),
+                    state: state.into(),
+                    service: service.into(),
+                    ..NetPort::default()
+                })
+                .expect("port");
+        }
+        let ports = store.net_ports("r1").expect("ports");
+        assert_eq!(ports.len(), 2, "the protocol is part of the key: {ports:?}");
+        let udp = ports
+            .iter()
+            .find(|port| port.proto == "udp")
+            .expect("udp row");
+        assert_eq!(udp.state, "open|filtered");
     }
 
     #[test]

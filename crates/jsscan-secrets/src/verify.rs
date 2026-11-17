@@ -137,6 +137,13 @@ const PAGERDUTY_USERS_ME_URL: &str = "https://api.pagerduty.com/users/me";
 const CIRCLECI_USERS_ME_URL: &str = "https://circleci.com/api/v2/me";
 const MAPBOX_TOKENS_URL: &str = "https://api.mapbox.com/tokens/v2?access_token=";
 const TELEGRAM_GET_ME_PREFIX: &str = "https://api.telegram.org/bot";
+const BUILDKITE_USER_URL: &str = "https://api.buildkite.com/v2/user";
+const BITRISE_ME_URL: &str = "https://api.bitrise.io/v0.1/me";
+/// The Firestore REST root; the project id from context and the pinned
+/// database path are appended per check.
+const FIRESTORE_DOCUMENTS_BASE: &str = "https://firestore.googleapis.com/v1/projects";
+/// The documented PAT validation path for Docker Hub.
+const DOCKERHUB_LOGIN_URL: &str = "https://hub.docker.com/v2/users/login";
 
 const SLACK_AUTH_TEST_URL: &str = "https://slack.com/api/auth.test";
 const STRIPE_CHARGES_URL: &str = "https://api.stripe.com/v1/charges?limit=1";
@@ -153,7 +160,7 @@ const DISCORD_PROBE_HOSTS: [&str; 4] = [
 ];
 
 /// The decisive failure bodies, each the provider's own error shape.
-pub const FAILURE_FIXTURES: [(&str, &str); 6] = [
+pub const FAILURE_FIXTURES: [(&str, &str); 7] = [
     (
         "pagerduty_token",
         r#"{"error":{"message":"Invalid Input Provided"}}"#,
@@ -176,6 +183,10 @@ pub const FAILURE_FIXTURES: [(&str, &str); 6] = [
         "okta_api_token",
         r#"{"errorCode":"E0000011","errorSummary":"Invalid Token provided"}"#,
     ),
+    (
+        "firebase_web_api_key",
+        r#"{"error":{"code":400,"message":"API_KEY_INVALID","status":"INVALID_ARGUMENT"}}"#,
+    ),
 ];
 
 /// Rows whose provider error body the research has not pinned, and why. They must not
@@ -186,7 +197,7 @@ pub const FAILURE_FIXTURES: [(&str, &str); 6] = [
 /// four rows (DeepSeek, Vercel and Netlify too). The port lists all four, because the
 /// list exists to say why a row cannot claim rejection and three of them would otherwise
 /// have no reason at all.
-pub const UNPINNED_FAILURE_BODIES: [(&str, &str); 5] = [
+pub const UNPINNED_FAILURE_BODIES: [(&str, &str); 7] = [
     (
         "posthog_api_key",
         "note 26 names a PostHog error body but does not pin its shape",
@@ -207,6 +218,14 @@ pub const UNPINNED_FAILURE_BODIES: [(&str, &str); 5] = [
         "firebase_database_url",
         "no 401/403 body has been captured from RTDB; a status alone is inconclusive",
     ),
+    (
+        "buildkite_api_token",
+        "Buildkite's 401 body shape is not pinned in the research",
+    ),
+    (
+        "bitrise_personal_access_token",
+        "Bitrise's 401 body shape is not pinned in the research",
+    ),
 ];
 
 /// Rows whose provider reference URL the research does not pin.
@@ -216,7 +235,7 @@ pub const UNPINNED_DOC_URLS: [(&str, &str); 1] = [(
 )];
 
 /// Every type the pass may probe: the table's types plus the special shapes.
-pub const VERIFIABLE: [&str; 54] = [
+pub const VERIFIABLE: [&str; 59] = [
     "github_token",
     "slack_token",
     "stripe_secret_key",
@@ -271,6 +290,11 @@ pub const VERIFIABLE: [&str; 54] = [
     "pdfshift_api_key",
     "pdflayer_api_key",
     "firebase_database_url",
+    "buildkite_api_token",
+    "bitrise_personal_access_token",
+    "firebase_web_api_key",
+    "auth0_client_secret",
+    "dockerhub_access_token",
 ];
 
 /// Is this detector type covered by the active verifier?
@@ -683,12 +707,63 @@ pub fn table() -> &'static [Check] {
             // the URL. No failure body is pinned yet, so a 401 stays inconclusive.
             .failure_unpinned()
             .doc("https://firebase.google.com/docs/database/rest/retrieve-data"),
+            Check::new(
+                &["buildkite_api_token"],
+                Endpoint::Fixed(BUILDKITE_USER_URL),
+            )
+            .bearer("Authorization")
+            // Buildkite's 401 body is not pinned in the research, so a bare
+            // rejection status stays inconclusive rather than claiming dead.
+            .failure_unpinned()
+            .doc("https://buildkite.com/docs/apis/rest-api"),
+            Check::new(
+                &["bitrise_personal_access_token"],
+                Endpoint::Fixed(BITRISE_ME_URL),
+            )
+            // Bitrise documents the token as a bare Authorization value — no
+            // Bearer prefix.
+            .header("Authorization")
+            // Bitrise's 401 body is not pinned in the research.
+            .failure_unpinned()
+            .doc("https://devcenter.bitrise.io/en/apis/api-overview"),
+            Check::new(
+                &["firebase_web_api_key"],
+                Endpoint::FromContext(firestore_documents_endpoint),
+            )
+            .query("key")
+            .requires(&["firebase_project"])
+            // Firestore answers an invalid key with a 400 API_KEY_INVALID body —
+            // decisive. A live key against a locked database answers 403
+            // PERMISSION_DENIED, which matches no failure marker and stays
+            // inconclusive: the key works, the data does not.
+            .failure("API_KEY_INVALID")
+            .doc("https://firebase.google.com/docs/firestore/reference/rest"),
         ]
     })
 }
 
 /// The RTDB read-only probe. The endpoint builder re-validates the host, so a
 /// crafted value can never aim the request at another address.
+/// The Firestore read probe: the project id comes from the credential's context
+/// and becomes a URL path label, so it must look like a Firebase project id —
+/// anything else returns no endpoint rather than aiming the probe elsewhere.
+fn firestore_documents_endpoint(context: &Context) -> String {
+    let project = context
+        .get("firebase_project")
+        .map(|value| value.trim())
+        .unwrap_or("");
+    let valid = project.len() >= 3
+        && project.len() <= 30
+        && project.starts_with(|c: char| c.is_ascii_lowercase())
+        && project
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+    if !valid {
+        return String::new();
+    }
+    format!("{FIRESTORE_DOCUMENTS_BASE}/{project}/databases/(default)/documents")
+}
+
 fn firebase_database_endpoint(value: &str) -> String {
     if !crate::patterns::core_mid::valid_firebase_database_url(value) {
         return String::new();
@@ -913,6 +988,96 @@ pub fn check(
 
         "database_url" => database_reachable(&candidate.value, dialer),
 
+        "auth0_client_secret" => {
+            // The client-credentials exchange at the tenant's own /oauth/token.
+            // Auth0 answers invalid_client for a bad pair and unauthorized_client
+            // for a real pair whose client lacks the grant — the second still
+            // proves the secret is live. The domain is bundle-derived context, so
+            // it is pinned to *.auth0.com before anything is dialed.
+            let domain = candidate
+                .context
+                .get("auth0_domain")
+                .map(|value| value.trim())
+                .unwrap_or("");
+            let client_id = candidate
+                .context
+                .get("auth0_client_id")
+                .map(|value| value.trim())
+                .unwrap_or("");
+            if domain.is_empty() || client_id.is_empty() {
+                return (
+                    false,
+                    "context missing: auth0_domain/auth0_client_id".to_string(),
+                );
+            }
+            if !auth0_domain_allowed(domain) {
+                return (false, "auth0_domain is not an auth0.com tenant".to_string());
+            }
+            let body = format!(
+                "grant_type=client_credentials&client_id={}&client_secret={}",
+                query_escape(client_id),
+                query_escape(&candidate.value)
+            );
+            let request = ProbeRequest {
+                method: "POST".to_string(),
+                url: format!("{}/oauth/token", domain.trim_end_matches('/')),
+                headers: vec![(
+                    "Content-Type".to_string(),
+                    "application/x-www-form-urlencoded".to_string(),
+                )],
+                body: body.into_bytes(),
+            };
+            let Some(response) = transport.send(&request) else {
+                return (false, "network error".to_string());
+            };
+            if response.status == 200 {
+                return (true, "token issued".to_string());
+            }
+            match json_path(&response.body, "error").as_str() {
+                "invalid_client" => (false, probe_note(response.status)),
+                "unauthorized_client" => {
+                    (true, "credentials accepted; grant not enabled".to_string())
+                }
+                _ => (
+                    false,
+                    format!("inconclusive ({})", probe_note(response.status)),
+                ),
+            }
+        }
+
+        "dockerhub_access_token" => {
+            // POST /v2/users/login with the PAT as the basic-auth password mints
+            // a JWT — the documented validation path. The username is not
+            // encoded in the token, so the context facet must supply it.
+            let username = candidate
+                .context
+                .get("dockerhub_username")
+                .map(|value| value.trim())
+                .unwrap_or("");
+            if username.is_empty() {
+                return (false, "context missing: dockerhub_username".to_string());
+            }
+            let request = ProbeRequest {
+                method: "POST".to_string(),
+                url: DOCKERHUB_LOGIN_URL.to_string(),
+                headers: vec![(
+                    "Authorization".to_string(),
+                    format!("Basic {}", basic_auth(username, &candidate.value)),
+                )],
+                body: Vec::new(),
+            };
+            let Some(response) = transport.send(&request) else {
+                return (false, "network error".to_string());
+            };
+            if response.status == 200 && !json_path(&response.body, "token").is_empty() {
+                return (true, "login token issued".to_string());
+            }
+            (
+                false,
+                format!("inconclusive ({})", probe_note(response.status)),
+            )
+        }
+
         _ => (false, "unsupported type".to_string()),
     }
 }
@@ -1044,6 +1209,19 @@ pub fn run_check(
     (false, probe_note(response.status))
 }
 
+/// Pins the tenant domain the Auth0 check dials to Auth0's own suffix. The
+/// value comes from bundle text, so without this a crafted context could aim
+/// the client-credentials POST at an arbitrary host.
+fn auth0_domain_allowed(domain: &str) -> bool {
+    let host = url::Url::parse(domain)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_string))
+        .unwrap_or_else(|| domain.to_string());
+    host.trim_end_matches('.')
+        .to_lowercase()
+        .ends_with(".auth0.com")
+}
+
 fn database_reachable(raw_url: &str, dialer: &mut dyn Dialer) -> (bool, String) {
     let Ok(parsed) = url::Url::parse(raw_url) else {
         return (false, "unparseable url".to_string());
@@ -1122,7 +1300,7 @@ fn query_escape(value: &str) -> String {
 /// Only the payload is read — no signature check, because the job is to label and route
 /// the value, not to establish that it is live. The same helper backs the verifier's
 /// Supabase project ref and the engine's `service_role` re-tag.
-pub(crate) fn jwt_claim_string(token: &str, claim: &str) -> String {
+pub fn jwt_claim_string(token: &str, claim: &str) -> String {
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 {
         return String::new();

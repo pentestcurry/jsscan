@@ -83,8 +83,26 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
     // The binding table's key gains ref_url so two importers of one symbol are
     // two rows.
     migrate_module_exports_pk(conn)?;
+    // net_ports keyed on (run_id, ip, port), so a UDP answer overwrote the TCP
+    // answer on the same number. UDP discovery needs the protocol in the key.
+    migrate_net_ports_pk(conn)?;
     migrate_url_rows(conn)?;
-    migrate_secret_rows(conn)
+    migrate_secret_rows(conn)?;
+
+    // Host-level findings (header, cookie, jwt, waf) are the same fact repeated
+    // for every crawled URL on a host. The read path collapses them in memory,
+    // but new rows kept piling up on every rescan; this partial index covers
+    // exactly the rows whose URL column is intentionally left empty. Per-URL
+    // findings keep their URL in the key and are untouched. Like the Go
+    // migration, a failure (for example pre-existing duplicates) is ignored:
+    // the table's own primary key still dedupes writes.
+    let _ = conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_scan_signals_host_dedup
+         ON scan_findings(scan_id, kind, host, param, evidence)
+         WHERE url = ''",
+        [],
+    );
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -217,6 +235,62 @@ fn migrate_module_exports_pk(conn: &mut Connection) -> Result<()> {
         "ALTER TABLE scan_module_exports_new RENAME TO scan_module_exports",
         [],
     )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Reports whether `proto` is part of the net_ports primary key. A read failure
+/// answers `true`, so a migration never runs on a guess.
+fn net_ports_pk_has_proto(conn: &Connection) -> bool {
+    match table_info(conn, "net_ports") {
+        Err(_) => true,
+        Ok(columns) => columns
+            .iter()
+            .find(|column| column.name == "proto")
+            .map(|column| column.primary_key > 0)
+            .unwrap_or(true),
+    }
+}
+
+/// Rebuilds `net_ports` with the protocol in the key. The old key was
+/// `(run_id, ip, port)`, so once UDP discovery landed a UDP answer and a TCP
+/// answer on the same port number were one row and the second write won.
+fn migrate_net_ports_pk(conn: &mut Connection) -> Result<()> {
+    if net_ports_pk_has_proto(conn) {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    tx.execute(
+        r#"CREATE TABLE net_ports_pk_migration (
+  run_id TEXT NOT NULL,
+  ip TEXT NOT NULL,
+  port INTEGER NOT NULL,
+  proto TEXT NOT NULL DEFAULT 'tcp',
+  state TEXT NOT NULL DEFAULT 'open',
+  service TEXT NOT NULL DEFAULT '',
+  product TEXT NOT NULL DEFAULT '',
+  version TEXT NOT NULL DEFAULT '',
+  extrainfo TEXT NOT NULL DEFAULT '',
+  cpe TEXT NOT NULL DEFAULT '',
+  tunnel TEXT NOT NULL DEFAULT '',
+  method TEXT NOT NULL DEFAULT '',
+  tls_subject TEXT NOT NULL DEFAULT '',
+  tls_issuer TEXT NOT NULL DEFAULT '',
+  tls_not_after TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (run_id, ip, port, proto)
+)"#,
+        [],
+    )?;
+    tx.execute(
+        r#"INSERT OR IGNORE INTO net_ports_pk_migration
+  (run_id, ip, port, proto, state, service, product, version, extrainfo, cpe,
+   tunnel, method, tls_subject, tls_issuer, tls_not_after)
+  SELECT run_id, ip, port, proto, state, service, product, version, extrainfo, cpe,
+         tunnel, method, tls_subject, tls_issuer, tls_not_after FROM net_ports"#,
+        [],
+    )?;
+    tx.execute("DROP TABLE net_ports", [])?;
+    tx.execute("ALTER TABLE net_ports_pk_migration RENAME TO net_ports", [])?;
     tx.commit()?;
     Ok(())
 }

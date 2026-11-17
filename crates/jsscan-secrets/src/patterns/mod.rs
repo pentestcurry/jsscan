@@ -14,6 +14,7 @@ pub mod extended;
 pub mod families;
 pub mod keyword;
 pub mod providers2;
+pub mod wave9;
 
 pub use ai::ai_patterns;
 pub use claimless::claimless_patterns;
@@ -24,3 +25,4 @@ pub use extended::{entropy_pattern, extended_patterns};
 pub use families::provider_patterns;
 pub use keyword::keyword_patterns;
 pub use providers2::{monday_patterns, provider_patterns2};
+pub use wave9::wave9_patterns;

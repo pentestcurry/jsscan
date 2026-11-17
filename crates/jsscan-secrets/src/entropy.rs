@@ -16,7 +16,7 @@
 //! result differs from a pure-rune implementation. The port keeps the quirk,
 //! because the stored entropy column of every existing row was computed this way.
 
-use crate::filters::{is_false_positive, looks_like_identifier};
+use crate::filters::{is_false_positive, is_value_stopword, looks_like_identifier};
 use crate::util::{all_digits, has_mixed_character_classes, is_hex_only};
 
 /// Below this, a value is too short to be a key.
@@ -84,6 +84,9 @@ pub fn validate_high_entropy(value: &str) -> bool {
 /// [`CFG_ENTROPY_FLOOR`].
 pub fn entropy_ok(value: &str, floor: f64) -> bool {
     if value.len() < ENTROPY_MIN_LENGTH {
+        return false;
+    }
+    if is_value_stopword(value) {
         return false;
     }
     if !has_mixed_character_classes(value) {

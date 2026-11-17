@@ -192,3 +192,8 @@ true,netlify_access_token,kw:netlify,abcdefghijklmnopqrstuvwxyzabcdefghijklmn
 false,netlify_access_token,kw:netlify,short
 true,firebase_database_url,plain,https://acme-default-rtdb.firebaseio.com
 false,firebase_database_url,plain,https://acme.firebaseio.com.evil.test
+true,dockerhub_pat,plain,dckr_pat_T9kLmQ2wXvB4nR8sY1hJ6pD3fGA
+true,buildkite_token,plain,bkua_7fK2mQ9xWvL4pR8sT1yU3zA5
+true,bitrise_token,kw:bitrise,B1tR1s3aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789
+true,auth0_secret,kw:auth0,Au7h0Cl1eNtSeCr3tXyZ0123456789aBcDeFgHiJ
+true,firebase_web_api_key,kw:firebase,AIzaSyD4eFgH1jK2lM3nO4pQ5rS6tU7vW8xY9zA

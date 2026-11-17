@@ -48,7 +48,7 @@ pub use pattern::{Pattern, REGISTRY_ORDER};
 pub use patterns::{
     ai_patterns, claimless_patterns, core_mid_patterns, core_patterns, core_tail_patterns,
     entropy_pattern, extended_patterns, keyword_patterns, monday_patterns, provider_patterns,
-    provider_patterns2,
+    provider_patterns2, wave9_patterns,
 };
 pub use verify::{
     check, is_verifiable, run_check, verify_all, Candidate, Check, Context, Dialer, Endpoint,
@@ -60,7 +60,7 @@ pub use verify::{
 /// This is `patterns` in `internal/secrets/secrets.go` line 106, transcribed:
 ///
 /// ```text
-/// extended, ai, provider, provider2, monday, keyword, core, entropy
+/// extended, ai, provider, provider2, monday, keyword, wave9, core, entropy
 /// ```
 ///
 /// The split of `core` into three files is a port artefact — `core_mid` and
@@ -75,13 +75,14 @@ pub fn registry() -> &'static [&'static Pattern] {
     static ALL: OnceLock<Vec<&'static Pattern>> = OnceLock::new();
 
     ALL.get_or_init(|| {
-        let slices: [&[Pattern]; 10] = [
+        let slices: [&[Pattern]; 11] = [
             extended_patterns(),
             ai_patterns(),
             provider_patterns(),
             provider_patterns2(),
             monday_patterns(),
             keyword_patterns(),
+            wave9_patterns(),
             core_patterns(),
             core_mid_patterns(),
             core_tail_patterns(),
