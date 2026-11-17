@@ -14,7 +14,7 @@ start scans yourself.
 | `internal/enum`, `brute`, `dns` | Passive sources, external tools, bruteforce/permutations, wildcard profiles |
 | `internal/live`, `tls` | HTTP/HTTPS probing, tech hints, takeover detection, TLS/JA3/JA3S/certs |
 | `internal/crawl` | Crawler, route/param extraction, source maps, soft-404 route verification |
-| `internal/secrets` | Secret detectors (77 types) + entropy/confidence + read-only provider verifiers |
+| `internal/secrets` | Secret detectors (136 types) + entropy/confidence + read-only provider verifiers |
 | `internal/astsink`, `introspect`, `policy`, `correlate` | Offline triage stack (roadmap `docs/TRIAGE_PIPELINE.md`): AST call-site buckets, token decoders, two-tier verdicts, SQL correlate |
 | `docs/` | Roadmaps and research: `TRIAGE_PIPELINE.md`, `ENUM_STAGE_PLAN.md`, `JS_SECRET_RESEARCH.md` (what the scanner misses on hardcoded credentials, ranked) |
 | `harness/`, `.pi/` | Pi agent harness (M1+M2, `harness/README.md`): 7 read-only GET tools + policy/scope gate extension + triage skill; policy copies gitignored |

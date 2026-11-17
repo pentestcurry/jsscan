@@ -233,7 +233,7 @@ non-public addresses before dialling the resolved IP.
 
 ### 1.4 Secrets — `internal/secrets`
 
-**131 detector types · 191 bench rows (106 true / 85 noise) · precision 1.0000 / recall 1.0000 · 53 read-only verifiers.**
+**136 detector types · 198 bench rows (112 true / 86 noise) · precision 1.0000 / recall 1.0000 · 59 read-only verifiers.**
 
 Five tiers of detection: prefix-shaped provider keys, keyword-anchored families, generic
 shapes, the unnamed entropy family, and the context tier. Plus a decode pass (`+` chains,

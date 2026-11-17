@@ -1,5 +1,5 @@
 {
-  "built_at": "2026-11-04T00:00:00Z",
+  "built_at": "2026-11-17T00:00:00Z",
   "default_ports": [
     22,
     53,
@@ -43,7 +43,7 @@
     "snmp-info",
     "version-lead"
   ],
-  "knowledge_version": "netvapt-20261104-36df0838c615",
+  "knowledge_version": "netvapt-20261117-553709190b76",
   "methods": [
     {
       "box": "Both",
@@ -1618,6 +1618,16 @@
       "full_ports": true,
       "id": "full",
       "name": "Full TCP (1-65535)",
+      "ports": [],
+      "top_ports": false
+    },
+    {
+      "advanced": true,
+      "description": "Every TCP port plus UDP top-1000 with `-sV` version probes. Every open port is identified before hypothesis generation; the generic `service-exposed` stubs are only for ports no probe could name. Needs nmap.",
+      "external_only": true,
+      "full_ports": true,
+      "id": "full-identify",
+      "name": "Full TCP+UDP with identification",
       "ports": [],
       "top_ports": false
     }
