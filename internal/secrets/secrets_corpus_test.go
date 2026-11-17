@@ -46,6 +46,35 @@ func TestUUIDKeptNextToKeywordOnly(t *testing.T) {
 	}
 }
 
+// Known-fake placeholder values must never be reported as unnamed
+// high-entropy strings, even when their shape passes every other gate.
+func TestValueStopwordsSuppressKnownPlaceholders(t *testing.T) {
+	placeholders := []string{
+		"0123456789abcdef0123456789abcdef",
+		"1234567890abcdef1234567890abcdef",
+		"U0VDUkVUX0tFWV9IRVJFX1JFUExBQ0VfTUU",
+		"QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo",
+		"0000000000000000000000000000000000000000",
+		"ffffffffffffffffffffffffffffffffffffffff",
+	}
+	var b strings.Builder
+	for _, p := range placeholders {
+		b.WriteString(`k:"` + p + `",`)
+	}
+	b.WriteString(`k:"` + corpusKey + `"`)
+	found := ExtractSecrets([]byte(b.String()), "https://example.com/app.js")
+	for _, p := range placeholders {
+		for _, s := range found {
+			if s.Value == p {
+				t.Errorf("placeholder %q was reported as %s", p, s.Type)
+			}
+		}
+	}
+	if !corpusHasValue(found, corpusKey) {
+		t.Error("control key was suppressed — the stopword list is eating real values")
+	}
+}
+
 // The shapes that fill every minified bundle must stay out, or the listing is unusable.
 func TestGenericEntropyRejectsBundleNoise(t *testing.T) {
 	cases := []struct{ name, value string }{
