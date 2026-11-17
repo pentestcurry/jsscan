@@ -58,6 +58,20 @@ func EnrichSecretRows(rows []SecretRow) {
 	}
 }
 
+// EnrichSecretRowWithNames is EnrichSecretRow extended with a set of
+// source-map original identifiers. When the row's SymbolPath is still
+// empty after the AST pass, SourceNameLabel searches the context window
+// for the nearest name in the set and uses it as the label. The names
+// come from scan_source_names, populated while the crawl runs.
+func EnrichSecretRowWithNames(row *SecretRow, names map[string]struct{}) {
+	EnrichSecretRow(row)
+	if row.SymbolPath == "" && len(names) > 0 {
+		if label := SourceNameLabel(row.Context, row.Value, names); label != "" {
+			row.SymbolPath = label
+		}
+	}
+}
+
 func ga4Paired(row *SecretRow) bool {
 	if row.Type != "api_key" && row.Type != "secret_key" {
 		return false

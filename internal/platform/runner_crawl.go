@@ -59,6 +59,14 @@ func (r *Runner) runCrawl(ctx context.Context, id string, seeds []crawl.SeedHost
 	// fact about the host, however many URLs the crawl sees it on.
 	var headerMu sync.Mutex
 	headerSeen := make(map[string]struct{})
+	// Load source-map original identifiers once so EnrichSecretRow
+	// can label secrets whose minified variable name carries no signal.
+	sourceNamesSet := make(map[string]struct{})
+	if nameRows, err := r.Store.SourceNamesAll(id); err == nil {
+		for _, nr := range nameRows {
+			sourceNamesSet[nr.Name] = struct{}{}
+		}
+	}
 	jsAnalyzed, routeCount := 0, 0
 	var allSecrets []secrets.Secret
 
@@ -94,7 +102,7 @@ func (r *Runner) runCrawl(ctx context.Context, id string, seeds []crawl.SeedHost
 				Note: secrets.NoteFor(secret.Type, secret.Value),
 			}
 
-			EnrichSecretRow(&secretRow)
+			EnrichSecretRowWithNames(&secretRow, sourceNamesSet)
 			r.publishJSONL(id, StreamEvent{
 				Type:      "secret_found",
 				Timestamp: time.Now(),
