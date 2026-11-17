@@ -672,7 +672,11 @@ impl App {
                 &mut scan.options.probe_websockets,
             );
             changed |= apply_bool(&body, "confirm_signals", &mut scan.options.confirm_signals);
-            changed |= apply_bool(&body, "archived_bundles", &mut scan.options.archived_bundles);
+            changed |= apply_bool(
+                &body,
+                "archived_bundles",
+                &mut scan.options.archived_bundles,
+            );
             if let Some(run_nuclei) = body.get("nuclei").and_then(Value::as_bool) {
                 let skip = !run_nuclei;
                 if scan.options.skip_nuclei != skip {
