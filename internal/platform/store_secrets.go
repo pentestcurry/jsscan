@@ -455,6 +455,60 @@ func (s *Store) PruneMaskedSecrets(id string, crawledURLs []string) (int, error)
 	return len(doomed), nil
 }
 
+// SecretsNeedingSymbolPath returns the stored rows whose enclosing_symbol_path
+// is still empty — the set the source-name backfill can still label. Only the
+// columns the matcher needs are read.
+func (s *Store) SecretsNeedingSymbolPath(id string) ([]SecretRow, error) {
+	rows, err := s.db.Query(`SELECT type, value, context, source_url FROM scan_secrets
+WHERE scan_id=? AND enclosing_symbol_path=''`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SecretRow
+	for rows.Next() {
+		var r SecretRow
+		if err := rows.Scan(&r.Type, &r.Value, &r.Context, &r.SourceURL); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// EnrichSecretsWithSourceNames is the post-crawl source-map pass: every name a
+// scan's maps recorded becomes a candidate label, and each still-unlabelled
+// secret row takes the name nearest its value in the stored context window.
+// Rows the AST classifier already labelled keep their path — a source name is
+// a fallback, not an override.
+func (s *Store) EnrichSecretsWithSourceNames(id string) (int, error) {
+	nameRows, err := s.SourceNamesAll(id)
+	if err != nil || len(nameRows) == 0 {
+		return 0, err
+	}
+	names := make(map[string]struct{}, len(nameRows))
+	for _, n := range nameRows {
+		names[n.Name] = struct{}{}
+	}
+	rows, err := s.SecretsNeedingSymbolPath(id)
+	if err != nil {
+		return 0, err
+	}
+	var enrich []SecretEnrichment
+	for _, row := range rows {
+		if label := SourceNameLabel(row.Context, row.Value, names); label != "" {
+			enrich = append(enrich, SecretEnrichment{
+				Type: row.Type, Value: row.Value, SourceURL: row.SourceURL,
+				SymbolPath: label,
+			})
+		}
+	}
+	if err := s.EnrichSecrets(id, enrich); err != nil {
+		return 0, err
+	}
+	return len(enrich), nil
+}
+
 // EnrichSecrets backfills the triage columns for rows already stored, keyed by
 // the (scan_id, type, value, source_url) primary key. Only non-empty fields
 // are written; every affected row keeps the rest of its enrichment.

@@ -22,6 +22,7 @@ package platform
 
 import (
 	"regexp"
+	"strings"
 
 	"jsscan/internal/astsink"
 )
@@ -66,4 +67,39 @@ func ga4Paired(row *SecretRow) bool {
 		return false
 	}
 	return ga4MeasRe.MatchString(ctx)
+}
+
+// sourceIdentRe extracts identifier-shaped tokens from a stored context
+// window. names[] entries are original identifiers, so only tokens that
+// appear verbatim in the window can match — a fully minified token never
+// does, and that is the honest limit of this label.
+var sourceIdentRe = regexp.MustCompile(`[A-Za-z_$][A-Za-z0-9_$]*`)
+
+// SourceNameLabel returns the source-map name nearest the secret value in the
+// context window, or "" when no name appears. The nearest match wins so a
+// window naming several identifiers labels the binding, not a neighbour.
+func SourceNameLabel(context, value string, names map[string]struct{}) string {
+	if len(names) == 0 || context == "" {
+		return ""
+	}
+	valueAt := strings.Index(context, value)
+	best, bestDist := "", -1
+	for _, loc := range sourceIdentRe.FindAllStringIndex(context, -1) {
+		name := context[loc[0]:loc[1]]
+		if _, ok := names[name]; !ok {
+			continue
+		}
+		dist := loc[0]
+		if valueAt >= 0 {
+			if loc[1] <= valueAt {
+				dist = valueAt - loc[1]
+			} else {
+				dist = loc[0] - valueAt
+			}
+		}
+		if bestDist < 0 || dist < bestDist {
+			best, bestDist = name, dist
+		}
+	}
+	return best
 }

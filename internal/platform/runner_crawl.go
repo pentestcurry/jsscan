@@ -377,6 +377,15 @@ func (r *Runner) runCrawl(ctx context.Context, id string, seeds []crawl.SeedHost
 		}
 	}
 
+	// Source-map names[] land in scan_source_names while the crawl runs, after
+	// the secrets they could label were already flushed — so the label pass is
+	// a post-crawl backfill over the stored rows, not an ingest-time lookup.
+	if labelled, lerr := r.Store.EnrichSecretsWithSourceNames(id); lerr != nil {
+		r.persistWarnings(id, fmt.Sprintf("source-name secret labelling failed: %v", lerr))
+	} else if labelled > 0 {
+		r.emit(id, "crawling", 96, fmt.Sprintf("source maps: %d secret(s) labelled with original identifiers", labelled))
+	}
+
 	if suppressedPublic > 0 {
 		r.persistWarnings(id, fmt.Sprintf(
 			"suppressed %d public-by-design value(s) — publishable keys that cannot authenticate, counted rather than stored",
