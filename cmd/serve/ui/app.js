@@ -23,6 +23,23 @@
     } catch (_) { /* as above */ }
   });
 
+  // Secrets severity chips are multi-select: the default view is the
+  // critical/high/medium set because ~98% of open-on-load rows are low-severity
+  // high_entropy_string noise. "all"/"live" are exclusive pseudo-entries and
+  // "reset" restores the default set.
+  const SECRET_SEV_DEFAULT = ["critical", "high", "medium"];
+  const secretSeverityToggle = (current, value) => {
+    const list = Array.isArray(current) ? current.slice() : [current];
+    if (value === "reset") return SECRET_SEV_DEFAULT.slice();
+    if (value === "all" || value === "live") return [value];
+    if (list.length === 1 && (list[0] === "all" || list[0] === "live")) {
+      return [value];
+    }
+    const i = list.indexOf(value);
+    if (i >= 0) list.splice(i, 1); else list.push(value);
+    return list.length ? list : SECRET_SEV_DEFAULT.slice();
+  };
+
   const state = {
     filter: "all",
     urlFilter: "all",
@@ -44,7 +61,7 @@
     paramVerifiedMethods: false,
     paramBound: "all",
     paramKind: "all",
-    secretSeverity: "all",
+    secretSeverity: SECRET_SEV_DEFAULT.slice(),
     secretGroup: "value",
     agentModel: null,
     authDiffFilter: "all",
@@ -3820,7 +3837,7 @@
       }
       const btn = e.target.closest("button[data-ssev]");
       if (!btn) return;
-      state.secretSeverity = btn.getAttribute("data-ssev");
+      state.secretSeverity = secretSeverityToggle(state.secretSeverity, btn.getAttribute("data-ssev"));
       paintScan(scan);
     });
     document.getElementById("filters")?.addEventListener("click", (e) => {
@@ -5233,15 +5250,21 @@
     }
     const secrets = payload.rows;
     const sevOrder = ["critical", "high", "medium", "low", "info"];
-    const filter = state.secretSeverity || "all";
+    const sevSel = Array.isArray(state.secretSeverity) ? state.secretSeverity : [state.secretSeverity || "all"];
+    const sevSet = new Set(sevSel);
+    const sevChips = sevSel.filter((s) => s !== "all" && s !== "live");
+    const showAllSev = sevSet.has("all");
+    const liveOnly = sevSet.has("live") && !showAllSev;
+    const isSevDefault = !showAllSev && !liveOnly && sevChips.length === SECRET_SEV_DEFAULT.length && SECRET_SEV_DEFAULT.every((s) => sevChips.includes(s));
     const liveCount = secrets.filter((s) => s.verified === true).length;
     // One predicate, used by both views. The grouped-by-value view is the
     // default, and it used to render every distinct value regardless of the
     // selected severity — the chips repainted and the table never changed.
     const severityMatch = (s) => {
-      if (filter === "all") return true;
-      if (filter === "live") return s.verified === true;
-      return s.severity === filter;
+      if (showAllSev) return true;
+      const sevOk = sevChips.length === 0 || sevChips.includes(s.severity);
+      if (liveOnly) return sevOk && s.verified === true;
+      return sevOk;
     };
     const visible = secrets.filter(severityMatch);
     const counts = {};
@@ -5318,10 +5341,11 @@
       ${secrets.length ? `
         <div class="filters">
           ${sevOrder.filter((s) => counts[s]).map((s) =>
-            `<button type="button" data-ssev="${s}" class="${filter === s ? "active" : ""}">${s} <span class="badge count">${counts[s]}</span></button>`
+            `<button type="button" data-ssev="${s}" class="${!showAllSev && !liveOnly && sevChips.includes(s) ? "active" : ""}">${s} <span class="badge count">${counts[s]}</span></button>`
           ).join("")}
-          <button type="button" data-ssev="all" class="${filter === "all" ? "active" : ""}">All <span class="badge count">${secrets.length}</span></button>
-          ${liveCount ? `<button type="button" data-ssev="live" class="${filter === "live" ? "active" : ""}" title="Only credentials the opt-in active verification confirmed live">live (verified) <span class="badge count">${liveCount}</span></button>` : ""}
+          <button type="button" data-ssev="all" class="${showAllSev ? "active" : ""}">All <span class="badge count">${secrets.length}</span></button>
+          ${liveCount ? `<button type="button" data-ssev="live" class="${liveOnly ? "active" : ""}" title="Only credentials the opt-in active verification confirmed live">live (verified) <span class="badge count">${liveCount}</span></button>` : ""}
+          <button type="button" data-ssev="reset" class="${isSevDefault ? "active" : ""}" title="Back to the default critical/high/medium view">reset</button>
           <button type="button" data-sgroup="value" class="${groupByValue ? "active" : ""}" title="Group by the value instead of the row: one credential found in six bundles is one finding with six locations.">distinct values <span class="badge count">${distinct}</span></button>
         </div>
       ` : ""}
@@ -5333,7 +5357,7 @@
         <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=secrets-values">Export distinct values</a>
       </div>
       ${!secrets.length ? `<p class="muted">No secrets found yet. Secrets are only extracted during a URI crawl — start one from the URI crawl page.</p>`
-        : !listed.length ? `<p class="muted">${filter === "live" ? "No actively verified credentials in this scan — run a crawl with “verify secrets actively” enabled." : "No secrets with this severity."}</p>`
+        : !listed.length ? `<p class="muted">${liveOnly ? "No actively verified credentials in this scan — run a crawl with “verify secrets actively” enabled." : "No secrets with this severity."}</p>`
         : `<div style="overflow:auto">
         <table>
           <thead><tr>
