@@ -237,12 +237,19 @@ CREATE TABLE IF NOT EXISTS net_ports (
   run_id TEXT NOT NULL,
   ip TEXT NOT NULL,
   port INTEGER NOT NULL,
+  proto TEXT NOT NULL DEFAULT 'tcp',
   state TEXT NOT NULL DEFAULT 'open',
   service TEXT NOT NULL DEFAULT '',
+  product TEXT NOT NULL DEFAULT '',
+  version TEXT NOT NULL DEFAULT '',
+  extrainfo TEXT NOT NULL DEFAULT '',
+  cpe TEXT NOT NULL DEFAULT '',
+  tunnel TEXT NOT NULL DEFAULT '',
+  method TEXT NOT NULL DEFAULT '',
   tls_subject TEXT NOT NULL DEFAULT '',
   tls_issuer TEXT NOT NULL DEFAULT '',
   tls_not_after TEXT NOT NULL DEFAULT '',
-  PRIMARY KEY (run_id, ip, port)
+  PRIMARY KEY (run_id, ip, port, proto)
 );
 CREATE INDEX IF NOT EXISTS idx_net_hosts_run ON net_hosts(run_id);
 CREATE INDEX IF NOT EXISTS idx_net_runs_created ON net_runs(created_at DESC);
@@ -412,6 +419,11 @@ CREATE INDEX IF NOT EXISTS idx_net_runs_created ON net_runs(created_at DESC);
 	if err := s.migrateModuleExportsPK(); err != nil {
 		return err
 	}
+	// net_ports keyed on (run_id, ip, port), so a UDP answer overwrote the TCP
+	// answer on the same number. UDP discovery needs the protocol in the key.
+	if err := s.migrateNetPortsPK(); err != nil {
+		return err
+	}
 	if err := s.migrateURLRows(); err != nil {
 		return err
 	}
@@ -499,6 +511,79 @@ func (s *Store) paramsPKHasEndpoint() bool {
 		}
 	}
 	// No endpoint column (or no table): the CREATE/ALTER path owns it.
+	return true
+}
+
+// migrateNetPortsPK rebuilds net_ports so its primary key includes proto.
+// The old key (run_id, ip, port) let a UDP answer overwrite the TCP answer on
+// the same port number; SQLite cannot ALTER a primary key, so the table is
+// copied and renamed inside one transaction. It runs once — netPortsPKHasProto
+// short-circuits every later open.
+func (s *Store) migrateNetPortsPK() error {
+	if s.netPortsPKHasProto() {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`CREATE TABLE net_ports_pk_migration (
+  run_id TEXT NOT NULL,
+  ip TEXT NOT NULL,
+  port INTEGER NOT NULL,
+  proto TEXT NOT NULL DEFAULT 'tcp',
+  state TEXT NOT NULL DEFAULT 'open',
+  service TEXT NOT NULL DEFAULT '',
+  product TEXT NOT NULL DEFAULT '',
+  version TEXT NOT NULL DEFAULT '',
+  extrainfo TEXT NOT NULL DEFAULT '',
+  cpe TEXT NOT NULL DEFAULT '',
+  tunnel TEXT NOT NULL DEFAULT '',
+  method TEXT NOT NULL DEFAULT '',
+  tls_subject TEXT NOT NULL DEFAULT '',
+  tls_issuer TEXT NOT NULL DEFAULT '',
+  tls_not_after TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (run_id, ip, port, proto)
+)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO net_ports_pk_migration
+  (run_id, ip, port, proto, state, service, product, version, extrainfo, cpe,
+   tunnel, method, tls_subject, tls_issuer, tls_not_after)
+  SELECT run_id, ip, port, proto, state, service, product, version, extrainfo, cpe,
+         tunnel, method, tls_subject, tls_issuer, tls_not_after FROM net_ports`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DROP TABLE net_ports`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`ALTER TABLE net_ports_pk_migration RENAME TO net_ports`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// netPortsPKHasProto reports whether proto is already part of the primary key.
+// A read failure answers true: a migration must not run on a guess.
+func (s *Store) netPortsPKHasProto() bool {
+	rows, err := s.db.Query(`PRAGMA table_info(net_ports)`)
+	if err != nil {
+		return true
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, typ string
+		var dflt any
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			return true
+		}
+		if name == "proto" {
+			return pk > 0
+		}
+	}
+	// No proto column (or no table): the CREATE/ALTER path owns it.
 	return true
 }
 

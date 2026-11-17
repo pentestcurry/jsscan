@@ -187,7 +187,7 @@ func (s *Store) AddNetPort(p NetPort) error {
 		`INSERT INTO net_ports (run_id, ip, port, proto, state, service, product, version,
 		   extrainfo, cpe, tunnel, method, tls_subject, tls_issuer, tls_not_after)
 		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-		 ON CONFLICT(run_id, ip, port) DO UPDATE SET
+		 ON CONFLICT(run_id, ip, port, proto) DO UPDATE SET
 		   proto=excluded.proto, state=excluded.state, service=excluded.service,
 		   product=excluded.product, version=excluded.version,
 		   extrainfo=excluded.extrainfo, cpe=excluded.cpe,
