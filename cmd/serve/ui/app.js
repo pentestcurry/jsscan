@@ -2733,17 +2733,17 @@
                 <label class="field">Extra probe ports (comma-separated integers)
                   <input type="text" name="probe_ports" placeholder="8000,9090" title="Ports swept when a host resolves but answers neither HTTP nor HTTPS. Empty uses the built-in set." />
                 </label>
-                <label title="Widen the port sweep beyond the built-in set and use a bigger sweep budget."><input type="checkbox" name="deep" value="1" /> deep port sweep</label>
+                <label title="Widen the port sweep beyond the built-in set and use a bigger sweep budget."><input type="checkbox" name="deep" value="1" /> deep port sweep (wider range, more budget)</label>
               </div>
             </details>
             <details class="collapsible">
               <summary>Authentication</summary>
               <div class="auth-config" id="auth-config">
                 <label class="field">Cookies (JSON array)
-                  <textarea name="auth_cookies" rows="4" placeholder='[{"name":"session","value":"abc123","domain":".example.com"}]'></textarea>
+                  <textarea name="auth_cookies" rows="3" placeholder='[{"name":"session","value":"…","domain":".example.com"}]'></textarea>
                 </label>
                 <label class="field">Headers (JSON object)
-                  <textarea name="auth_headers" rows="4" placeholder='{"X-Custom-Header":"test"}'></textarea>
+                  <textarea name="auth_headers" rows="2" placeholder='{"Authorization":"Bearer …"}'></textarea>
                 </label>
                 <details class="collapsible">
                   <summary>Form Login</summary>
@@ -2768,6 +2768,8 @@
                   <label class="field">Password Field
                     <input type="text" name="auth_form_password_field" value="password" />
                   </label>
+                  <details class="collapsible">
+                    <summary>CSRF &amp; token options</summary>
                   <label class="field">CSRF Token (optional)
                     <input type="text" name="auth_form_csrf_token" />
                   </label>
@@ -2784,6 +2786,7 @@
                     <input type="text" name="auth_form_token_json_path" placeholder="data.accessToken" title="Dot path into the JSON login response; a non-empty string result becomes the Bearer token for the rest of the scan, including mid-crawl 401 recovery." />
                   </label>
                   <label><input type="checkbox" name="auth_form_follow_redirects" value="1" checked /> Follow Redirects</label>
+                  </details>
                 </details>
                 <details class="collapsible">
                   <summary>Token Refresh (OAuth2)</summary>
@@ -2808,8 +2811,11 @@
                 </details>
               </div>
             </details>
+            <label class="field" title="0 = never stop. Set to e.g. 50 to stop the crawl automatically when 50 consecutive pages yield no new secrets, routes or parameters.">Stop crawl after N empty pages
+              <input type="number" name="stall_pages" placeholder="0" min="0" />
+            </label>
             <details class="collapsible">
-              <summary>Nuclei Scan</summary>
+              <summary>Nuclei Scan (optional)</summary>
               <label class="field">Severities (comma-separated)
                 <input type="text" name="nuclei_severities" placeholder="critical,high,medium,low,info" />
               </label>
@@ -2819,27 +2825,27 @@
               <label class="field">Exclude Tags (comma-separated)
                 <input type="text" name="nuclei_exclude_tags" placeholder="dos,intrusive" />
               </label>
-              <label class="field">Concurrency
-                <input type="number" name="nuclei_concurrency" placeholder="10" min="1" />
-              </label>
-              <label class="field">Rate Limit (req/s)
-                <input type="number" name="nuclei_rate_limit" placeholder="50" min="1" />
-              </label>
-              <label class="field" title="Stop the crawl after this many consecutive pages that added no new secrets, routes or parameters — the automatic stop for a site whose URL space never empties.">Stall pages — stop after N empty pages (0 = never)
-                <input type="number" name="stall_pages" placeholder="0" min="0" />
-              </label>
-              <label class="field">Timeout (seconds)
-                <input type="number" name="nuclei_timeout" placeholder="15" min="1" />
-              </label>
-              <label class="field">Retries
-                <input type="number" name="nuclei_retries" placeholder="1" min="0" />
-              </label>
-              <label class="field">Templates Directory
-                <input type="text" name="nuclei_templates_dir" placeholder="/home/kali/nuclei-templates" />
-              </label>
-              <label class="field">Proxy URL
-                <input type="text" name="nuclei_proxy_url" placeholder="http://127.0.0.1:8080" />
-              </label>
+              <details class="collapsible">
+                <summary>Advanced nuclei options</summary>
+                <label class="field">Concurrency
+                  <input type="number" name="nuclei_concurrency" placeholder="10" min="1" />
+                </label>
+                <label class="field">Rate Limit (req/s)
+                  <input type="number" name="nuclei_rate_limit" placeholder="50" min="1" />
+                </label>
+                <label class="field">Timeout (seconds)
+                  <input type="number" name="nuclei_timeout" placeholder="15" min="1" />
+                </label>
+                <label class="field">Retries
+                  <input type="number" name="nuclei_retries" placeholder="1" min="0" />
+                </label>
+                <label class="field">Templates Directory
+                  <input type="text" name="nuclei_templates_dir" placeholder="/home/kali/nuclei-templates" />
+                </label>
+                <label class="field">Proxy URL
+                  <input type="text" name="nuclei_proxy_url" placeholder="http://127.0.0.1:8080" />
+                </label>
+              </details>
             </details>
             <div class="actions">
               <button type="submit">Start scan</button>
