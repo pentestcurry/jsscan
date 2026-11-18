@@ -1486,6 +1486,70 @@ mod tests {
     }
 
     #[test]
+    fn crawl_verify_secrets_toggle_is_persisted_before_the_job_is_queued() {
+        // The verify stage reads its flag back from the stored row, so the
+        // route must persist verify_secrets before queueing — a toggle that
+        // only lived in the request would be silently ignored.
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let options: jsscan_core::model::Options =
+            serde_json::from_value(json!({"domain": "a.test"})).expect("options");
+        store.create_scan("v1", &options).expect("create");
+        store
+            .db()
+            .execute(
+                "INSERT INTO scan_hosts (scan_id, host, status) VALUES ('v1','a.test','alive')",
+                [],
+            )
+            .expect("host");
+
+        let queue = std::sync::Arc::new(jsscan_runner::Queue::start(
+            store.clone(),
+            std::sync::Arc::new(|_url: &str, _headers: &[(String, String)]| {
+                Ok(jsscan_crawl::fetch::Fetched {
+                    status: 200,
+                    headers: jsscan_crawl::http1::Head {
+                        status: 200,
+                        headers: vec![("content-type".to_string(), "text/html".to_string())],
+                    },
+                    // No secrets: the verify gate runs but has nothing to dial.
+                    body: b"<html><body>plain page</body></html>".to_vec(),
+                    body_hash: "h".to_string(),
+                })
+            }),
+        ));
+        let app = App::with_queue(store.clone(), std::sync::Arc::clone(&queue));
+
+        let request = Request::new("POST", "/api/scans/v1/crawl")
+            .with_body(br#"{"verify_secrets":true}"#.to_vec());
+        let response = app.handle(&request);
+        assert_eq!(
+            response.status,
+            202,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+
+        // The flag must already be on the stored row — that is the value the
+        // runner's verify_if_requested re-reads after the crawl flushes.
+        let scan = jsscan_store::read_scan::load_scan_row(&store, "v1")
+            .expect("load")
+            .expect("scan");
+        assert!(
+            scan.options.verify_secrets,
+            "verify_secrets was not persisted by the crawl route"
+        );
+
+        for _ in 0..300 {
+            if !queue.completions().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(queue.completions().len(), 1, "the crawl job ran");
+    }
+
+    #[test]
     fn a_lifecycle_start_without_a_worker_is_503() {
         let dir = jsscan_core::testtemp::TestDir::new();
         let store = Store::open(dir.db_path()).expect("open");
