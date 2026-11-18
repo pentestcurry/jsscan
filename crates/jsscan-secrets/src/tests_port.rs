@@ -1460,6 +1460,14 @@ fn bench_body(context: &str, secret: &str) -> String {
         // A signing-call argument with no JWT marker: jwt.sign contexts now
         // retype to jwt_signing_secret, so sensitive_call_arg needs its own shape.
         "ecsign" => format!(r#"ec.sign(payload, "{secret}");"#),
+        // A bearer literal next to a known API host: the domain-tagging pass
+        // retypes bearer_token to <provider>_bearer_token.
+        other if other.starts_with("bearerhost:") => {
+            let host = &other["bearerhost:".len()..];
+            format!(
+                r#"fetch("https://{host}/v1", {{ headers: {{ Authorization: "Bearer {secret}" }} }});"#
+            )
+        }
         other if other.starts_with("kw:") => {
             let keyword = &other[3..];
             match keyword {
@@ -5456,4 +5464,91 @@ fn test_dangerously_allow_browser_escalation() {
             panic!("high_entropy_string escalated by the browser rule");
         }
     }
+}
+
+#[test]
+fn test_credential_context_sub_classifiers() {
+    // A — placeholder value demotes to info.
+    let secs = scan(r#"const cfg = { password: "change-me-12345" };"#);
+    for hit in &secs {
+        if hit.type_name == "credential_context_string" {
+            assert_eq!(hit.severity, "info", "placeholder severity: {hit:?}");
+            assert!(hit.description.contains("placeholder"), "{hit:?}");
+        }
+    }
+
+    // B — webpack/build-tool context demotes to info.
+    let secs = scan(r#"__webpack_require__.r(exports); token: "aB3xK9mQ7pR2wT8zL4vN6cF1hD5";"#);
+    let mut found = false;
+    for hit in &secs {
+        if hit.type_name == "credential_context_string" {
+            found = true;
+            assert_eq!(hit.severity, "info", "webpack severity: {hit:?}");
+            assert!(hit.description.contains("webpack"), "{hit:?}");
+        }
+    }
+    assert!(
+        found,
+        "credential_context_string did not fire on webpack fixture"
+    );
+
+    // C — structured value (IP) demotes to info.
+    let secs = scan(r#"host config token: "192.168.10.20";"#);
+    for hit in &secs {
+        if hit.type_name == "credential_context_string" {
+            assert_eq!(hit.severity, "info", "structured severity: {hit:?}");
+            assert!(hit.description.contains("structured"), "{hit:?}");
+        }
+    }
+
+    // Genuine high-entropy assignment stays medium, unmarked.
+    let secs = scan(r#"token: "aB3xK9mQ7pR2wT8zL4vN6cF1hD5gE0jI";"#);
+    for hit in &secs {
+        if hit.type_name == "credential_context_string" {
+            assert_eq!(hit.severity, "medium", "genuine severity: {hit:?}");
+            for note in ["placeholder", "webpack", "structured"] {
+                assert!(!hit.description.contains(note), "{hit:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_access_token_domain_tagging() {
+    // Known provider nearby → retype to <provider>_bearer_token.
+    let secs = scan(
+        r#"fetch("https://api.stripe.com/v1/charges", { headers: { Authorization: "Bearer tok_live_9f8e7d6c5b4a3210fedc" } });"#,
+    );
+    let hit = secs
+        .iter()
+        .find(|h| h.value == "tok_live_9f8e7d6c5b4a3210fedc")
+        .expect("bearer token not detected");
+    assert_eq!(hit.type_name, "stripe_bearer_token", "{hit:?}");
+    assert!(
+        hit.description.contains("sent to api.stripe.com"),
+        "{hit:?}"
+    );
+
+    // No URL context → unchanged, no note.
+    let secs = scan(r#"const h = { Authorization: "Bearer abcdef1234567890abcdef" };"#);
+    for hit in &secs {
+        if hit.value == "abcdef1234567890abcdef" {
+            assert!(!hit.description.contains("used with"), "{hit:?}");
+            assert!(!hit.description.contains("sent to"), "{hit:?}");
+        }
+    }
+
+    // Unknown host nearby → note only, no retype.
+    let secs = scan(
+        r#"call("https://internal.example.org/hook", { Authorization: "Bearer qwer1234tyui0987asdf" });"#,
+    );
+    let hit = secs
+        .iter()
+        .find(|h| h.value == "qwer1234tyui0987asdf")
+        .expect("bearer token not detected");
+    assert_eq!(hit.type_name, "bearer_token", "{hit:?}");
+    assert!(
+        hit.description.contains("used with internal.example.org"),
+        "{hit:?}"
+    );
 }

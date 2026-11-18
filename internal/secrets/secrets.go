@@ -4,6 +4,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"math"
+	"net"
+	"net/url"
 	"regexp"
 	"sort"
 	"strings"
@@ -1608,6 +1610,99 @@ var clientBuildPrefixRe = regexp.MustCompile(`\b(?:VITE_|NEXT_PUBLIC_|REACT_APP_
 // it set, the key executes in every visitor's browser at runtime.
 var dangerouslyAllowBrowserRe = regexp.MustCompile(`dangerouslyAllowBrowser\s*:\s*true`)
 
+var credentialPlaceholderRe = regexp.MustCompile(`(?i)your[-_ ]?secret|change[-_ ]?me|replace[-_ ]?with|placeholder|example|dummy|fake|test[-_ ]?secret|secret123|password123|abc123|xxxxx|00000|11111|aaaaa`)
+var credentialRepeatedCharRe = regexp.MustCompile(`(.){7,}`)
+var credentialWebpackContextRe = regexp.MustCompile(`(?i)webpack|__webpack_require__|webpackChunkName|hot\.accept|module\.hot|process\.env\.NODE_ENV`)
+var credentialSemverRe = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
+
+// credentialContextNote applies the credential_context_string sub-classifiers
+// in order: placeholder values, build-tool internals, then structured config
+// shapes. The first match wins; an empty return means the finding stands.
+func credentialContextNote(value, window string) string {
+	lower := strings.ToLower(value)
+	if credentialPlaceholderRe.MatchString(lower) || credentialRepeatedCharRe.MatchString(value) {
+		return "placeholder value"
+	}
+	if credentialWebpackContextRe.MatchString(window) {
+		return "webpack/build-tool internal"
+	}
+	if isStructuredConfigValue(value) {
+		return "structured value — not a credential shape"
+	}
+	return ""
+}
+
+// isStructuredConfigValue reports values that are configuration, not
+// credentials: URLs, file paths, IPs, bare integers and semver strings.
+func isStructuredConfigValue(value string) bool {
+	if credentialSemverRe.MatchString(value) || regexp.MustCompile(`^\d+$`).MatchString(value) {
+		return true
+	}
+	if net.ParseIP(value) != nil {
+		return true
+	}
+	if strings.HasPrefix(value, "/") || strings.HasPrefix(value, "./") || strings.HasPrefix(value, "../") {
+		return true
+	}
+	if u, err := url.Parse(value); err == nil && u.Scheme != "" && u.Host != "" {
+		return true
+	}
+	return false
+}
+
+var httpsURLRe = regexp.MustCompile(`https?://[^\s"'<>\)\]]+`)
+var httpsHostRe = regexp.MustCompile(`(?i)^https?://([^/:?#]+)`)
+
+// bearerRetypeByDomain maps a provider's registrable domain to the detector
+// type its tokens retag to when a nearby request names the host. The values
+// are the type literals the discipline tables declare.
+var bearerRetypeByDomain = map[string]string{
+	"stripe.com":     "stripe_bearer_token",
+	"github.com":     "github_bearer_token",
+	"myshopify.com":  "shopify_bearer_token",
+	"shopify.com":    "shopify_bearer_token",
+	"twilio.com":     "twilio_bearer_token",
+	"sendgrid.com":   "sendgrid_bearer_token",
+	"mailchimp.com":  "mailchimp_bearer_token",
+	"hubapi.com":     "hubspot_bearer_token",
+	"intercom.io":    "intercom_bearer_token",
+	"intercom.com":   "intercom_bearer_token",
+	"zendesk.com":    "zendesk_bearer_token",
+	"salesforce.com": "salesforce_bearer_token",
+}
+
+// accessTokenContext finds the HTTPS URL nearest the match inside window and
+// reports the provider retype (empty when the host is unknown) plus the
+// hostname for the note. No URL nearby means no signal at all.
+func accessTokenContext(window string, center int) (retype, host string) {
+	urls := httpsURLRe.FindAllStringIndex(window, -1)
+	if len(urls) == 0 {
+		return "", ""
+	}
+	best, bestDist := -1, len(window)+1
+	for i, loc := range urls {
+		d := loc[0] - center
+		if d < 0 {
+			d = -d
+		}
+		if d < bestDist {
+			best, bestDist = i, d
+		}
+	}
+	raw := window[urls[best][0]:urls[best][1]]
+	m := httpsHostRe.FindStringSubmatch(raw)
+	if m == nil {
+		return "", ""
+	}
+	host = strings.ToLower(m[1])
+	for domain, ty := range bearerRetypeByDomain {
+		if host == domain || strings.HasSuffix(host, "."+domain) {
+			return ty, host
+		}
+	}
+	return "", host
+}
+
 // bumpSecretSeverity raises a finding one tier. Unknown or empty severities
 // pass through unchanged.
 func bumpSecretSeverity(severity string) string {
@@ -2088,9 +2183,50 @@ func extractSecrets(body []byte, sourceURL string, typedOnly bool) []Secret {
 						description += " — OpenAI SDK in browser context (dangerouslyAllowBrowser: true) — key is exposed to every visitor"
 					}
 				}
+				// credential_context_string carries the scanner's least certain
+				// claims: an assignment-shaped literal no typed detector owns.
+				// Three cheap sub-classifiers demote the shapes that are config,
+				// not credentials, before triage ever sees them.
+				if p.typeName == "credential_context_string" {
+					lo := match[0] - 200
+					if lo < 0 {
+						lo = 0
+					}
+					hi := match[1] + 200
+					if hi > len(chunk) {
+						hi = len(chunk)
+					}
+					if note := credentialContextNote(value, chunk[lo:hi]); note != "" {
+						severity = "info"
+						description += " — " + note
+					}
+				}
+				// An unnamed bearer with no prefix has no verifier, but the
+				// request that carries it usually names its API host nearby.
+				// A known provider retypes the finding; any other HTTPS URL
+				// at least says where the token was sent.
+				typeName := p.typeName
+				if p.typeName == "access_token" || p.typeName == "bearer_token" {
+					lo := match[0] - 400
+					if lo < 0 {
+						lo = 0
+					}
+					hi := match[1] + 400
+					if hi > len(chunk) {
+						hi = len(chunk)
+					}
+					if retype, host := accessTokenContext(chunk[lo:hi], match[0]-lo); host != "" {
+						verb := "used with"
+						if retype != "" {
+							typeName = retype
+							verb = "sent to"
+						}
+						description += " — Bearer token " + verb + " " + host
+					}
+				}
 
 				found := Secret{
-					Type:        p.typeName,
+					Type:        typeName,
 					Value:       value,
 					Context:     context,
 					SourceURL:   sourceURL,

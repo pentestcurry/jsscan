@@ -233,7 +233,7 @@ pub const NO_BENCH_ROW: [(&str, &str); 46] = [
 /// Types with no shape validator, and why.
 ///
 /// Ported from `noValidator` in `internal/secrets/discipline.go`.
-pub const NO_VALIDATOR: [(&str, &str); 60] = [
+pub const NO_VALIDATOR: [(&str, &str); 70] = [
     (
         "labelled_credential",
         "the rule is the validator — the label and the shape gate are what decide",
@@ -474,10 +474,50 @@ pub const NO_VALIDATOR: [(&str, &str); 60] = [
         "firebase_service_account",
         "multi-field window detector — the four-marker co-occurrence is the shape rule, not a single-value validator",
     ),
+    (
+        "stripe_bearer_token",
+        "re-typed from bearer_token — the shape validator runs there",
+    ),
+    (
+        "github_bearer_token",
+        "re-typed from bearer_token — the shape validator runs there",
+    ),
+    (
+        "shopify_bearer_token",
+        "re-typed from bearer_token — the shape validator runs there",
+    ),
+    (
+        "twilio_bearer_token",
+        "re-typed from bearer_token — the shape validator runs there",
+    ),
+    (
+        "sendgrid_bearer_token",
+        "re-typed from bearer_token — the shape validator runs there",
+    ),
+    (
+        "mailchimp_bearer_token",
+        "re-typed from bearer_token — the shape validator runs there",
+    ),
+    (
+        "hubspot_bearer_token",
+        "re-typed from bearer_token — the shape validator runs there",
+    ),
+    (
+        "intercom_bearer_token",
+        "re-typed from bearer_token — the shape validator runs there",
+    ),
+    (
+        "zendesk_bearer_token",
+        "re-typed from bearer_token — the shape validator runs there",
+    ),
+    (
+        "salesforce_bearer_token",
+        "re-typed from bearer_token — the shape validator runs there",
+    ),
 ];
 
 /// Types with no read-only verifier, and the reason.
-pub const NO_VERIFIER: [(&str, &str); 79] = [
+pub const NO_VERIFIER: [(&str, &str); 89] = [
     (
         "cohere_api_key",
         "no read-only identity endpoint is pinned in research 17; the key is detected, not probed",
@@ -775,6 +815,46 @@ pub const NO_VERIFIER: [(&str, &str); 79] = [
         "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
     ),
     (
+        "stripe_bearer_token",
+        "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
+    ),
+    (
+        "github_bearer_token",
+        "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
+    ),
+    (
+        "shopify_bearer_token",
+        "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
+    ),
+    (
+        "twilio_bearer_token",
+        "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
+    ),
+    (
+        "sendgrid_bearer_token",
+        "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
+    ),
+    (
+        "mailchimp_bearer_token",
+        "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
+    ),
+    (
+        "hubspot_bearer_token",
+        "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
+    ),
+    (
+        "intercom_bearer_token",
+        "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
+    ),
+    (
+        "zendesk_bearer_token",
+        "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
+    ),
+    (
+        "salesforce_bearer_token",
+        "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
+    ),
+    (
         "credential_in_url",
         "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
     ),
@@ -808,8 +888,18 @@ pub fn no_verifier_reason(type_name: &str) -> Option<&'static str> {
 /// Explained types that are not pattern rows. `labelled_credential` is produced after
 /// extraction by the binding-name pass (`contextlabel::extract_with_labels`), so it has
 /// no `Pattern` of its own; the list is deliberate and pinned by a test.
-pub const NOT_IN_THE_RUST_REGISTRY: [&str; 3] = [
+pub const NOT_IN_THE_RUST_REGISTRY: [&str; 13] = [
     "labelled_credential",
+    "stripe_bearer_token",
+    "github_bearer_token",
+    "shopify_bearer_token",
+    "twilio_bearer_token",
+    "sendgrid_bearer_token",
+    "mailchimp_bearer_token",
+    "hubspot_bearer_token",
+    "intercom_bearer_token",
+    "zendesk_bearer_token",
+    "salesforce_bearer_token",
     "firebase_service_account",
     "jwt_signing_secret",
 ];

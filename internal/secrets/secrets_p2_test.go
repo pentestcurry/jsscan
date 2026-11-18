@@ -194,3 +194,96 @@ func TestDangerouslyAllowBrowserEscalation(t *testing.T) {
 		}
 	}
 }
+
+func TestCredentialContextSubClassifiers(t *testing.T) {
+	// A — placeholder value demotes to info.
+	secs := ExtractSecrets([]byte(`const cfg = { password: "change-me-12345" };`), "https://example.com/app.js")
+	for _, s := range secs {
+		if s.Type == "credential_context_string" {
+			if s.Severity != "info" || !strings.Contains(s.Description, "placeholder") {
+				t.Errorf("placeholder not demoted: sev=%q desc=%q", s.Severity, s.Description)
+			}
+		}
+	}
+
+	// B — webpack/build-tool context demotes to info.
+	secs = ExtractSecrets([]byte(`__webpack_require__.r(exports); token: "aB3xK9mQ7pR2wT8zL4vN6cF1hD5";`), "https://example.com/app.js")
+	found := false
+	for _, s := range secs {
+		if s.Type == "credential_context_string" {
+			found = true
+			if s.Severity != "info" || !strings.Contains(s.Description, "webpack") {
+				t.Errorf("webpack context not demoted: sev=%q desc=%q", s.Severity, s.Description)
+			}
+		}
+	}
+	if !found {
+		t.Log("credential_context_string did not fire on webpack fixture (claimed by another detector?)")
+	}
+
+	// C — structured value (IP) demotes to info.
+	secs = ExtractSecrets([]byte(`host config token: "192.168.10.20";`), "https://example.com/app.js")
+	for _, s := range secs {
+		if s.Type == "credential_context_string" {
+			if s.Severity != "info" || !strings.Contains(s.Description, "structured") {
+				t.Errorf("structured value not demoted: sev=%q desc=%q", s.Severity, s.Description)
+			}
+		}
+	}
+
+	// Genuine high-entropy assignment stays medium, unmarked.
+	secs = ExtractSecrets([]byte(`token: "aB3xK9mQ7pR2wT8zL4vN6cF1hD5gE0jI";`), "https://example.com/app.js")
+	for _, s := range secs {
+		if s.Type == "credential_context_string" {
+			if s.Severity != "medium" {
+				t.Errorf("genuine credential_context_string severity = %q, want medium", s.Severity)
+			}
+			if strings.Contains(s.Description, "placeholder") || strings.Contains(s.Description, "webpack") || strings.Contains(s.Description, "structured") {
+				t.Errorf("genuine value got a demotion note: %q", s.Description)
+			}
+		}
+	}
+}
+
+func TestAccessTokenDomainTagging(t *testing.T) {
+	// Known provider nearby → retype to <provider>_bearer_token.
+	body := `fetch("https://api.stripe.com/v1/charges", { headers: { Authorization: "Bearer tok_live_9f8e7d6c5b4a3210fedc" } });`
+	secs := ExtractSecrets([]byte(body), "https://app.example.com/bundle.js")
+	found := false
+	for _, s := range secs {
+		if s.Value == "tok_live_9f8e7d6c5b4a3210fedc" {
+			found = true
+			if s.Type != "stripe_bearer_token" {
+				t.Errorf("type = %q, want stripe_bearer_token", s.Type)
+			}
+			if !strings.Contains(s.Description, "sent to api.stripe.com") {
+				t.Errorf("note missing provider host: %q", s.Description)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("bearer token not detected (got %v)", typesOf(secs))
+	}
+
+	// No URL context → unchanged.
+	secs = ExtractSecrets([]byte(`const h = { Authorization: "Bearer abcdef1234567890abcdef" };`), "https://example.com/app.js")
+	for _, s := range secs {
+		if s.Value == "abcdef1234567890abcdef" && (strings.Contains(s.Description, "used with") || strings.Contains(s.Description, "sent to")) {
+			t.Errorf("note added without URL context: %q", s.Description)
+		}
+	}
+
+	// Unknown host nearby → note only, no retype.
+	body = `call("https://internal.example.org/hook", { Authorization: "Bearer qwer1234tyui0987asdf" });`
+	secs = ExtractSecrets([]byte(body), "https://app.example.com/bundle.js")
+	for _, s := range secs {
+		if s.Value == "qwer1234tyui0987asdf" {
+			if s.Type != "bearer_token" {
+				t.Errorf("unknown host retyped to %q", s.Type)
+			}
+			if !strings.Contains(s.Description, "used with internal.example.org") {
+				t.Errorf("note missing unknown host: %q", s.Description)
+			}
+		}
+	}
+}

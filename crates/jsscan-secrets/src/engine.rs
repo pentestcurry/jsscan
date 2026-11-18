@@ -77,10 +77,20 @@ fn is_fallback_type(type_name: &str) -> bool {
 /// upgrades (supabase_service_role_jwt, jwt_signing_secret) and the multi-field
 /// chunk detector (firebase_service_account). Kept here so the
 /// verifier-discipline test can tell "no producer" from "produced another way".
-pub const RETAGGED_TYPES: [&str; 3] = [
+pub const RETAGGED_TYPES: [&str; 13] = [
     "supabase_service_role_jwt",
     "jwt_signing_secret",
     "firebase_service_account",
+    "stripe_bearer_token",
+    "github_bearer_token",
+    "shopify_bearer_token",
+    "twilio_bearer_token",
+    "sendgrid_bearer_token",
+    "mailchimp_bearer_token",
+    "hubspot_bearer_token",
+    "intercom_bearer_token",
+    "zendesk_bearer_token",
+    "salesforce_bearer_token",
 ];
 
 /// A decoded value never ranks above medium: it was recovered, not read.
@@ -176,6 +186,141 @@ static DANGEROUSLY_ALLOW_BROWSER_RE: OnceLock<Regex> = OnceLock::new();
 fn dangerously_allow_browser_re() -> &'static Regex {
     DANGEROUSLY_ALLOW_BROWSER_RE
         .get_or_init(|| Regex::new(r"dangerouslyAllowBrowser\s*:\s*true").expect("dab re"))
+}
+
+static CREDENTIAL_PLACEHOLDER_RE: OnceLock<Regex> = OnceLock::new();
+static CREDENTIAL_REPEATED_CHAR_RE: OnceLock<Regex> = OnceLock::new();
+static CREDENTIAL_WEBPACK_CONTEXT_RE: OnceLock<Regex> = OnceLock::new();
+static CREDENTIAL_SEMVER_RE: OnceLock<Regex> = OnceLock::new();
+static CREDENTIAL_INTEGER_RE: OnceLock<Regex> = OnceLock::new();
+
+#[allow(clippy::expect_used)]
+fn credential_placeholder_re() -> &'static Regex {
+    CREDENTIAL_PLACEHOLDER_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)your[-_ ]?secret|change[-_ ]?me|replace[-_ ]?with|placeholder|example|dummy|fake|test[-_ ]?secret|secret123|password123|abc123|xxxxx|00000|11111|aaaaa",
+        )
+        .expect("credential placeholder re")
+    })
+}
+
+#[allow(clippy::expect_used)]
+fn credential_repeated_char_re() -> &'static Regex {
+    CREDENTIAL_REPEATED_CHAR_RE.get_or_init(|| Regex::new(r"(.){7,}").expect("repeated char re"))
+}
+
+#[allow(clippy::expect_used)]
+fn credential_webpack_context_re() -> &'static Regex {
+    CREDENTIAL_WEBPACK_CONTEXT_RE.get_or_init(|| {
+        Regex::new(r"(?i)webpack|__webpack_require__|webpackChunkName|hot\.accept|module\.hot|process\.env\.NODE_ENV")
+            .expect("webpack context re")
+    })
+}
+
+#[allow(clippy::expect_used)]
+fn credential_semver_re() -> &'static Regex {
+    CREDENTIAL_SEMVER_RE.get_or_init(|| Regex::new(r"^\d+\.\d+\.\d+$").expect("semver re"))
+}
+
+#[allow(clippy::expect_used)]
+fn credential_integer_re() -> &'static Regex {
+    CREDENTIAL_INTEGER_RE.get_or_init(|| Regex::new(r"^\d+$").expect("integer re"))
+}
+
+/// credential_context_string carries the scanner's least certain claims: an
+/// assignment-shaped literal no typed detector owns. Three cheap
+/// sub-classifiers demote the shapes that are config, not credentials. The
+/// first match wins; None means the finding stands.
+fn credential_context_note<'a>(value: &str, window: &str) -> Option<&'a str> {
+    if credential_placeholder_re().is_match(&value.to_lowercase())
+        || credential_repeated_char_re().is_match(value)
+    {
+        return Some("placeholder value");
+    }
+    if credential_webpack_context_re().is_match(window) {
+        return Some("webpack/build-tool internal");
+    }
+    if is_structured_config_value(value) {
+        return Some("structured value — not a credential shape");
+    }
+    None
+}
+
+/// Values that are configuration, not credentials: URLs, file paths, IPs,
+/// bare integers and semver strings.
+fn is_structured_config_value(value: &str) -> bool {
+    if credential_semver_re().is_match(value) || credential_integer_re().is_match(value) {
+        return true;
+    }
+    if value.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    if value.starts_with('/') || value.starts_with("./") || value.starts_with("../") {
+        return true;
+    }
+    if let Ok(parsed) = url::Url::parse(value) {
+        return !parsed.scheme().is_empty() && parsed.host_str().is_some();
+    }
+    false
+}
+
+static HTTPS_URL_RE: OnceLock<Regex> = OnceLock::new();
+static HTTPS_HOST_RE: OnceLock<Regex> = OnceLock::new();
+
+#[allow(clippy::expect_used)]
+fn https_url_re() -> &'static Regex {
+    HTTPS_URL_RE.get_or_init(|| Regex::new(r#"https?://[^\s"'<>\)\]]+"#).expect("https url re"))
+}
+
+#[allow(clippy::expect_used)]
+fn https_host_re() -> &'static Regex {
+    HTTPS_HOST_RE.get_or_init(|| Regex::new(r"(?i)^https?://([^/:?#]+)").expect("https host re"))
+}
+
+/// Provider domain → the bearer type its tokens retype to when a nearby
+/// request names the host.
+fn known_api_provider(host: &str) -> Option<&'static str> {
+    const PROVIDERS: &[(&str, &str)] = &[
+        ("stripe.com", "stripe_bearer_token"),
+        ("github.com", "github_bearer_token"),
+        ("myshopify.com", "shopify_bearer_token"),
+        ("shopify.com", "shopify_bearer_token"),
+        ("twilio.com", "twilio_bearer_token"),
+        ("sendgrid.com", "sendgrid_bearer_token"),
+        ("mailchimp.com", "mailchimp_bearer_token"),
+        ("hubapi.com", "hubspot_bearer_token"),
+        ("intercom.io", "intercom_bearer_token"),
+        ("intercom.com", "intercom_bearer_token"),
+        ("zendesk.com", "zendesk_bearer_token"),
+        ("salesforce.com", "salesforce_bearer_token"),
+    ];
+    PROVIDERS.iter().find_map(|(domain, ty)| {
+        (host == *domain || host.ends_with(&format!(".{domain}"))).then_some(*ty)
+    })
+}
+
+/// Finds the HTTPS URL nearest the match inside window and reports the
+/// provider retype (None when the host is unknown) plus the hostname for the
+/// note. No URL nearby means no signal at all.
+fn access_token_context(window: &str, center: usize) -> (Option<&'static str>, Option<String>) {
+    let mut best: Option<(usize, usize)> = None;
+    let mut best_dist = usize::MAX;
+    for found in https_url_re().find_iter(window) {
+        let dist = found.start().abs_diff(center);
+        if dist < best_dist {
+            best_dist = dist;
+            best = Some((found.start(), found.end()));
+        }
+    }
+    let Some((start, end)) = best else {
+        return (None, None);
+    };
+    let raw = &window[start..end];
+    let Some(caps) = https_host_re().captures(raw) else {
+        return (None, None);
+    };
+    let host = caps[1].to_lowercase();
+    (known_api_provider(&host), Some(host))
 }
 
 #[allow(clippy::expect_used)]
@@ -459,9 +604,38 @@ impl<'a> State<'a> {
                     );
                 }
             }
+            if pattern.type_name == "credential_context_string" {
+                let lo = whole.start().saturating_sub(200);
+                let hi = (whole.end() + 200).min(chunk.len());
+                if let Some(note) = credential_context_note(value, &chunk[lo..hi]) {
+                    severity = "info".to_string();
+                    description.push_str(" — ");
+                    description.push_str(note);
+                }
+            }
+            // An unnamed bearer with no prefix has no verifier, but the
+            // request that carries it usually names its API host nearby. A
+            // known provider retypes the finding; any other HTTPS URL at
+            // least says where the token was sent.
+            let mut type_name = pattern.type_name;
+            if pattern.type_name == "access_token" || pattern.type_name == "bearer_token" {
+                let lo = whole.start().saturating_sub(400);
+                let hi = (whole.end() + 400).min(chunk.len());
+                let (retype, host) = access_token_context(&chunk[lo..hi], whole.start() - lo);
+                if let Some(host) = host {
+                    let verb = match retype {
+                        Some(ty) => {
+                            type_name = ty;
+                            "sent to"
+                        }
+                        None => "used with",
+                    };
+                    description.push_str(&format!(" — Bearer token {verb} {host}"));
+                }
+            }
 
             self.hits.push(Hit {
-                type_name: pattern.type_name,
+                type_name,
                 value: value.to_string(),
                 context,
                 line_number,
