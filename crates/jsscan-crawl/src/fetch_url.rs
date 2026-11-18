@@ -26,7 +26,8 @@ use rustls::{ClientConnection, StreamOwned};
 use url::Url;
 
 use crate::connect::connect;
-use crate::fetch::{fetch_on, Fetched, DOCUMENT_CAP, PAGE_CAP};
+use crate::fetch::{empty_hash, fetch_on, hash_bytes, Fetched, DOCUMENT_CAP, PAGE_CAP};
+use crate::http1::Head;
 use crate::request::build_headers;
 use crate::tls::client_config;
 
@@ -85,22 +86,146 @@ fn fetch_once(url: &str, profile: &ClientProfile, user_agent: &str) -> io::Resul
         return fetch_on(&mut stream, "GET", url, &headers, cap);
     }
 
+    if profile.offer_http2 {
+        // H2 enabled via ALPN: the profile offers ["h2", "http/1.1"] and the
+        // exchange below speaks whichever the server picked.
+        return fetch_tls_alpn(url, socket, host, profile, headers, cap);
+    }
     let server_name = ServerName::try_from(host)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
-    // h2 is NOT offered yet, whatever the profile says. The client speaks HTTP/1.1
-    // only, so offering h2 wins the negotiation on any h2-capable server and then
-    // sends a request the peer cannot parse — it closes the connection, which surfaces
-    // as "peer closed connection without sending TLS close_notify" (example.com, first
-    // live scan). Offering a protocol we cannot speak is worse than not offering it.
-    // TODO: offer h2 again once an h2 client exists; until then this diverges from the
-    // Go client's ALPN and that is deliberate.
-    let _ = profile.offer_http2;
     let config = Arc::new(client_config(profile.insecure_skip_verify, false));
     let connection = ClientConnection::new(config, server_name)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
     let mut stream = StreamOwned::new(connection, socket);
 
     fetch_on(&mut stream, "GET", url, &headers, cap)
+}
+
+/// TLS plus either HTTP version, chosen by what ALPN negotiated.
+///
+/// The synchronous `StreamOwned` path can only speak HTTP/1.1, so an h2 offer
+/// needs an async exchange: tokio-rustls for the handshake, then hyper's h2 or
+/// http1 client connection for the request. The runtime is a thread-local
+/// current-thread one — fetches are synchronous callers on worker threads, and
+/// one runtime per thread beats one per connection.
+#[allow(clippy::expect_used)]
+fn fetch_tls_alpn(
+    url: &str,
+    socket: std::net::TcpStream,
+    host: String,
+    profile: &ClientProfile,
+    headers: Vec<(&str, String)>,
+    cap: usize,
+) -> io::Result<Fetched> {
+    use http_body_util::{BodyExt, Empty};
+    use hyper::body::Bytes;
+    use hyper::Request;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use tokio::net::TcpStream;
+    use tokio_rustls::TlsConnector;
+
+    thread_local! {
+        static FETCH_RT: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("fetch runtime");
+    }
+
+    FETCH_RT.with(|rt| {
+        rt.block_on(async move {
+            let tcp =
+                TcpStream::from_std(socket).map_err(|error| io::Error::other(error.to_string()))?;
+            let server_name = ServerName::try_from(host)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+            let config = Arc::new(client_config(profile.insecure_skip_verify, true));
+            let tls = TlsConnector::from(config)
+                .connect(server_name, tcp)
+                .await
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            let negotiated_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
+
+            let mut builder = Request::builder().method("GET").uri(url);
+            for (name, value) in &headers {
+                builder = builder.header(*name, value);
+            }
+            let request = builder
+                .body(Empty::<Bytes>::new())
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+
+            let io = TokioIo::new(tls);
+            let response = if negotiated_h2 {
+                let (mut send, connection) =
+                    hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
+                        .await
+                        .map_err(|error| io::Error::other(error.to_string()))?;
+                tokio::spawn(async move {
+                    let _ = connection.await;
+                });
+                send.send_request(request)
+                    .await
+                    .map_err(|error| io::Error::other(error.to_string()))?
+            } else {
+                let (mut send, connection) = hyper::client::conn::http1::handshake(io)
+                    .await
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+                tokio::spawn(async move {
+                    let _ = connection.await;
+                });
+                send.send_request(request)
+                    .await
+                    .map_err(|error| io::Error::other(error.to_string()))?
+            };
+
+            let status = response.status().as_u16();
+            let head = Head {
+                status,
+                headers: response
+                    .headers()
+                    .iter()
+                    .map(|(name, value)| {
+                        (
+                            name.as_str().to_lowercase(),
+                            value.to_str().unwrap_or("").to_string(),
+                        )
+                    })
+                    .collect(),
+            };
+            if !(200..300).contains(&status) && status != 304 {
+                return Ok(Fetched {
+                    status,
+                    headers: head,
+                    body: Vec::new(),
+                    body_hash: empty_hash(),
+                });
+            }
+
+            // Same read window as the HTTP/1.1 path: hash the bytes actually
+            // read, never more than the cap.
+            let mut body = response.into_body();
+            let mut buf = Vec::new();
+            while buf.len() < cap {
+                match body.frame().await {
+                    Some(Ok(frame)) => {
+                        if let Some(data) = frame.data_ref() {
+                            let take = data.len().min(cap - buf.len());
+                            buf.extend_from_slice(&data[..take]);
+                            if take < data.len() {
+                                break;
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            let hash = hash_bytes(&buf);
+            Ok(Fetched {
+                status,
+                headers: head,
+                body: buf,
+                body_hash: hash,
+            })
+        })
+    })
 }
 
 #[cfg(test)]

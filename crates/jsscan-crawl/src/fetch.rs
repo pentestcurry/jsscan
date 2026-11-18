@@ -130,7 +130,7 @@ pub fn fetch_on<S: Read + Write>(
 }
 
 /// SHA-256 of a byte slice, hex encoded.
-fn hash_bytes(bytes: &[u8]) -> String {
+pub(crate) fn hash_bytes(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hasher
@@ -140,7 +140,7 @@ fn hash_bytes(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn empty_hash() -> String {
+pub(crate) fn empty_hash() -> String {
     let mut hasher = Sha256::new();
     hasher.update([]);
     hasher
