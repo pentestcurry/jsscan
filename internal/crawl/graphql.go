@@ -298,13 +298,20 @@ type GraphQLProbeResult struct {
 	// Suggestions are the bounded "Did you mean …" messages from the detection
 	// probe. Three at most, 160 characters each.
 	Suggestions []string
-	Error       error
+	// SchemaExposedUnauth is true when the __typename probe was refused with
+	// 401 but a single {__schema{queryType{name}}} retry answered 200 — the
+	// endpoint gates the cheap query and leaves introspection open.
+	SchemaExposedUnauth bool
+	Error               error
 }
 
 const (
-	graphqlTypenameQuery  = "{__typename}"
-	maxGraphQLSuggestions = 3
-	maxGraphQLSuggestion  = 160
+	graphqlTypenameQuery = "{__typename}"
+	// graphqlSchemaProbeQuery is the one-query schema check used after a 401:
+	// small enough to be cheap, and its answer proves introspection is open.
+	graphqlSchemaProbeQuery = "{__schema{queryType{name}}}"
+	maxGraphQLSuggestions   = 3
+	maxGraphQLSuggestion    = 160
 )
 
 // GraphQL error messages that identify a GraphQL endpoint even when it refuses
@@ -384,22 +391,23 @@ func graphqlGET(ctx context.Context, client *http.Client, endpoint string, param
 
 // graphqlTypenameProbe is the one request that fingerprints the endpoint: a GET
 // with `?query={__typename}`. It returns the typename when the server answers it,
-// and whether the response is GraphQL-shaped at all.
-func graphqlTypenameProbe(ctx context.Context, client *http.Client, endpoint string) (string, bool, []GraphQLError) {
+// whether the response is GraphQL-shaped at all, and the HTTP status so the
+// caller can tell a refused probe (401) from a non-GraphQL answer.
+func graphqlTypenameProbe(ctx context.Context, client *http.Client, endpoint string) (string, bool, []GraphQLError, int) {
 	status, body, err := graphqlGET(ctx, client, endpoint, url.Values{"query": {graphqlTypenameQuery}})
 	if err != nil || status == 0 {
-		return "", false, nil
+		return "", false, nil, 0
 	}
 	var r graphqlTypenameResponse
 	if json.Unmarshal(body, &r) == nil {
 		if r.Data != nil && r.Data.Typename != "" {
-			return r.Data.Typename, true, r.Errors
+			return r.Data.Typename, true, r.Errors, status
 		}
 		if len(r.Errors) > 0 && looksGraphQLError(r.Errors) {
-			return "", true, r.Errors
+			return "", true, r.Errors, status
 		}
 	}
-	return "", false, nil
+	return "", false, nil, status
 }
 
 // graphqlAPQProbe asks whether Apollo persisted queries are enabled. The GET
@@ -443,11 +451,23 @@ func ProbeGraphQL(ctx context.Context, client *http.Client, endpoint string) *Gr
 	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	typename, confirmed, errs := graphqlTypenameProbe(probeCtx, client, endpoint)
+	typename, confirmed, errs, probeStatus := graphqlTypenameProbe(probeCtx, client, endpoint)
 	if confirmed {
 		res.IsGraphQL = true
 		res.Typename = typename
 		res.Suggestions = boundedSuggestions(errs)
+	}
+	if !res.IsGraphQL && probeStatus == http.StatusUnauthorized {
+		// A protected endpoint can still answer __schema without credentials —
+		// the gate sits on the cheap query, not on introspection (the Enjin
+		// report, Dec 2025). One bounded GET retry, never more; only a 401 on
+		// the fingerprint probe earns it, not a 403 or a 404.
+		schemaStatus, schemaBody, schemaErr := graphqlGET(probeCtx, client, endpoint,
+			url.Values{"query": {graphqlSchemaProbeQuery}})
+		if schemaErr == nil && schemaStatus == http.StatusOK && bytes.Contains(schemaBody, []byte("queryType")) {
+			res.IsGraphQL = true
+			res.SchemaExposedUnauth = true
+		}
 	}
 	if !res.IsGraphQL {
 		enabled, apqConfirmed, apqErrs := graphqlAPQProbe(probeCtx, client, endpoint)

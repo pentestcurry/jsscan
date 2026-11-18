@@ -179,3 +179,65 @@ func TestIsGraphQLEndpointExactPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestProbeGraphQLSchemaRetryAfter401(t *testing.T) {
+	var mu sync.Mutex
+	var queries []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("query")
+		mu.Lock()
+		queries = append(queries, q)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case q == "{__typename}":
+			w.WriteHeader(http.StatusUnauthorized)
+		case q == "{__schema{queryType{name}}}":
+			_, _ = w.Write([]byte(`{"data":{"__schema":{"queryType":{"name":"Query"}}}}`))
+		default:
+			// The full introspection POST answers with the schema.
+			_, _ = w.Write([]byte(graphqlSchemaBody))
+		}
+	}))
+	defer srv.Close()
+
+	res := ProbeGraphQL(context.Background(), srv.Client(), srv.URL+"/graphql")
+	if !res.IsGraphQL || !res.SchemaExposedUnauth {
+		t.Fatalf("probe = %+v, want GraphQL with the unauthenticated-schema flag", res)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	retries := 0
+	for _, q := range queries {
+		if q == "{__schema{queryType{name}}}" {
+			retries++
+		}
+	}
+	if retries != 1 {
+		t.Errorf("__schema retry count = %d, want exactly 1 (queries: %v)", retries, queries)
+	}
+}
+
+func TestProbeGraphQLNoSchemaRetryAfter403(t *testing.T) {
+	var mu sync.Mutex
+	var queries []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		queries = append(queries, r.URL.Query().Get("query"))
+		mu.Unlock()
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+
+	res := ProbeGraphQL(context.Background(), srv.Client(), srv.URL+"/graphql")
+	if res.IsGraphQL || res.SchemaExposedUnauth {
+		t.Fatalf("probe = %+v, want no GraphQL and no exposed-schema flag", res)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, q := range queries {
+		if strings.Contains(q, "__schema") {
+			t.Errorf("__schema retry sent after a 403: %v", queries)
+		}
+	}
+}

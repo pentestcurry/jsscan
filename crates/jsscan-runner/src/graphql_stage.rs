@@ -60,6 +60,25 @@ where
             continue;
         }
 
+        // A 401 on __typename followed by a 200 on __schema means the endpoint
+        // gates the cheap query and leaves introspection open — a finding in
+        // its own right, whatever the full probe did.
+        if result.schema_exposed_unauth {
+            let mut exposed = vec![jsscan_signals::Finding {
+                kind: jsscan_signals::KIND_GRAPHQL.to_string(),
+                severity: jsscan_signals::SEV_HIGH.to_string(),
+                score: 0,
+                host: jsscan_crawl::normalize::host_of(url),
+                url: url.clone(),
+                param: String::new(),
+                evidence: "{__schema{queryType{name}}}".to_string(),
+                detail: "graphql_schema_exposed_unauthenticated — __schema answered after the __typename probe returned 401"
+                    .to_string(),
+            }];
+            jsscan_signals::score(&mut exposed);
+            report.findings += store_findings(store, scan_id, &exposed);
+        }
+
         if result.introspected && !result.params.is_empty() {
             report.params += store_params(store, scan_id, &result.params);
             report.warnings.push(format!(
@@ -222,6 +241,39 @@ mod tests {
         assert_eq!(report.endpoints, 1);
         assert_eq!(report.params, 0);
         assert!(report.warnings.is_empty());
+    }
+
+    #[test]
+    fn a_401_then_open_schema_persists_the_exposed_finding() {
+        let dir = TestDir::new();
+        let store = store_with_scan(&dir);
+        let report = run(
+            &store,
+            "s1",
+            &["https://a.test/graphql".to_string()],
+            &[],
+            |method: &str, url: &str, _headers: &[(String, String)], _body: &[u8]| {
+                if method == "POST" {
+                    return Ok((200, SCHEMA.as_bytes().to_vec()));
+                }
+                if url.contains("queryType") {
+                    return Ok((
+                        200,
+                        br#"{"data":{"__schema":{"queryType":{"name":"Query"}}}}"#.to_vec(),
+                    ));
+                }
+                Ok((401, br#"{"errors":[{"message":"unauthorized"}]}"#.to_vec()))
+            },
+        );
+
+        assert!(report.findings >= 1, "{report:?}");
+        let findings = jsscan_store::load_table(&store, "scan_findings", "s1").expect("findings");
+        assert!(
+            findings.iter().any(|row| row
+                .to_string()
+                .contains("graphql_schema_exposed_unauthenticated")),
+            "{findings:?}"
+        );
     }
 
     #[test]

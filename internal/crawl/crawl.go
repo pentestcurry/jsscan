@@ -1228,6 +1228,19 @@ func Crawl(ctx context.Context, seeds []SeedHost, opts Options) (*Result, error)
 						if len(result.Suggestions) > 0 {
 							res.Warnings = append(res.Warnings, fmt.Sprintf("GraphQL typo suggestion(s) on %s: %s", it.url, strings.Join(result.Suggestions, "; ")))
 						}
+						// A 401 on __typename followed by a 200 on __schema means the
+						// endpoint gates the cheap query and leaves introspection
+						// open — a finding in its own right, whatever the full probe did.
+						if result.SchemaExposedUnauth && opts.OnFindings != nil {
+							opts.OnFindings(it.url, []signals.Finding{{
+								Kind:     signals.KindGraphQL,
+								Severity: signals.SevHigh,
+								Host:     it.host,
+								URL:      it.url,
+								Evidence: "{__schema{queryType{name}}}",
+								Detail:   "graphql_schema_exposed_unauthenticated — __schema answered after the __typename probe returned 401",
+							}})
+						}
 						// The introspection payload, when the response carried one, is
 						// read for sensitive type and field names. No extra query is sent —
 						// the schema bytes come from the probe that just ran.

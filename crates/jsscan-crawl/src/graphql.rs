@@ -36,6 +36,9 @@ pub const INTROSPECTION_QUERY: &str = r#"query {
 }"#;
 
 const TYPENAME_QUERY: &str = "{__typename}";
+/// The one-query schema check sent only after the fingerprint probe answers
+/// 401: small enough to be cheap, and its answer proves introspection is open.
+const SCHEMA_PROBE_QUERY: &str = "{__schema{queryType{name}}}";
 const MAX_SUGGESTIONS: usize = 3;
 const MAX_SUGGESTION_CHARS: usize = 160;
 const USER_AGENT: &str = "jsscan/1.0 (authorized security assessment)";
@@ -66,6 +69,10 @@ pub struct ProbeResult {
     pub typename: String,
     pub apq_enabled: bool,
     pub suggestions: Vec<String>,
+    /// True when the `__typename` probe was refused with 401 but a single
+    /// `{__schema{queryType{name}}}` retry answered 200 — the endpoint gates
+    /// the cheap query and leaves introspection open.
+    pub schema_exposed_unauth: bool,
     pub error: Option<String>,
 }
 
@@ -320,11 +327,23 @@ pub fn probe(fetch: &mut Fetch<'_>, endpoint: &str) -> ProbeResult {
         ..ProbeResult::default()
     };
 
-    let (typename, confirmed, errors) = typename_probe(fetch, endpoint);
+    let (typename, confirmed, errors, probe_status) = typename_probe(fetch, endpoint);
     if confirmed {
         result.is_graphql = true;
         result.typename = typename;
         result.suggestions = bounded_suggestions(&errors);
+    }
+    if !result.is_graphql && probe_status == 401 {
+        // A protected endpoint can still answer __schema without credentials —
+        // the gate sits on the cheap query, not on introspection. One bounded
+        // GET retry, never more; only a 401 on the fingerprint probe earns it,
+        // not a 403 or a 404.
+        if let Ok((status, body)) = fetch_get(fetch, endpoint, &[("query", SCHEMA_PROBE_QUERY)]) {
+            if status == 200 && String::from_utf8_lossy(&body).contains("queryType") {
+                result.is_graphql = true;
+                result.schema_exposed_unauth = true;
+            }
+        }
     }
     if !result.is_graphql {
         let (enabled, apq_confirmed, apq_errors) = apq_probe(fetch, endpoint);
@@ -351,25 +370,25 @@ pub fn probe(fetch: &mut Fetch<'_>, endpoint: &str) -> ProbeResult {
     result
 }
 
-fn typename_probe(fetch: &mut Fetch<'_>, endpoint: &str) -> (String, bool, Vec<GraphQLError>) {
+fn typename_probe(fetch: &mut Fetch<'_>, endpoint: &str) -> (String, bool, Vec<GraphQLError>, u16) {
     let Ok((status, body)) = fetch_get(fetch, endpoint, &[("query", TYPENAME_QUERY)]) else {
-        return (String::new(), false, Vec::new());
+        return (String::new(), false, Vec::new(), 0);
     };
     if status == 0 {
-        return (String::new(), false, Vec::new());
+        return (String::new(), false, Vec::new(), 0);
     }
     let Ok(envelope) = serde_json::from_slice::<TypenameEnvelope>(&body) else {
-        return (String::new(), false, Vec::new());
+        return (String::new(), false, Vec::new(), status);
     };
     if let Some(data) = &envelope.data {
         if !data.typename.is_empty() {
-            return (data.typename.clone(), true, envelope.errors);
+            return (data.typename.clone(), true, envelope.errors, status);
         }
     }
     if !envelope.errors.is_empty() && looks_graphql_error(&envelope.errors) {
-        return (String::new(), true, envelope.errors);
+        return (String::new(), true, envelope.errors, status);
     }
-    (String::new(), false, Vec::new())
+    (String::new(), false, Vec::new(), status)
 }
 
 fn apq_probe(fetch: &mut Fetch<'_>, endpoint: &str) -> (bool, bool, Vec<GraphQLError>) {
@@ -638,5 +657,69 @@ mod tests {
         let suggestions = bounded_suggestions(&errors);
         assert_eq!(suggestions.len(), 3);
         assert!(suggestions[0].chars().count() <= MAX_SUGGESTION_CHARS + 1);
+    }
+
+    #[test]
+    fn a_401_typename_probe_earns_exactly_one_schema_retry() {
+        let calls = std::cell::RefCell::new(Vec::<(String, String)>::new());
+        let mut fetch = |method: &str, url: &str, _headers: &[(String, String)], _body: &[u8]| {
+            calls
+                .borrow_mut()
+                .push((method.to_string(), url.to_string()));
+            if method == "POST" {
+                return Ok((200, SCHEMA.as_bytes().to_vec()));
+            }
+            if url.contains("queryType") {
+                return Ok((
+                    200,
+                    br#"{"data":{"__schema":{"queryType":{"name":"Query"}}}}"#.to_vec(),
+                ));
+            }
+            Ok((401, br#"{"errors":[{"message":"unauthorized"}]}"#.to_vec()))
+        };
+        let result = probe(&mut fetch, "https://a.test/graphql");
+
+        assert!(result.is_graphql);
+        assert!(result.schema_exposed_unauth);
+        let retries = calls
+            .borrow()
+            .iter()
+            .filter(|(method, url)| method == "GET" && url.contains("queryType"))
+            .count();
+        assert_eq!(retries, 1, "{:?}", calls.borrow());
+    }
+
+    #[test]
+    fn a_403_typename_probe_never_retries_schema() {
+        let calls = std::cell::RefCell::new(Vec::<(String, String)>::new());
+        let mut fetch = |method: &str, url: &str, _headers: &[(String, String)], _body: &[u8]| {
+            calls
+                .borrow_mut()
+                .push((method.to_string(), url.to_string()));
+            Ok((403, b"forbidden".to_vec()))
+        };
+        let result = probe(&mut fetch, "https://a.test/graphql");
+
+        assert!(!result.is_graphql);
+        assert!(!result.schema_exposed_unauth);
+        assert!(calls
+            .borrow()
+            .iter()
+            .all(|(_, url)| !url.contains("queryType")));
+    }
+
+    #[test]
+    fn a_200_typename_probe_does_not_retry_schema() {
+        let fake = Fake::new("Query", Some(SCHEMA));
+        let mut fetch = fake.fetch();
+        let result = probe(&mut fetch, "https://a.test/graphql");
+
+        assert!(result.is_graphql);
+        assert!(!result.schema_exposed_unauth);
+        assert!(fake
+            .calls
+            .borrow()
+            .iter()
+            .all(|(_, url, _)| !url.contains("queryType")));
     }
 }
