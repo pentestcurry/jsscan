@@ -209,6 +209,11 @@ fn credential_repeated_char_re() -> &'static Regex {
     CREDENTIAL_REPEATED_CHAR_RE.get_or_init(|| Regex::new(r"(.){7,}").expect("repeated char re"))
 }
 
+/// Whether the context around a hit marks it as webpack/build-tool internals.
+pub fn is_webpack_context(ctx: &str) -> bool {
+    credential_webpack_context_re().is_match(ctx)
+}
+
 #[allow(clippy::expect_used)]
 fn credential_webpack_context_re() -> &'static Regex {
     CREDENTIAL_WEBPACK_CONTEXT_RE.get_or_init(|| {
@@ -853,6 +858,16 @@ pub fn extract(body: &[u8], source_url: &str) -> Vec<Hit> {
     state.merge();
     state.classify_findings();
     state.retag_supabase_service_role();
+    // Downgrade webpack-context generic hits to info severity: chunk hashes,
+    // nonces and framework blobs are not credentials.
+    for hit in state.hits.iter_mut() {
+        if hit.type_name == "high_entropy_string" && is_webpack_context(&hit.context) {
+            hit.severity = "info".to_string();
+            hit.description =
+                "High-entropy string in webpack/build-tool context — likely a chunk hash or nonce"
+                    .to_string();
+        }
+    }
     cap_generic_hits(state.hits)
 }
 

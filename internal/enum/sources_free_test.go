@@ -96,3 +96,13 @@ func TestNewPassiveSourceRegistry(t *testing.T) {
 		t.Fatal("expected error")
 	}
 }
+
+// The CDX tail is old vanity URLs and tracking pixels, not subdomains — the
+// default endpoint caps the response at 500 rows.
+func TestWaybackLimitIs500(t *testing.T) {
+	src := WaybackSource{}
+	ep := src.endpoint("example.com")
+	if !strings.Contains(ep, "limit=500") || strings.Contains(ep, "limit=5000") {
+		t.Fatalf("wayback endpoint limit wrong: %s", ep)
+	}
+}

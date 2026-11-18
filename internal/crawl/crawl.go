@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -1972,6 +1973,11 @@ func retryAfterFrom(h http.Header) time.Duration {
 // fetch reads a URL and reports, as its last return value, why the body it
 // returned is not the whole body ("" when it is). The caps are silent otherwise:
 // a 1 MiB window on a 12 MiB bundle looks exactly like a complete 1 MiB bundle.
+func isTimeoutErr(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
 func fetch(ctx context.Context, client *http.Client, raw string, budget *byteBudget) (URLRecord, string, string, http.Header, bool, string) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 	if err != nil {
@@ -1985,6 +1991,9 @@ func fetch(ctx context.Context, client *http.Client, raw string, budget *byteBud
 
 	resp, err := client.Do(req)
 	if err != nil {
+		if isTimeoutErr(err) {
+			log.Printf("crawl: request timed out after %v: %s", client.Timeout, raw)
+		}
 		return URLRecord{}, "", "", nil, false, ""
 	}
 	defer resp.Body.Close()

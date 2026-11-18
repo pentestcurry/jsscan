@@ -43,14 +43,10 @@ pub fn no_validator_reason(type_name: &str) -> Option<&'static str> {
 /// Types the self-bench corpus does not exercise, and why.
 ///
 /// Ported from `noBenchRow` in `internal/secrets/discipline.go`.
-pub const NO_BENCH_ROW: [(&str, &str); 46] = [
+pub const NO_BENCH_ROW: [(&str, &str); 45] = [
     (
         "labelled_credential",
         "the corpus cannot produce a label — the rule needs the syntax tree, which the bench has no way to give it",
-    ),
-    (
-        "atlassian_api_token",
-        "grandfathered — the corpus exercises the class, not this type",
     ),
     (
         "age_secret_key",

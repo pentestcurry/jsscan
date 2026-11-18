@@ -102,7 +102,6 @@ var noVerifier = map[string]string{
 // nobody is trying to break is a detector nobody knows is broken.
 var noBenchRow = map[string]string{
 	"labelled_credential":         "the corpus cannot produce a label — the rule needs the syntax tree, which the bench has no way to give it",
-	"atlassian_api_token":         "grandfathered — the corpus exercises the class, not this type",
 	"age_secret_key":              "grandfathered — the corpus exercises the class, not this type",
 	"api_key":                     "grandfathered — the corpus exercises the class, not this type",
 	"secret_key":                  "grandfathered — the corpus exercises the class, not this type",

@@ -128,6 +128,25 @@ func TestGenericEntropyIsCappedPerBody(t *testing.T) {
 			t.Fatalf("capped findings are not ordered by entropy at %d", i)
 		}
 	}
+
+	// The same strings inside webpack runtime context are chunk hashes and
+	// nonces, not credentials — they are downgraded to info, not dropped.
+	// The marker must sit inside each hit's context window, so it is
+	// interleaved through the bundle rather than written once at the top.
+	interleaved := make([]string, 0, len(parts)*2)
+	for _, part := range parts {
+		interleaved = append(interleaved, part, `"__webpack_require__.e"`)
+	}
+	webpack := []byte("var a=[" + strings.Join(interleaved, ",") + "];")
+	found = ExtractSecrets(webpack, "https://example.com/app.js")
+	if len(found) == 0 {
+		t.Fatal("webpack-context body produced no findings")
+	}
+	for _, f := range found {
+		if f.Type == "high_entropy_string" && f.Severity != "info" {
+			t.Fatalf("webpack-context hit kept severity %q: %+v", f.Severity, f)
+		}
+	}
 }
 
 // A leaked config file is JSON, and JSON quotes its keys: {"apiKey":"…"} puts a quote between

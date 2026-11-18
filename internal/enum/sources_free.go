@@ -38,12 +38,16 @@ type WaybackSource struct {
 func (WaybackSource) Name() string          { return "wayback" }
 func (WaybackSource) ResolvesLiveDNS() bool { return false }
 
-func (w WaybackSource) Collect(ctx context.Context, domain string) ([]string, error) {
+func (w WaybackSource) endpoint(domain string) string {
 	ep := w.Endpoint
 	if ep == "" {
-		ep = "https://web.archive.org/cdx/search/cdx?url=*.{domain}/*&output=json&fl=original&collapse=urlkey&limit=5000"
+		ep = "https://web.archive.org/cdx/search/cdx?url=*.{domain}/*&output=json&fl=original&collapse=urlkey&limit=500"
 	}
-	u := strings.Replace(ep, "{domain}", url.PathEscape(domain), 1)
+	return strings.Replace(ep, "{domain}", url.PathEscape(domain), 1)
+}
+
+func (w WaybackSource) Collect(ctx context.Context, domain string) ([]string, error) {
+	u := w.endpoint(domain)
 	raw, err := fetchBytes(ctx, w.HTTP, u)
 	if err != nil {
 		return nil, err

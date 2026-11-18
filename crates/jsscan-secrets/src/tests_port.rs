@@ -1408,6 +1408,18 @@ fn test_provider_patterns_still_fire() {
 }
 
 #[test]
+fn high_entropy_webpack_context_is_info() {
+    // Chunk hashes and nonces inside webpack runtime context are not credentials.
+    let body = r#"__webpack_require__.e = function(a) { return Promise.all(["Qw3rTy9Pz2Lm5Nv8XkR7sJ4mNwVcBuA"]); }"#;
+    let found = scan(body);
+    let hit = found
+        .iter()
+        .find(|hit| hit.type_name == "high_entropy_string")
+        .expect("a high-entropy hit");
+    assert_eq!(hit.severity, "info", "{hit:?}");
+}
+
+#[test]
 fn test_generic_entropy_is_capped_per_body() {
     let planted = 500;
     let parts: Vec<String> = (0..planted)

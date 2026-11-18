@@ -19,8 +19,8 @@ const (
 	// credential — the only way to catch a key whose variable name minification
 	// destroyed, or an internal token no provider prefix describes.
 	entropyMinLength      = 20
-	entropyThreshold      = 4.0
-	maxEntropyHitsPerBody = 200 // keep the highest-entropy N per body
+	entropyThreshold      = 4.2
+	maxEntropyHitsPerBody = 50 // keep the highest-entropy N per body
 
 	// Escape hatches for the context tier.
 	//
@@ -2360,6 +2360,17 @@ func extractSecrets(body []byte, sourceURL string, typedOnly bool) []Secret {
 	// appended only now, so it could not participate in the classifier pass.
 	for i := range out {
 		retagJWTSigningSecret(&out[i])
+	}
+	// Downgrade generic hits whose context identifies them as webpack internals.
+	// These are chunk hashes, nonces and framework base64 blobs — not credentials.
+	for i := range out {
+		if out[i].Type != "high_entropy_string" {
+			continue
+		}
+		if credentialWebpackContextRe.MatchString(out[i].Context) {
+			out[i].Severity = "info"
+			out[i].Description = "High-entropy string in webpack/build-tool context — likely a chunk hash or nonce"
+		}
 	}
 	return out
 }

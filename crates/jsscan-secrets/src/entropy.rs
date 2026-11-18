@@ -22,7 +22,7 @@ use crate::util::{all_digits, has_mixed_character_classes, is_hex_only};
 /// Below this, a value is too short to be a key.
 pub const ENTROPY_MIN_LENGTH: usize = 20;
 /// The generic family's floor.
-pub const ENTROPY_THRESHOLD: f64 = 4.0;
+pub const ENTROPY_THRESHOLD: f64 = 4.2;
 /// The common-word escape: at or above this, a dictionary word inside the value
 /// does not disqualify it.
 pub const ENTROPY_WORD_ESCAPE: f64 = 5.0;
@@ -30,7 +30,7 @@ pub const ENTROPY_WORD_ESCAPE: f64 = 5.0;
 /// that is where weaker-but-real credentials live.
 pub const CFG_ENTROPY_FLOOR: f64 = 3.5;
 /// Keep the highest-entropy N hits per body.
-pub const MAX_ENTROPY_HITS_PER_BODY: usize = 200;
+pub const MAX_ENTROPY_HITS_PER_BODY: usize = 50;
 
 /// The SecretBench "has_words" test distilled: words that appear, tokenised, in
 /// the placeholder/sample strings people put where a key belongs.

@@ -16,7 +16,7 @@
 //! found 21 API paths this source never saw. Same API, different question.
 
 /// Endpoint template.
-pub const DEFAULT_ENDPOINT: &str = "https://web.archive.org/cdx/search/cdx?url=*.{domain}/*&output=json&fl=original&collapse=urlkey&limit=5000";
+pub const DEFAULT_ENDPOINT: &str = "https://web.archive.org/cdx/search/cdx?url=*.{domain}/*&output=json&fl=original&collapse=urlkey&limit=500";
 
 /// The source's name in reports.
 pub const NAME: &str = "wayback";
@@ -123,6 +123,12 @@ mod tests {
     fn invalid_json_is_an_error() {
         let error = collect("example.com", "", &responder("not json")).expect_err("error");
         assert!(error.starts_with("wayback decode:"), "{error}");
+    }
+
+    #[test]
+    fn wayback_limit_is_500() {
+        assert!(DEFAULT_ENDPOINT.contains("limit=500"), "{DEFAULT_ENDPOINT}");
+        assert!(!DEFAULT_ENDPOINT.contains("limit=5000"));
     }
 
     #[test]

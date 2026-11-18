@@ -19,6 +19,7 @@
 
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 use jsscan_net::client::ClientProfile;
 use rustls::pki_types::ServerName;
@@ -30,6 +31,11 @@ use crate::fetch::{empty_hash, fetch_on, hash_bytes, Fetched, DOCUMENT_CAP, PAGE
 use crate::http1::Head;
 use crate::request::build_headers;
 use crate::tls::client_config;
+
+/// The whole-request bound, matching the "hangs forever" symptom the log line
+/// exists to diagnose. Connect and the TLS handshake have their own, shorter
+/// bounds in the profile; this covers send + response + body.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Does this URL need a TLS handshake?
 pub fn needs_tls(url: &str) -> bool {
@@ -80,6 +86,11 @@ fn fetch_once(url: &str, profile: &ClientProfile, user_agent: &str) -> io::Resul
     };
 
     let socket = connect(url)?;
+    // The synchronous HTTP/1.1 paths have no async timer; the socket timeout is
+    // their whole-request bound. The h2 path wraps its exchange in tokio's
+    // timeout instead — a std socket timeout does not apply to tokio streams.
+    let _ = socket.set_read_timeout(Some(REQUEST_TIMEOUT));
+    let _ = socket.set_write_timeout(Some(REQUEST_TIMEOUT));
 
     if !needs_tls(url) {
         let mut stream = socket;
@@ -133,96 +144,110 @@ fn fetch_tls_alpn(
 
     FETCH_RT.with(|rt| {
         rt.block_on(async move {
-            let tcp =
-                TcpStream::from_std(socket).map_err(|error| io::Error::other(error.to_string()))?;
-            let server_name = ServerName::try_from(host)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
-            let config = Arc::new(client_config(profile.insecure_skip_verify, true));
-            let tls = TlsConnector::from(config)
-                .connect(server_name, tcp)
-                .await
-                .map_err(|error| io::Error::other(error.to_string()))?;
-            let negotiated_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
-
-            let mut builder = Request::builder().method("GET").uri(url);
-            for (name, value) in &headers {
-                builder = builder.header(*name, value);
-            }
-            let request = builder
-                .body(Empty::<Bytes>::new())
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
-
-            let io = TokioIo::new(tls);
-            let response = if negotiated_h2 {
-                let (mut send, connection) =
-                    hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
-                        .await
-                        .map_err(|error| io::Error::other(error.to_string()))?;
-                tokio::spawn(async move {
-                    let _ = connection.await;
-                });
-                send.send_request(request)
-                    .await
-                    .map_err(|error| io::Error::other(error.to_string()))?
-            } else {
-                let (mut send, connection) = hyper::client::conn::http1::handshake(io)
+            tokio::time::timeout(REQUEST_TIMEOUT, async move {
+                let tcp = TcpStream::from_std(socket)
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+                let server_name = ServerName::try_from(host).map_err(|error| {
+                    io::Error::new(io::ErrorKind::InvalidInput, error.to_string())
+                })?;
+                let config = Arc::new(client_config(profile.insecure_skip_verify, true));
+                let tls = TlsConnector::from(config)
+                    .connect(server_name, tcp)
                     .await
                     .map_err(|error| io::Error::other(error.to_string()))?;
-                tokio::spawn(async move {
-                    let _ = connection.await;
-                });
-                send.send_request(request)
-                    .await
-                    .map_err(|error| io::Error::other(error.to_string()))?
-            };
+                let negotiated_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
 
-            let status = response.status().as_u16();
-            let head = Head {
-                status,
-                headers: response
-                    .headers()
-                    .iter()
-                    .map(|(name, value)| {
-                        (
-                            name.as_str().to_lowercase(),
-                            value.to_str().unwrap_or("").to_string(),
-                        )
-                    })
-                    .collect(),
-            };
-            if !(200..300).contains(&status) && status != 304 {
-                return Ok(Fetched {
+                let mut builder = Request::builder().method("GET").uri(url);
+                for (name, value) in &headers {
+                    builder = builder.header(*name, value);
+                }
+                let request = builder.body(Empty::<Bytes>::new()).map_err(|error| {
+                    io::Error::new(io::ErrorKind::InvalidInput, error.to_string())
+                })?;
+
+                let io = TokioIo::new(tls);
+                let response = if negotiated_h2 {
+                    let (mut send, connection) =
+                        hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
+                            .await
+                            .map_err(|error| io::Error::other(error.to_string()))?;
+                    tokio::spawn(async move {
+                        let _ = connection.await;
+                    });
+                    send.send_request(request)
+                        .await
+                        .map_err(|error| io::Error::other(error.to_string()))?
+                } else {
+                    let (mut send, connection) = hyper::client::conn::http1::handshake(io)
+                        .await
+                        .map_err(|error| io::Error::other(error.to_string()))?;
+                    tokio::spawn(async move {
+                        let _ = connection.await;
+                    });
+                    send.send_request(request)
+                        .await
+                        .map_err(|error| io::Error::other(error.to_string()))?
+                };
+
+                let status = response.status().as_u16();
+                let head = Head {
                     status,
-                    headers: head,
-                    body: Vec::new(),
-                    body_hash: empty_hash(),
-                });
-            }
+                    headers: response
+                        .headers()
+                        .iter()
+                        .map(|(name, value)| {
+                            (
+                                name.as_str().to_lowercase(),
+                                value.to_str().unwrap_or("").to_string(),
+                            )
+                        })
+                        .collect(),
+                };
+                if !(200..300).contains(&status) && status != 304 {
+                    return Ok(Fetched {
+                        status,
+                        headers: head,
+                        body: Vec::new(),
+                        body_hash: empty_hash(),
+                    });
+                }
 
-            // Same read window as the HTTP/1.1 path: hash the bytes actually
-            // read, never more than the cap.
-            let mut body = response.into_body();
-            let mut buf = Vec::new();
-            while buf.len() < cap {
-                match body.frame().await {
-                    Some(Ok(frame)) => {
-                        if let Some(data) = frame.data_ref() {
-                            let take = data.len().min(cap - buf.len());
-                            buf.extend_from_slice(&data[..take]);
-                            if take < data.len() {
-                                break;
+                // Same read window as the HTTP/1.1 path: hash the bytes actually
+                // read, never more than the cap.
+                let mut body = response.into_body();
+                let mut buf = Vec::new();
+                while buf.len() < cap {
+                    match body.frame().await {
+                        Some(Ok(frame)) => {
+                            if let Some(data) = frame.data_ref() {
+                                let take = data.len().min(cap - buf.len());
+                                buf.extend_from_slice(&data[..take]);
+                                if take < data.len() {
+                                    break;
+                                }
                             }
                         }
+                        _ => break,
                     }
-                    _ => break,
                 }
-            }
-            let hash = hash_bytes(&buf);
-            Ok(Fetched {
-                status,
-                headers: head,
-                body: buf,
-                body_hash: hash,
+                let hash = hash_bytes(&buf);
+                Ok(Fetched {
+                    status,
+                    headers: head,
+                    body: buf,
+                    body_hash: hash,
+                })
+            })
+            .await
+            .unwrap_or_else(|_| {
+                eprintln!(
+                    "crawl: request timed out after {}s: {url}",
+                    REQUEST_TIMEOUT.as_secs()
+                );
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("request timed out: {url}"),
+                ))
             })
         })
     })
