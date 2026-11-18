@@ -269,7 +269,9 @@ impl<'a> State<'a> {
             // bundle is full of env names.
             if !pattern.generic && client_build_prefix_re().is_match(chunk) {
                 severity = bump_secret_severity(&severity);
-                description.push_str(" (client-build prefix — value is public by construction)");
+                description.push_str(
+                    " — client-build prefix — value is public by construction (VITE_/NEXT_PUBLIC_/REACT_APP_/EXPO_PUBLIC_)",
+                );
             }
 
             self.hits.push(Hit {
@@ -328,6 +330,7 @@ impl<'a> State<'a> {
         for hit in &mut self.hits {
             if hit.type_name != "jwt"
                 || crate::verify::jwt_claim_string(&hit.value, "role") != "service_role"
+                || !crate::verify::jwt_claim_string(&hit.value, "iss").contains("supabase")
             {
                 continue;
             }
@@ -335,9 +338,9 @@ impl<'a> State<'a> {
             hit.type_name = "supabase_service_role_jwt";
             hit.severity = if decoded { "medium" } else { "critical" }.to_string();
             hit.description = if decoded {
-                "Supabase service_role JWT (bypasses row-level security) (base64-decoded)"
+                "Supabase service_role JWT (full database access — bypasses row-level security) (base64-decoded)"
             } else {
-                "Supabase service_role JWT (bypasses row-level security)"
+                "Supabase service_role JWT (full database access — bypasses row-level security)"
             }
             .to_string();
             hit.confidence =
@@ -536,7 +539,7 @@ mod tests {
         assert_eq!(upgraded.severity, "critical");
         assert_eq!(
             upgraded.description,
-            "Supabase service_role JWT (bypasses row-level security)"
+            "Supabase service_role JWT (full database access — bypasses row-level security)"
         );
         assert!(
             hits.iter().all(|hit| hit.type_name != "jwt"),

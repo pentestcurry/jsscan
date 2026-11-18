@@ -67,6 +67,8 @@ func TestVerifyAnthropicKeyStatuses(t *testing.T) {
 			_, _ = w.Write([]byte(`{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}`))
 		case "limited":
 			w.WriteHeader(http.StatusTooManyRequests)
+		case "missing":
+			w.WriteHeader(http.StatusNotFound)
 		case "badshape":
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"type":"error","error":{"type":"invalid_request_error"}}`))
@@ -80,6 +82,7 @@ func TestVerifyAnthropicKeyStatuses(t *testing.T) {
 	out := Verify(context.Background(), []Candidate{
 		{Type: "anthropic_api_key", Value: "good"},
 		{Type: "anthropic_api_key", Value: "dead"},
+		{Type: "anthropic_api_key", Value: "missing"},
 		{Type: "anthropic_api_key", Value: "limited"},
 		{Type: "anthropic_api_key", Value: "badshape"},
 	})
@@ -92,6 +95,9 @@ func TestVerifyAnthropicKeyStatuses(t *testing.T) {
 	}
 	if v := byVal["dead"]; v.Verified {
 		t.Errorf("authentication_error key verified: %+v", v)
+	}
+	if v := byVal["missing"]; v.Verified {
+		t.Errorf("404 anthropic key verified: %+v", v)
 	}
 	for _, v := range []string{"limited", "badshape"} {
 		if got := byVal[v]; got.Verified || !strings.Contains(got.Detail, "inconclusive") {
@@ -108,6 +114,8 @@ func TestVerifyGoogleOAuthToken(t *testing.T) {
 		switch r.URL.Query().Get("access_token") {
 		case "good":
 			_, _ = w.Write([]byte(`{"aud":"123","scope":"openid","email":"a@b.c","expires_in":"3000"}`))
+		case "bare":
+			_, _ = w.Write([]byte(`{"aud":"123"}`))
 		case "dead":
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"error":"invalid_token","error_description":"Invalid Value"}`))
@@ -122,6 +130,7 @@ func TestVerifyGoogleOAuthToken(t *testing.T) {
 
 	out := Verify(context.Background(), []Candidate{
 		{Type: "google_oauth_token", Value: "good"},
+		{Type: "google_oauth_token", Value: "bare"},
 		{Type: "google_oauth_token", Value: "dead"},
 		{Type: "google_oauth_token", Value: "oops"},
 	})
@@ -131,6 +140,9 @@ func TestVerifyGoogleOAuthToken(t *testing.T) {
 	}
 	if !byVal["good"].Verified {
 		t.Errorf("live oauth token did not verify: %+v", byVal["good"])
+	}
+	if v := byVal["bare"]; v.Verified || !strings.Contains(v.Detail, "inconclusive") {
+		t.Errorf("200 without account claims = %+v, want inconclusive", v)
 	}
 	if v := byVal["dead"]; v.Verified {
 		t.Errorf("invalid_token verified: %+v", v)
@@ -151,6 +163,8 @@ func TestVerifyCloudflareAPIToken(t *testing.T) {
 		switch r.Header.Get("Authorization") {
 		case "Bearer good":
 			_, _ = w.Write([]byte(`{"result":{"id":"t1","status":"active"},"success":true,"errors":[]}`))
+		case "Bearer disabled":
+			_, _ = w.Write([]byte(`{"result":{"id":"t1","status":"disabled"},"success":true,"errors":[]}`))
 		default:
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"success":false,"errors":[{"code":9109,"message":"Invalid access token"}],"messages":[],"result":null}`))
@@ -163,6 +177,7 @@ func TestVerifyCloudflareAPIToken(t *testing.T) {
 
 	out := Verify(context.Background(), []Candidate{
 		{Type: "cloudflare_api_token", Value: "good"},
+		{Type: "cloudflare_api_token", Value: "disabled"},
 		{Type: "cloudflare_api_token", Value: "dead"},
 	})
 	byVal := map[string]Verdict{}
@@ -171,6 +186,9 @@ func TestVerifyCloudflareAPIToken(t *testing.T) {
 	}
 	if !byVal["good"].Verified {
 		t.Errorf("active cloudflare token did not verify: %+v", byVal["good"])
+	}
+	if v := byVal["disabled"]; v.Verified || !strings.Contains(v.Detail, "inconclusive") {
+		t.Errorf("disabled cloudflare token = %+v, want inconclusive", v)
 	}
 	if v := byVal["dead"]; v.Verified {
 		t.Errorf("success:false token verified: %+v", v)
@@ -220,6 +238,10 @@ func TestVerifyDatadogAPIKey(t *testing.T) {
 			_, _ = w.Write([]byte(`{"valid":true}`))
 			return
 		}
+		if r.Header.Get("DD-API-KEY") == "bare" {
+			_, _ = w.Write([]byte(`{"account":123}`))
+			return
+		}
 		w.WriteHeader(http.StatusForbidden)
 	}))
 	defer srv.Close()
@@ -229,6 +251,7 @@ func TestVerifyDatadogAPIKey(t *testing.T) {
 
 	out := Verify(context.Background(), []Candidate{
 		{Type: "datadog_api_key", Value: "good"},
+		{Type: "datadog_api_key", Value: "bare"},
 		{Type: "datadog_api_key", Value: "dead"},
 	})
 	byVal := map[string]Verdict{}
@@ -237,6 +260,9 @@ func TestVerifyDatadogAPIKey(t *testing.T) {
 	}
 	if !byVal["good"].Verified {
 		t.Errorf("valid datadog api key did not verify: %+v", byVal["good"])
+	}
+	if v := byVal["bare"]; v.Verified || !strings.Contains(v.Detail, "inconclusive") {
+		t.Errorf("200 without valid marker = %+v, want inconclusive", v)
 	}
 	if v := byVal["dead"]; v.Verified {
 		t.Errorf("forbidden datadog key verified: %+v", v)

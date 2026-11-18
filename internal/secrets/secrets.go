@@ -578,11 +578,10 @@ var corePatterns = []pattern{
 		description: "Database connection URL",
 	},
 	{
-		// The provider's shape: the prefix, the kind (api03, admin01), 93
-		// characters and the AA suffix. The loose "sk-ant- plus anything" form
-		// matched minified substrings, and the AA suffix is what the provider
-		// issues.
-		regex:       regexp.MustCompile(`sk-ant-(?:api03|admin01)-[A-Za-z0-9_\-]{93}AA\b`),
+		// The provider's shape: the api03/admin01 kind prefix and a long
+		// key body. The kind prefix is already distinctive; the earlier
+		// {93}AA form was stricter than the provider's documented range.
+		regex:       regexp.MustCompile(`sk-ant-(?:api03|admin01)-[A-Za-z0-9_\-]{80,120}\b`),
 		typeName:    "anthropic_api_key",
 		severity:    "critical",
 		description: "Anthropic API key",
@@ -1770,7 +1769,7 @@ func extractSecrets(body []byte, sourceURL string, typedOnly bool) []Secret {
 				// Vite bundle is full of env names.
 				if !p.generic && clientBuildPrefixRe.MatchString(chunk) {
 					severity = bumpSecretSeverity(severity)
-					description += " (client-build prefix — value is public by construction)"
+					description += " — client-build prefix — value is public by construction (VITE_/NEXT_PUBLIC_/REACT_APP_/EXPO_PUBLIC_)"
 				}
 
 				found := Secret{
@@ -1855,11 +1854,12 @@ func extractSecrets(body []byte, sourceURL string, typedOnly bool) []Secret {
 	// cap still applies: a key unwrapped from base64 stays medium.
 	for i := range secrets {
 		f := &secrets[i]
-		if f.Type != "jwt" || jwtClaimString(f.Value, "role") != "service_role" {
+		if f.Type != "jwt" || jwtClaimString(f.Value, "role") != "service_role" ||
+			!strings.Contains(jwtClaimString(f.Value, "iss"), "supabase") {
 			continue
 		}
 		severity := "critical"
-		description := "Supabase service_role JWT (bypasses row-level security)"
+		description := "Supabase service_role JWT (full database access — bypasses row-level security)"
 		if strings.Contains(f.Description, "(base64-decoded)") {
 			severity = "medium"
 			description += " (base64-decoded)"

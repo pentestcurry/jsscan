@@ -90,6 +90,15 @@ type Check struct {
 	// research has not pinned yet: a non-success status stays inconclusive
 	// rather than claiming "rejected" from an unverified shape.
 	FailureBodyUnpinned bool
+	// FailureStatuses lists statuses that are credential verdicts regardless
+	// of body (Anthropic answers 401 and 404 for a bad key; its 400 and 429
+	// are ambiguous and stay inconclusive).
+	FailureStatuses []int
+	// SuccessBodyAny, when set, requires a success status AND a body containing
+	// at least one marker — Google tokeninfo's account claims, Datadog's
+	// "valid", Cloudflare's "status":"active". A bare 200 without the marker
+	// is inconclusive, not live.
+	SuccessBodyAny []string
 	// DocURL is the provider's own reference for the check, where one is pinned.
 	DocURL string
 	// RequireContext names the context keys the check cannot run without. A
@@ -159,9 +168,18 @@ var verifierChecks = []Check{
 		Headers: map[string]string{"Notion-Version": "2022-06-28"},
 	},
 	{
-		Types:      []string{"datadog_access_token", "datadog_api_key"},
+		Types:      []string{"datadog_access_token"},
 		URLFunc:    func() string { return datadogValidateURL },
 		AuthHeader: "DD-API-KEY",
+	},
+	{
+		// The API key shares the validate endpoint but its contract is
+		// stricter: 200 must carry "valid":true, anything else is inconclusive.
+		Types:          []string{"datadog_api_key"},
+		URLFunc:        func() string { return datadogValidateURL },
+		AuthHeader:     "DD-API-KEY",
+		SuccessBodyAny: []string{`"valid"`},
+		DocURL:         "https://docs.datadoghq.com/api/latest/authentication/",
 	},
 	{
 		Types:      []string{"supabase_project_key"},
@@ -209,11 +227,12 @@ var verifierChecks = []Check{
 		URLFunc:    func() string { return anthropicModelsURL },
 		AuthHeader: "x-api-key",
 		Headers:    map[string]string{"anthropic-version": "2023-06-01"},
-		// Anthropic checks auth before request shape, so a bad key answers
-		// authentication_error; a 400/429 without that marker is inconclusive,
-		// not a dead-credential claim.
-		FailureBody: "authentication_error",
-		DocURL:      "https://docs.anthropic.com/en/api/errors",
+		// Anthropic checks auth before request shape: 401 and 404 are credential
+		// verdicts, while 400 and 429 stay inconclusive. The authentication_error
+		// body remains the pinned failure marker for any other status.
+		FailureBody:    "authentication_error",
+		FailureStatuses: []int{http.StatusUnauthorized, http.StatusNotFound},
+		DocURL:         "https://docs.anthropic.com/en/api/errors",
 	},
 	{
 		Types:      []string{"notion_integration_secret"},
@@ -435,7 +454,10 @@ var verifierChecks = []Check{
 		Types:       []string{"google_oauth_token"},
 		URLFunc:     func() string { return googleTokeninfoURL },
 		QueryParam:  "access_token",
-		FailureBody: "invalid_token",
+		// A live token returns the account claims; a bare 200 without them is
+		// inconclusive rather than live.
+		SuccessBodyAny: []string{`"email"`, `"user_id"`},
+		FailureBody:    "invalid_token",
 		DocURL:      "https://developers.google.com/identity/protocols/oauth2/web-server",
 	},
 	{
@@ -444,7 +466,10 @@ var verifierChecks = []Check{
 		Types:      []string{"cloudflare_api_token"},
 		URLFunc:    func() string { return cloudflareVerifyURL },
 		AuthHeader: "Authorization", AuthPrefix: "Bearer ",
-		FailureBody: `"success":false`,
+		// Only an active token is live; a disabled or expired one answers 200
+		// with a different status and stays inconclusive.
+		SuccessBodyAny: []string{`"status":"active"`, `"status": "active"`},
+		FailureBody:    `"success":false`,
 		DocURL:      "https://developers.cloudflare.com/api/resources/user/subresources/tokens/methods/verify/",
 	},
 	{
@@ -591,12 +616,20 @@ func runCheck(ctx context.Context, client *http.Client, chk Check, value string,
 	}
 	for _, s := range success {
 		if code == s {
+			if len(chk.SuccessBodyAny) > 0 && !bodyContainsAny(body, chk.SuccessBodyAny) {
+				return false, "inconclusive (success body missing marker)"
+			}
 			return true, probeNote(code)
 		}
 	}
 	if chk.RestrictedBody != "" && (code == http.StatusUnauthorized || code == http.StatusForbidden) &&
 		strings.Contains(string(body), chk.RestrictedBody) {
 		return true, "live but scope-restricted"
+	}
+	for _, s := range chk.FailureStatuses {
+		if code == s {
+			return false, probeNote(code)
+		}
 	}
 	if chk.FailureBodyUnpinned {
 		return false, "inconclusive (failure body unpinned)"

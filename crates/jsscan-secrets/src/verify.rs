@@ -373,6 +373,13 @@ pub struct Check {
     pub failure_body_empty: bool,
     /// The provider has a failure body the research has not pinned.
     pub failure_body_unpinned: bool,
+    /// Statuses that are credential verdicts regardless of body (Anthropic:
+    /// 401 and 404; its 400 and 429 stay inconclusive).
+    pub failure_statuses: &'static [u16],
+    /// A success status must also carry a body containing at least one marker —
+    /// tokeninfo's account claims, Datadog's `"valid"`, Cloudflare's
+    /// `"status":"active"`. A bare 200 without it is inconclusive.
+    pub success_body_any: &'static [&'static str],
     pub doc_url: &'static str,
     pub require_context: &'static [&'static str],
     pub context_headers: &'static [(&'static str, &'static str)],
@@ -396,6 +403,8 @@ impl Check {
             failure_body: "",
             failure_body_empty: false,
             failure_body_unpinned: false,
+            failure_statuses: &[],
+            success_body_any: &[],
             doc_url: "",
             require_context: &[],
             context_headers: &[],
@@ -468,6 +477,16 @@ impl Check {
 
     pub const fn failure_unpinned(mut self) -> Self {
         self.failure_body_unpinned = true;
+        self
+    }
+
+    pub const fn failure_statuses(mut self, statuses: &'static [u16]) -> Self {
+        self.failure_statuses = statuses;
+        self
+    }
+
+    pub const fn success_body_any(mut self, markers: &'static [&'static str]) -> Self {
+        self.success_body_any = markers;
         self
     }
 
@@ -592,10 +611,16 @@ pub fn table() -> &'static [Check] {
                 .bearer("Authorization")
                 .static_headers(&[("Notion-Version", "2022-06-28")]),
             Check::new(
-                &["datadog_access_token", "datadog_api_key"],
+                &["datadog_access_token"],
                 Endpoint::Fixed(DATADOG_VALIDATE_URL),
             )
             .header("DD-API-KEY"),
+            // The API key shares the validate endpoint but its contract is
+            // stricter: 200 must carry "valid", anything else is inconclusive.
+            Check::new(&["datadog_api_key"], Endpoint::Fixed(DATADOG_VALIDATE_URL))
+                .header("DD-API-KEY")
+                .success_body_any(&["\"valid\""])
+                .doc("https://docs.datadoghq.com/api/latest/authentication/"),
             Check::new(
                 &["supabase_project_key"],
                 Endpoint::Fixed(SUPABASE_PROJECTS_URL),
@@ -624,7 +649,11 @@ pub fn table() -> &'static [Check] {
             )
             .header("x-api-key")
             .static_headers(&[("anthropic-version", "2023-06-01")])
+            // Anthropic checks auth before request shape: 401 and 404 are
+            // credential verdicts, while 400 and 429 stay inconclusive. The
+            // authentication_error body remains the pinned failure marker.
             .failure("authentication_error")
+            .failure_statuses(&[401, 404])
             .doc("https://docs.anthropic.com/en/api/getting-started"),
             Check::new(
                 &["notion_integration_secret"],
@@ -775,8 +804,10 @@ pub fn table() -> &'static [Check] {
                 Endpoint::Fixed(GOOGLE_TOKENINFO_URL),
             )
             .query("access_token")
-            // A live token returns 200 with the account claims; invalid_token
-            // is the documented invalid-credential body.
+            // A live token returns the account claims; a bare 200 without them
+            // is inconclusive rather than live. invalid_token is the documented
+            // invalid-credential body.
+            .success_body_any(&["\"email\"", "\"user_id\""])
             .failure("invalid_token")
             .doc("https://developers.google.com/identity/protocols/oauth2/web-server"),
             Check::new(
@@ -784,8 +815,11 @@ pub fn table() -> &'static [Check] {
                 Endpoint::Fixed(CLOUDFLARE_VERIFY_URL),
             )
             .bearer("Authorization")
-            // Cloudflare wraps every answer in a success envelope; an invalid
-            // token answers 401 with success:false, so that marker is decisive.
+            // Only an active token is live; a disabled or expired one answers
+            // 200 with a different status and stays inconclusive. Cloudflare
+            // wraps every answer in a success envelope; an invalid token
+            // answers 401 with success:false, so that marker is decisive.
+            .success_body_any(&["\"status\":\"active\"", "\"status\": \"active\""])
             .failure(r#""success":false"#)
             .doc(
                 "https://developers.cloudflare.com/api/operations/user-api-tokens-verify-api-token",
@@ -1248,6 +1282,17 @@ pub fn run_check(
         check.success
     };
     if success.contains(&response.status) {
+        if !check.success_body_any.is_empty()
+            && !check
+                .success_body_any
+                .iter()
+                .any(|marker| body.contains(marker))
+        {
+            return (
+                false,
+                "inconclusive (success body missing marker)".to_string(),
+            );
+        }
         return (true, probe_note(response.status));
     }
     if !check.restricted_body.is_empty()
@@ -1255,6 +1300,9 @@ pub fn run_check(
         && body.contains(check.restricted_body)
     {
         return (true, "live but scope-restricted".to_string());
+    }
+    if check.failure_statuses.contains(&response.status) {
+        return (false, probe_note(response.status));
     }
     if check.failure_body_unpinned {
         return (false, "inconclusive (failure body unpinned)".to_string());

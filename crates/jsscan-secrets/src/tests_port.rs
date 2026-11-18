@@ -1335,8 +1335,10 @@ fn test_supabase_service_role_is_retagged() {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
     let sig = "Qw3rTy9Pz2Lm5Nv8Bx4Kd";
     let mk = |role: &str| {
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(format!(r#"{{"role":"{role}","ref":"abcdefghijklmnopqrst"}}"#).as_bytes());
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            format!(r#"{{"role":"{role}","iss":"https://abcdefghijkl.supabase.co/auth/v1","ref":"abcdefghijklmnopqrst"}}"#)
+                .as_bytes(),
+        );
         format!("{hdr}.{payload}.{sig}")
     };
 
@@ -4859,6 +4861,7 @@ mod verify_wave10_port {
                     r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#,
                 ),
                 "limited" => ok(429),
+                "missing" => ok(404),
                 _ => body(
                     400,
                     r#"{"type":"error","error":{"type":"invalid_request_error"}}"#,
@@ -4869,6 +4872,7 @@ mod verify_wave10_port {
             &[
                 cand("anthropic_api_key", "good"),
                 cand("anthropic_api_key", "dead"),
+                cand("anthropic_api_key", "missing"),
                 cand("anthropic_api_key", "limited"),
                 cand("anthropic_api_key", "badshape"),
             ],
@@ -4876,6 +4880,7 @@ mod verify_wave10_port {
         );
         assert!(out["good"].verified, "{:?}", out["good"]);
         assert!(!out["dead"].verified);
+        assert!(!out["missing"].verified);
         for value in ["limited", "badshape"] {
             let verdict = &out[value];
             assert!(!verdict.verified, "{verdict:?}");
@@ -4902,6 +4907,7 @@ mod verify_wave10_port {
                     200,
                     r#"{"aud":"123","scope":"openid","email":"a@b.c","expires_in":"3000"}"#,
                 ),
+                "bare" => body(200, r#"{"aud":"123"}"#),
                 "dead" => body(
                     400,
                     r#"{"error":"invalid_token","error_description":"Invalid Value"}"#,
@@ -4912,12 +4918,16 @@ mod verify_wave10_port {
         let out = verdict_map(
             &[
                 cand("google_oauth_token", "good"),
+                cand("google_oauth_token", "bare"),
                 cand("google_oauth_token", "dead"),
                 cand("google_oauth_token", "oops"),
             ],
             &mut fake,
         );
         assert!(out["good"].verified, "{:?}", out["good"]);
+        let bare = &out["bare"];
+        assert!(!bare.verified);
+        assert!(bare.detail.contains("inconclusive"), "{bare:?}");
         assert!(!out["dead"].verified);
         let oops = &out["oops"];
         assert!(!oops.verified);
@@ -4937,6 +4947,10 @@ mod verify_wave10_port {
                     200,
                     r#"{"result":{"id":"t1","status":"active"},"success":true,"errors":[]}"#,
                 ),
+                "Bearer disabled" => body(
+                    200,
+                    r#"{"result":{"id":"t1","status":"disabled"},"success":true,"errors":[]}"#,
+                ),
                 _ => body(
                     400,
                     r#"{"success":false,"errors":[{"code":9109,"message":"Invalid access token"}],"messages":[],"result":null}"#,
@@ -4946,11 +4960,15 @@ mod verify_wave10_port {
         let out = verdict_map(
             &[
                 cand("cloudflare_api_token", "good"),
+                cand("cloudflare_api_token", "disabled"),
                 cand("cloudflare_api_token", "dead"),
             ],
             &mut fake,
         );
         assert!(out["good"].verified, "{:?}", out["good"]);
+        let disabled = &out["disabled"];
+        assert!(!disabled.verified);
+        assert!(disabled.detail.contains("inconclusive"), "{disabled:?}");
         assert!(!out["dead"].verified);
     }
 
@@ -4980,6 +4998,8 @@ mod verify_wave10_port {
             assert!(request.url.contains("/api/v1/validate"), "{}", request.url);
             if header(request, "dd-api-key") == "good" {
                 body(200, r#"{"valid":true}"#)
+            } else if header(request, "dd-api-key") == "bare" {
+                body(200, r#"{"account":123}"#)
             } else {
                 ok(403)
             }
@@ -4987,11 +5007,15 @@ mod verify_wave10_port {
         let out = verdict_map(
             &[
                 cand("datadog_api_key", "good"),
+                cand("datadog_api_key", "bare"),
                 cand("datadog_api_key", "dead"),
             ],
             &mut fake,
         );
         assert!(out["good"].verified, "{:?}", out["good"]);
+        let bare = &out["bare"];
+        assert!(!bare.verified);
+        assert!(bare.detail.contains("inconclusive"), "{bare:?}");
         assert!(!out["dead"].verified);
     }
 

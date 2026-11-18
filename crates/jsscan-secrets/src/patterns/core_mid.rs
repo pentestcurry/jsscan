@@ -97,10 +97,10 @@ pub fn core_mid_patterns() -> &'static [Pattern] {
                 "high",
                 "Database connection URL",
             ),
-            // The AA suffix is what the provider issues; the loose form matched
-            // minified substrings.
+            // The api03/admin01 kind prefix is already distinctive; the earlier
+            // {93}AA form was stricter than the provider's documented range.
             plain(
-                r"sk-ant-(?:api03|admin01)-[A-Za-z0-9_\-]{93}AA\b",
+                r"sk-ant-(?:api03|admin01)-[A-Za-z0-9_\-]{80,120}\b",
                 "anthropic_api_key",
                 "critical",
                 "Anthropic API key",

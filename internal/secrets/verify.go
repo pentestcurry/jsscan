@@ -1,6 +1,7 @@
 package secrets
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -725,6 +726,17 @@ func jsonHasOKTrue(body []byte) bool {
 	}
 	ok, _ := m["ok"].(bool)
 	return ok
+}
+
+// bodyContainsAny reports whether the response body carries at least one of the
+// markers — the success-body half of checks like tokeninfo's account claims.
+func bodyContainsAny(body []byte, markers []string) bool {
+	for _, marker := range markers {
+		if bytes.Contains(body, []byte(marker)) {
+			return true
+		}
+	}
+	return false
 }
 
 func jsonPath(body []byte, field string) string {

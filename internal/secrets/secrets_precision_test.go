@@ -262,7 +262,7 @@ func TestSupabaseServiceRoleIsRetagged(t *testing.T) {
 	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
 	sig := "Qw3rTy9Pz2Lm5Nv8Bx4Kd"
 	mk := func(role string) string {
-		payload := base64.RawURLEncoding.EncodeToString([]byte(`{"role":"` + role + `","ref":"abcdefghijklmnopqrst"}`))
+		payload := base64.RawURLEncoding.EncodeToString([]byte(`{"role":"` + role + `","iss":"https://abcdefghij.supabase.co/auth/v1","ref":"abcdefghijklmnopqrst"}`))
 		return hdr + "." + payload + "." + sig
 	}
 
