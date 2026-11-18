@@ -55,6 +55,9 @@ pub struct Outcome {
     pub capped: bool,
     /// True when the byte budget refused a claim.
     pub exhausted: bool,
+    /// True when the stall gate ended the run: `stall_pages` consecutive visits
+    /// produced no new findings.
+    pub stalled: bool,
     /// Fetch failures, `(url, message)`. Kept because "no visits" and "every fetch
     /// failed" look identical in the counts and mean opposite things.
     pub errors: Vec<(String, String)>,
@@ -216,6 +219,29 @@ fn worker<F, L>(
     }
 }
 
+/// Fold one completed visit into the stall counter and stop the run when the
+/// gate trips. `produced` is the consumer's "new findings" answer.
+fn note_visit(
+    empty_pages: &mut u32,
+    stall_pages: u32,
+    stop: &AtomicBool,
+    outcome: &mut Outcome,
+    produced: bool,
+) {
+    if stall_pages == 0 {
+        return;
+    }
+    if produced {
+        *empty_pages = 0;
+        return;
+    }
+    *empty_pages += 1;
+    if *empty_pages >= stall_pages {
+        outcome.stalled = true;
+        stop.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Run the loop until the frontier empties, the cap is hit, the budget is spent, or
 /// `stop` is set.
 ///
@@ -223,6 +249,10 @@ fn worker<F, L>(
 /// performs one request; `links` returns the children a body names, as
 /// `(url, priority, depth)`. Both are injected so the loop can be tested with canned
 /// answers. `fetch` and `links` must be shareable: every worker calls them.
+///
+/// `on_body` answers `true` when the visit produced at least one new secret,
+/// route or parameter; with `stall_pages` > 0 the run stops after that many
+/// consecutive `false` answers.
 #[allow(clippy::too_many_arguments)]
 pub fn run_with<F, L, B>(
     frontier: &mut Frontier,
@@ -230,6 +260,7 @@ pub fn run_with<F, L, B>(
     requests: &Cap,
     stop: &AtomicBool,
     workers: usize,
+    stall_pages: u32,
     fetch: F,
     links: L,
     mut on_body: B,
@@ -237,7 +268,7 @@ pub fn run_with<F, L, B>(
 where
     F: Fn(&str) -> io::Result<Fetched> + Sync,
     L: Fn(&str, &Fetched) -> Vec<(String, u32, u32)> + Sync,
-    B: FnMut(&str, &Fetched),
+    B: FnMut(&str, &Fetched) -> bool,
 {
     let worker_count = if workers == 0 {
         DEFAULT_WORKERS
@@ -258,6 +289,7 @@ where
     let (tx, rx) = mpsc::channel::<Message>();
 
     let mut outcome = Outcome::default();
+    let mut empty_pages: u32 = 0;
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
             let report = tx.clone();
@@ -298,10 +330,19 @@ where
                         body_len: fetched.body.len(),
                         body_hash: fetched.body_hash.clone(),
                     });
-                    on_body(&url, &fetched);
+                    note_visit(
+                        &mut empty_pages,
+                        stall_pages,
+                        stop,
+                        &mut outcome,
+                        on_body(&url, &fetched),
+                    );
                 }
                 Message::Failed { url, error } => {
                     outcome.errors.push((url, error));
+                    // A failed fetch taught the crawl nothing: it counts as an
+                    // empty page, the same as Go's early return in `process`.
+                    note_visit(&mut empty_pages, stall_pages, stop, &mut outcome, false);
                 }
             }
         }
@@ -348,9 +389,10 @@ where
         requests,
         stop,
         workers,
+        0,
         fetch,
         links,
-        |_, _| {},
+        |_, _| true,
     )
 }
 
@@ -358,6 +400,7 @@ where
 mod tests {
     use super::*;
     use crate::http1::Head;
+    use std::sync::atomic::AtomicUsize;
 
     fn item(url: &str) -> FrontierItem {
         FrontierItem {
@@ -518,5 +561,100 @@ mod tests {
             .collect();
         assert!(captured.contains(&"https://a.test/1/child"), "{captured:?}");
         assert!(captured.contains(&"https://a.test/2/child"), "{captured:?}");
+    }
+
+    #[test]
+    fn the_stall_gate_stops_after_consecutive_empty_visits() {
+        let urls: Vec<String> = (1..=10).map(|n| format!("https://a.test/{n}")).collect();
+        let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let mut frontier = frontier(&refs);
+        let stop = AtomicBool::new(false);
+        // Fetches past the third wait for the gate: without this the single
+        // worker can outrun the consumer thread and queue every URL before the
+        // stop flag lands, making the visit count a race.
+        let fetches = AtomicUsize::new(0);
+        let outcome = run_with(
+            &mut frontier,
+            &BodyBudget::new(),
+            &Cap::new(100),
+            &stop,
+            1,
+            3,
+            |_url| {
+                if fetches.fetch_add(1, Ordering::Relaxed) >= 3 {
+                    while !stop.load(Ordering::Relaxed) {
+                        std::thread::yield_now();
+                    }
+                }
+                Ok(response("body"))
+            },
+            |_, _| Vec::new(),
+            |_, _| false,
+        );
+        assert!(outcome.stalled, "three empty visits must trip the gate");
+        assert!(outcome.stopped);
+        // The fourth fetch may or may not have been in flight when the gate
+        // tripped — the same window Go's worker pool leaves open — so the
+        // visit count is three or four, and whatever was not visited is the
+        // resume set.
+        assert!(
+            (3..=4).contains(&outcome.visits.len()),
+            "visits: {:?}",
+            outcome.visits.len()
+        );
+        assert_eq!(
+            outcome.visits.len() + outcome.captured.len(),
+            10,
+            "every URL is either visited or captured for resume"
+        );
+    }
+
+    #[test]
+    fn the_stall_gate_counts_consecutive_only() {
+        let urls: Vec<String> = (1..=10).map(|n| format!("https://a.test/{n}")).collect();
+        let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let mut frontier = frontier(&refs);
+        let stop = AtomicBool::new(false);
+        // Alternate empty/non-empty: the empty streak never reaches three even
+        // though five of the ten visits produced nothing.
+        let mut produced = false;
+        let outcome = run_with(
+            &mut frontier,
+            &BodyBudget::new(),
+            &Cap::new(100),
+            &stop,
+            1,
+            3,
+            |_url| Ok(response("body")),
+            |_, _| Vec::new(),
+            move |_, _| {
+                let answer = produced;
+                produced = !produced;
+                answer
+            },
+        );
+        assert!(!outcome.stalled, "alternating visits never stall");
+        assert_eq!(outcome.visits.len(), 10, "the whole frontier is visited");
+    }
+
+    #[test]
+    fn a_zero_stall_pages_disables_the_gate() {
+        let urls: Vec<String> = (1..=10).map(|n| format!("https://a.test/{n}")).collect();
+        let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let mut frontier = frontier(&refs);
+        let stop = AtomicBool::new(false);
+        let outcome = run_with(
+            &mut frontier,
+            &BodyBudget::new(),
+            &Cap::new(100),
+            &stop,
+            1,
+            0,
+            |_url| Ok(response("body")),
+            |_, _| Vec::new(),
+            |_, _| false,
+        );
+        assert!(!outcome.stalled);
+        assert_eq!(outcome.visits.len(), 10);
     }
 }

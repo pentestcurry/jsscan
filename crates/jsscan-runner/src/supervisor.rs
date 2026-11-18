@@ -295,6 +295,7 @@ mod tests {
                 second_headers: Vec::new(),
                 archived_bundles: false,
                 workers: 0,
+                stall_pages: 0,
             },
             seeds: vec!["https://a.test/".to_string()],
         }));

@@ -102,6 +102,10 @@ type Options struct {
 	// default — replaying requests at a target under two identities is an explicit,
 	// per-crawl decision, never automatic recon.
 	AuthDiff bool `json:"auth_diff,omitempty"`
+	// StallPages stops the crawl after this many consecutive pages that added no
+	// new secrets, routes or parameters — the automatic stop for a site whose
+	// URL space never empties. 0 disables the gate.
+	StallPages int `json:"stall_pages,omitempty"`
 	// VerifySecrets runs the opt-in active verification pass after the crawl: high-signal
 	// detector candidates (GitHub/Slack/Stripe/Google keys) get safe, read-only live checks
 	// from a bounded pool, and confirmed-live values are promoted to critical + verified.
@@ -252,6 +256,11 @@ type SecretRow struct {
 	// VerifyDetail is the verdict's reason, in words: the provider's status or
 	// condition. It never contains the credential itself.
 	VerifyDetail string `json:"verify_detail,omitempty"`
+	// DomainCount is how many distinct scans hold this exact value — the
+	// cross-domain repeat signal for the unnamed entropy family. It is ranking
+	// metadata only: the stored value is never touched, and typed detectors
+	// keep 0.
+	DomainCount int `json:"domain_count,omitempty"`
 }
 
 // SecretEnrichment carries a triage backfill for one stored secret row

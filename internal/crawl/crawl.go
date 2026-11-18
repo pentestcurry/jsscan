@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -245,6 +246,12 @@ type Options struct {
 	// Off by default — replaying requests at a target under two identities is a
 	// decision, never a default.
 	AuthDiff bool
+	// StallPages stops the crawl after this many consecutive fetched pages that
+	// produced no new secrets, routes or parameters. A site with an unbounded
+	// URL space (pagination, session tokens in URLs) never empties its frontier;
+	// this is the automatic stop for a run that has stopped finding anything.
+	// 0 disables the gate.
+	StallPages int
 }
 
 // FrontierItem is one discovered-but-not-yet-fetched URL. A stopped run
@@ -419,6 +426,11 @@ func Crawl(ctx context.Context, seeds []SeedHost, opts Options) (*Result, error)
 		defer cancel()
 	}
 
+	// The stall gate cancels through its own func so a max-duration timeout and
+	// a stall stop are independent ways to end the same context.
+	ctx, stallCancel := context.WithCancel(ctx)
+	defer stallCancel()
+
 	// bodyShapes remembers the body extraction recorded for an endpoint, keyed by
 	// METHOD + path. The auth-diff replay reads it after the crawl loop, so a replay
 	// sends a body the server will accept instead of "{}" — an empty object gets a 400
@@ -518,6 +530,15 @@ func Crawl(ctx context.Context, seeds []SeedHost, opts Options) (*Result, error)
 		configHits     atomic.Int64
 		reTraversed    atomic.Int64
 		rescanned      atomic.Int64
+		// Stall gate state: pages completed since the last page that produced a
+		// new secret, route or parameter. stallSeen dedupes findings crawl-wide
+		// (the same bundle re-analysed is not a new finding); stallCounts tallies
+		// the new items each page URL emitted, keyed by the sourceURL the
+		// callbacks carry, which is the job's own URL.
+		emptyPages  atomic.Int64
+		stallSeen   sync.Map
+		stallCounts sync.Map
+		stallOnce   sync.Once
 		// rootBodyHashes tracks the body hash of each host's root page (/) so that
 		// config-probe hits that return the same body (catch-all SPA / soft-404) are
 		// suppressed rather than recorded as real findings.
@@ -739,7 +760,7 @@ func Crawl(ctx context.Context, seeds []SeedHost, opts Options) (*Result, error)
 	// (res.URLs), and OnRoutes is only the live notification. A consumer that
 	// wanted no route rows would still want the URLs table, and the audit test
 	// relies on this separation.
-	scanJS := func(sourceURL string, js []byte) {
+	scanJS := func(sourceURL string, js []byte, depth int) {
 		// A one-hop binding is a fact the module states: what it exports and
 		// what it imports. It is read here, where every module (including the
 		// unminified originals a source map carries) passes through.
@@ -780,6 +801,27 @@ func Crawl(ctx context.Context, seeds []SeedHost, opts Options) (*Result, error)
 		}
 		if opts.OnFindings != nil && len(analysis.Findings) > 0 {
 			opts.OnFindings(sourceURL, analysis.Findings)
+		}
+
+		// Scripts the browser loads outside the document — a service worker,
+		// importScripts(), a Worker — are fetched and analysed like any other
+		// script: the fetch handler and the libraries are where an app's own
+		// API calls hide. The same host and robots rules as <script src>
+		// discovery apply; enqueue's scope guard and dedupe do the rest.
+		for _, w := range workerScriptURLs(js) {
+			abs := resolveURL(sourceURL, w)
+			if abs == "" {
+				continue
+			}
+			u, err := url.Parse(abs)
+			if err != nil {
+				continue
+			}
+			host := strings.ToLower(u.Hostname())
+			if !sameHost(sourceURL, abs) || !allowedByRobots(host, abs, hosts) {
+				continue
+			}
+			enqueue(abs, "worker-script", host, u.Scheme, depth+1)
 		}
 	}
 
@@ -1165,7 +1207,7 @@ func Crawl(ctx context.Context, seeds []SeedHost, opts Options) (*Result, error)
 		switch rec.Kind {
 		case "js":
 			if !unchanged && !isSourceMap {
-				scanJS(it.url, []byte(body))
+				scanJS(it.url, []byte(body), it.depth)
 			}
 			// GraphQL endpoint detection and introspection (Intermediate and Max modes)
 			if !unchanged && (opts.Mode == ModeIntermediate || opts.Mode == ModeMax) && opts.OnParams != nil {
@@ -1230,7 +1272,7 @@ func Crawl(ctx context.Context, seeds []SeedHost, opts Options) (*Result, error)
 			// Inline <script> blocks frequently hold API keys and runtime config.
 			if !unchanged {
 				for _, js := range extractInlineScripts(body) {
-					scanJS(it.url, []byte(js))
+					scanJS(it.url, []byte(js), it.depth)
 				}
 			}
 			// SSR hydration payloads (__NEXT_DATA__ / __NUXT__) carry the client's
@@ -1268,7 +1310,7 @@ func Crawl(ctx context.Context, seeds []SeedHost, opts Options) (*Result, error)
 			// like a JS file instead of scanning it as opaque text; a non-JS route
 			// body keeps the text scan below.
 			if !unchanged && (isJSURL(it.url) || strings.Contains(strings.ToLower(ct), "javascript")) {
-				scanJS(it.url, []byte(body))
+				scanJS(it.url, []byte(body), it.depth)
 			} else if !unchanged && (isTextContent(ct) || looksLikeText(body)) && opts.OnSecrets != nil {
 				if found := secrets.ExtractSecrets([]byte(body), it.url); len(found) > 0 {
 					opts.OnSecrets(it.url, found)
@@ -1334,7 +1376,7 @@ func Crawl(ctx context.Context, seeds []SeedHost, opts Options) (*Result, error)
 						if i < len(payload.Sources) {
 							name = payload.Sources[i]
 						}
-						scanJS(originalSourceURL(it.url, name), []byte(content))
+						scanJS(originalSourceURL(it.url, name), []byte(content), it.depth)
 					}
 				}
 			}
@@ -1475,7 +1517,7 @@ func Crawl(ctx context.Context, seeds []SeedHost, opts Options) (*Result, error)
 				continue
 			}
 			analyzed++
-			scanJS(target, []byte(body))
+			scanJS(target, []byte(body), 0)
 		}
 		res.Counts["external_script"] = analyzed
 		if analyzed > 0 || failed > 0 || stopped != "" {
@@ -1490,6 +1532,43 @@ func Crawl(ctx context.Context, seeds []SeedHost, opts Options) (*Result, error)
 		}
 	}
 
+	if opts.StallPages > 0 {
+		noteFinding := func(kind, key, sourceURL string) {
+			if _, dup := stallSeen.LoadOrStore(kind+"\x00"+key, struct{}{}); dup {
+				return
+			}
+			v, _ := stallCounts.LoadOrStore(sourceURL, &atomic.Int64{})
+			v.(*atomic.Int64).Add(1)
+		}
+		if opts.OnSecrets != nil {
+			orig := opts.OnSecrets
+			opts.OnSecrets = func(sourceURL string, found []secrets.Secret) {
+				for _, sec := range found {
+					noteFinding("s", sec.Type+"\x00"+sec.Value, sourceURL)
+				}
+				orig(sourceURL, found)
+			}
+		}
+		if opts.OnRoutes != nil {
+			orig := opts.OnRoutes
+			opts.OnRoutes = func(sourceURL string, routes []URLRecord) {
+				for _, route := range routes {
+					noteFinding("r", NormalizeURL(route.URL), sourceURL)
+				}
+				orig(sourceURL, routes)
+			}
+		}
+		if opts.OnParams != nil {
+			orig := opts.OnParams
+			opts.OnParams = func(sourceURL string, params []ParamRecord) {
+				for _, param := range params {
+					noteFinding("p", param.Name+"\x00"+param.Type+"\x00"+param.Endpoint, sourceURL)
+				}
+				orig(sourceURL, params)
+			}
+		}
+	}
+
 	var wg sync.WaitGroup
 	for i := 0; i < opts.Concurrency; i++ {
 		wg.Add(1)
@@ -1497,6 +1576,30 @@ func Crawl(ctx context.Context, seeds []SeedHost, opts Options) (*Result, error)
 			defer wg.Done()
 			for it := range jobs {
 				process(it)
+				if opts.StallPages <= 0 {
+					continue
+				}
+				var n int64
+				if v, ok := stallCounts.LoadAndDelete(it.url); ok {
+					n = v.(*atomic.Int64).Load()
+				}
+				if n > 0 {
+					emptyPages.Store(0)
+					continue
+				}
+				// Config probes are bounded guesses, not pages: an empty probe
+				// says nothing about whether the crawl is still finding things,
+				// and ~50 of them in a row would trip the gate instantly. A probe
+				// that did produce findings still resets the streak above.
+				if isProbeSource(it.source) {
+					continue
+				}
+				if c := emptyPages.Add(1); c >= int64(opts.StallPages) {
+					stallOnce.Do(func() {
+						stallCancel()
+						log.Printf("crawl: stopped after %d consecutive pages with no new findings (stall_pages=%d)", c, opts.StallPages)
+					})
+				}
 			}
 		}()
 	}

@@ -171,3 +171,19 @@ func TestPlausibleRouteUnit(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractJSRoutesKeepsFetchMethod(t *testing.T) {
+	// jsluice reads fetch's init object: the verb is part of the route record,
+	// and the auth-diff replay sends it instead of defaulting to GET.
+	got := extractJSRoutes(newJSFile([]byte(`fetch("/api/users", {method: "DELETE"}); fetch("/api/ping");`)), "https://app.example.com/main.js", testScope(), false)
+	methods := map[string]string{}
+	for _, r := range got {
+		methods[r.URL] = r.Method
+	}
+	if methods["/api/users"] != "DELETE" {
+		t.Errorf("/api/users method = %q, want DELETE (all: %v)", methods["/api/users"], methods)
+	}
+	if methods["/api/ping"] != "GET" {
+		t.Errorf("/api/ping method = %q, want GET", methods["/api/ping"])
+	}
+}

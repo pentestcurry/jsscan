@@ -56,6 +56,9 @@ pub struct ScanOptions {
     pub archived_bundles: bool,
     /// Crawl fetch workers. `0` means the engine default (20, Go's count).
     pub workers: usize,
+    /// Stop the crawl after this many consecutive pages that added no new
+    /// secrets, routes or parameters. 0 disables the gate.
+    pub stall_pages: u32,
 }
 
 /// The result of running one scan.
@@ -429,6 +432,7 @@ mod tests {
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
+            stall_pages: 0,
         };
         let seeds = vec!["https://a.test/app.js".to_string()];
 
@@ -478,6 +482,7 @@ mod tests {
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
+            stall_pages: 0,
         };
 
         let report = run_scan(
@@ -541,6 +546,7 @@ mod tests {
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
+            stall_pages: 0,
         };
 
         let report = run_scan(
@@ -597,6 +603,7 @@ mod tests {
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
+            stall_pages: 0,
         };
         let requested = std::sync::Mutex::new(Vec::new());
 
@@ -657,6 +664,7 @@ mod tests {
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
+            stall_pages: 0,
         };
         let requested = std::sync::Mutex::new(Vec::new());
 
@@ -729,6 +737,7 @@ mod tests {
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
+            stall_pages: 0,
         };
 
         let requested = std::sync::Mutex::new(Vec::new());
@@ -803,6 +812,7 @@ mod tests {
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
+            stall_pages: 0,
         };
 
         let result = run_scan(
@@ -845,6 +855,7 @@ mod tests {
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
+            stall_pages: 0,
         };
         let requested = std::sync::Mutex::new(Vec::new());
 
@@ -959,6 +970,7 @@ mod tests {
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
+            stall_pages: 0,
         };
         let spec = br#"{"openapi":"3.0.0","info":{"title":"API","version":"1"},
             "paths":{"/v1/items":{"get":{"summary":"List"}}}}"#;
@@ -1070,6 +1082,7 @@ mod tests {
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
+            stall_pages: 0,
         };
 
         let report = run_scan(
@@ -1141,6 +1154,7 @@ mod tests {
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
+            stall_pages: 0,
         };
         let seeds = vec!["https://a.test/app.js".to_string()];
 
@@ -1186,6 +1200,7 @@ mod tests {
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
+            stall_pages: 0,
         };
         let seeds = vec!["https://a.test/app.js".to_string()];
 
@@ -1236,6 +1251,7 @@ mod tests {
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
+            stall_pages: 0,
         };
         let seeds = vec!["https://a.test/".to_string()];
 
@@ -1276,6 +1292,7 @@ mod tests {
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
+            stall_pages: 0,
         };
         let seeds = vec!["https://a.test/".to_string()];
 
@@ -1325,6 +1342,7 @@ mod tests {
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
+            stall_pages: 0,
         };
         let seeds = vec![
             "https://a.test/src/auth.js".to_string(),
@@ -1372,6 +1390,7 @@ mod tests {
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
+            stall_pages: 0,
         };
         let seeds = vec!["https://a.test/app.js".to_string()];
         let map = br#"{
@@ -1435,6 +1454,7 @@ mod tests {
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
+            stall_pages: 0,
         };
         let seeds = vec!["https://a.test/app.js".to_string()];
 
@@ -1479,6 +1499,7 @@ mod tests {
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
+            stall_pages: 0,
         };
         let seeds = vec!["https://a.test/".to_string()];
 
@@ -1526,6 +1547,7 @@ mod tests {
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
+            stall_pages: 0,
         };
         let report = run_scan(&store, "scan-quiet", &quiet, &seeds, |_url| {
             Ok(Fetched {
@@ -1550,6 +1572,7 @@ mod tests {
             second_headers: Vec::new(),
             archived_bundles: true,
             workers: 0,
+            stall_pages: 0,
         };
         let report = run_scan(&store, "scan-archive", &opted_in, &seeds, |url| {
             let (status, body): (u16, Vec<u8>) = if url.contains("cdx") {
@@ -1613,6 +1636,7 @@ mod tests {
                 second_headers: Vec::new(),
                 archived_bundles: false,
                 workers: 0,
+                stall_pages: 0,
             },
             &["https://a.test/".to_string()],
             move |_url, headers| {
@@ -1680,6 +1704,7 @@ mod tests {
                 second_headers: Vec::new(),
                 archived_bundles: false,
                 workers: 0,
+                stall_pages: 0,
             },
             &seeds,
             |url| {
@@ -1727,6 +1752,7 @@ mod tests {
                 second_headers: Vec::new(),
                 archived_bundles: false,
                 workers: 0,
+                stall_pages: 0,
             },
             &seeds,
             |url| {

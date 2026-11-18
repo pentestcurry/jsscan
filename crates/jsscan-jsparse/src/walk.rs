@@ -21,7 +21,7 @@ use std::collections::HashSet;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, BinaryExpression, BinaryOperator, CallExpression, Expression, NewExpression,
-    StringLiteral, TemplateLiteral,
+    ObjectPropertyKind, PropertyKey, StringLiteral, TemplateLiteral,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
@@ -37,6 +37,8 @@ pub struct RouteWalker<'a> {
     in_scope: &'a [String],
     seen: HashSet<String>,
     pub routes: Vec<RouteCandidate>,
+    worker_seen: HashSet<String>,
+    worker_scripts: Vec<String>,
 }
 
 impl<'a> RouteWalker<'a> {
@@ -53,6 +55,8 @@ impl<'a> RouteWalker<'a> {
             in_scope,
             seen: HashSet::new(),
             routes: Vec::new(),
+            worker_seen: HashSet::new(),
+            worker_scripts: Vec::new(),
         }
     }
 
@@ -117,6 +121,75 @@ impl<'a> RouteWalker<'a> {
         Some(format!("{left}{right}"))
     }
 
+    /// Every literal path a worker call names: `importScripts("/a.js", "/b.js")`
+    /// contributes both, `new Worker(path)` contributes none — a variable has no
+    /// URL until the page runs. Template literals are skipped the way Go's
+    /// regex skips `${…}`: the shape is not fetchable.
+    fn argument_paths(&mut self, arguments: &[Argument<'a>]) -> Vec<String> {
+        let mut out = Vec::new();
+        for argument in arguments {
+            let path = match argument {
+                Argument::StringLiteral(_) | Argument::BinaryExpression(_) => {
+                    self.argument_path(argument)
+                }
+                _ => None,
+            };
+            if let Some(path) = path {
+                if self.worker_seen.insert(path.clone()) {
+                    out.push(path);
+                }
+            }
+        }
+        out
+    }
+
+    fn argument_path(&self, argument: &Argument<'a>) -> Option<String> {
+        match argument {
+            Argument::StringLiteral(literal) => Some(
+                self.text(literal.span)
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .to_string(),
+            ),
+            Argument::BinaryExpression(binary) => self.binary_path(binary),
+            _ => None,
+        }
+    }
+
+    /// The verb a fetch init object declares: `fetch(url, {method: "DELETE"})`.
+    ///
+    /// jsluice reads only the second argument's `method` key; a missing or
+    /// non-literal value leaves the callee's default in place.
+    fn fetch_init_method(&self, arguments: &[Argument<'a>]) -> Option<String> {
+        let Some(Argument::ObjectExpression(object)) = arguments.get(1) else {
+            return None;
+        };
+        for property in &object.properties {
+            let ObjectPropertyKind::ObjectProperty(property) = property else {
+                continue;
+            };
+            let key = match &property.key {
+                PropertyKey::StaticIdentifier(identifier) => self.text(identifier.span),
+                PropertyKey::StringLiteral(literal) => {
+                    self.text(literal.span).trim_matches('"').trim_matches('\'')
+                }
+                _ => continue,
+            };
+            if !key.eq_ignore_ascii_case("method") {
+                continue;
+            }
+            if let Expression::StringLiteral(literal) = &property.value {
+                return Some(
+                    self.text(literal.span)
+                        .trim_matches('"')
+                        .trim_matches('\'')
+                        .to_uppercase(),
+                );
+            }
+        }
+        None
+    }
+
     fn expression_path(&self, expression: &Expression<'_>) -> Option<String> {
         match expression {
             Expression::StringLiteral(literal) => Some(
@@ -136,15 +209,28 @@ impl<'a> Visit<'a> for RouteWalker<'a> {
         let callee = self.text(it.callee.span()).to_string();
 
         let (raw, method, kind) = if is_worker_call(&callee) {
+            for path in self.argument_paths(&it.arguments) {
+                self.worker_scripts.push(path);
+            }
             (
                 self.first_argument_path(&it.arguments),
                 "GET".to_string(),
                 "worker".to_string(),
             )
         } else if is_request_call(&callee) {
+            // jsluice's fetch matcher reads the init object's `method` key and
+            // defaults to GET; every other request call carries no verb. The
+            // auth-diff replay sends whatever lands here, so a DELETE must not
+            // degrade to GET.
+            let method = match verb_for_callee(&callee) {
+                Some(verb) => self
+                    .fetch_init_method(&it.arguments)
+                    .unwrap_or_else(|| verb.to_string()),
+                None => String::new(),
+            };
             (
                 self.first_argument_path(&it.arguments),
-                verb_for_callee(&callee).unwrap_or("").to_string(),
+                method,
                 call_type(&callee),
             )
         } else {
@@ -161,6 +247,9 @@ impl<'a> Visit<'a> for RouteWalker<'a> {
     fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
         let callee = self.text(it.callee.span()).to_string();
         if is_worker_call(&callee) {
+            for path in self.argument_paths(&it.arguments) {
+                self.worker_scripts.push(path);
+            }
             if let Some(raw) = self.first_argument_path(&it.arguments) {
                 self.record(&raw, "GET", "worker");
             }
@@ -203,6 +292,18 @@ pub fn extract_routes(
     walker.routes
 }
 
+/// The script URLs a body loads outside the document: `serviceWorker.register`,
+/// `importScripts`, `new Worker`/`SharedWorker`. Raw literals only — relative
+/// paths stay relative; the caller resolves them against the body URL.
+pub fn extract_worker_scripts(source: &str) -> Vec<String> {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, SourceType::mjs()).parse();
+
+    let mut walker = RouteWalker::new(source, "", "", &[]);
+    walker.visit_program(&parsed.program);
+    walker.worker_scripts
+}
+
 /// The type written for a request call.
 ///
 /// jsluice names a bare-`fetch` match "fetch" and an explicit axios match
@@ -220,4 +321,65 @@ fn call_type(callee: &str) -> String {
         }
     }
     callee.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn routes_of(js: &str) -> Vec<RouteCandidate> {
+        extract_routes(
+            js,
+            "https://app.example.com/main.js",
+            "app.example.com",
+            &["app.example.com".to_string()],
+        )
+    }
+
+    #[test]
+    fn fetch_init_method_is_kept_on_the_route() {
+        // jsluice reads fetch's init object: the verb is part of the route
+        // record, and the auth-diff replay sends it instead of defaulting GET.
+        let routes = routes_of(r#"fetch("/api/users", {method: "DELETE"}); fetch("/api/ping");"#);
+        let method_of = |url: &str| {
+            routes
+                .iter()
+                .find(|route| route.url == url)
+                .map(|route| route.method.as_str())
+        };
+        assert_eq!(method_of("/api/users"), Some("DELETE"));
+        assert_eq!(method_of("/api/ping"), Some("GET"));
+    }
+}
+
+#[test]
+fn worker_scripts_collect_literals_only() {
+    let scripts = extract_worker_scripts(
+        r#"
+            navigator.serviceWorker.register("/sw.js");
+            importScripts("/vendor/a.js", "/vendor/b.js");
+            const w = new Worker('/workers/parse.js');
+            const s = new SharedWorker("/workers/shared.js");
+            const n = new Worker(workerPath);
+            const m = new Worker(getUrl());
+            serviceWorker.register(`/tpl/${id}.js`);
+            "#,
+    );
+    for want in [
+        "/sw.js",
+        "/vendor/a.js",
+        "/vendor/b.js",
+        "/workers/parse.js",
+        "/workers/shared.js",
+    ] {
+        assert!(
+            scripts.iter().any(|s| s == want),
+            "missing {want} in {scripts:?}"
+        );
+    }
+    assert_eq!(
+        scripts.len(),
+        5,
+        "variables and templates are not URLs: {scripts:?}"
+    );
 }

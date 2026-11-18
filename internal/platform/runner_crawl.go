@@ -28,6 +28,7 @@ func (r *Runner) runCrawl(ctx context.Context, id string, seeds []crawl.SeedHost
 	}
 
 	crawlUnlimited, crawlIgnoreRobots, crawlExternalScripts, crawlAuthDiff := true, false, false, false
+	crawlStallPages := 0
 	var crawlExternalHosts []string
 	var crawlProbeWS, crawlConfirmSignals, crawlArchivedBundles bool
 	crawlDomain := ""
@@ -40,6 +41,7 @@ func (r *Runner) runCrawl(ctx context.Context, id string, seeds []crawl.SeedHost
 		crawlProbeWS = sc.Options.ProbeWebsockets
 		crawlConfirmSignals = sc.Options.ConfirmSignals
 		crawlArchivedBundles = sc.Options.ArchivedBundles
+		crawlStallPages = sc.Options.StallPages
 		crawlDomain = sc.Domain
 	}
 
@@ -169,6 +171,7 @@ func (r *Runner) runCrawl(ctx context.Context, id string, seeds []crawl.SeedHost
 		FetchExternalScripts: crawlExternalScripts,
 		AllowedExternalHosts: crawlExternalHosts,
 		AuthDiff:             crawlAuthDiff,
+		StallPages:           crawlStallPages,
 		SkipURLs:             hist.skipURLs,
 		Frontier:             hist.frontier,
 		SeenHashes:           hist.hashes,

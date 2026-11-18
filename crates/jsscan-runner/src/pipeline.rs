@@ -515,6 +515,10 @@ where
             .collect();
     // Header findings are per host; the map is shared across the crawl.
     let mut signal_seen: std::collections::HashMap<String, ()> = std::collections::HashMap::new();
+    // Body hashes already analysed this crawl: a byte-identical response taught
+    // the scan nothing the first time, so it counts as an empty page for the
+    // stall gate even though its rows are still refreshed.
+    let mut seen_bodies: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Root responses feed the config-probe fingerprint; the crawl discards bodies, so
     // this map is the only place the root's headers survive.
     let mut root_fingerprints = config_stage::RootFingerprints::default();
@@ -566,6 +570,7 @@ where
         ),
         &cancel,
         options.workers,
+        options.stall_pages,
         {
             // The identity is read per request: a token refresh may replace the bearer
             // mid-crawl, and the next page must carry the new one.
@@ -586,13 +591,37 @@ where
                     candidates.push(candidate);
                 }
             }
-            jsscan_crawl::discover(url, fetched, rules, 0)
+            let mut next = jsscan_crawl::discover(url, fetched, rules, 0);
+            // A script the browser loads outside the document — serviceWorker.register,
+            // importScripts, new Worker — is crawled like any other script: the fetch
+            // handler and the libraries are where an app's own API calls hide.
+            let content_type = fetched.header("content-type").unwrap_or("");
+            let javascript = url.ends_with(".js") || content_type.contains("javascript");
+            let body = String::from_utf8_lossy(&fetched.body);
+            if javascript {
+                next.extend(jsscan_crawl::discover::worker_scripts(url, &body, rules, 0));
+            } else if content_type.contains("html") || content_type.is_empty() {
+                // Inline <script> blocks register workers too; the page URL is
+                // the base they resolve against, same as route extraction.
+                for script in jsscan_crawl::html::extract_inline_scripts(&body)
+                    .into_iter()
+                    .take(50)
+                {
+                    next.extend(jsscan_crawl::discover::worker_scripts(
+                        url, &script, rules, 0,
+                    ));
+                }
+            }
+            next
         },
         |url, fetched| {
             // Every page is scanned as it is fetched: the loop is the only holder of
             // the body, so this is the one place a finding can be made — and the only
             // place the response headers still exist, which is why the URL row is
             // written here rather than from the visits afterwards.
+            let secrets_before = secrets;
+            let routes_before = route_rows;
+            let params_before = param_rows;
             root_fingerprints.observe(url, fetched);
             urls += store_url(store, scan_id, url, fetched);
             if jsscan_crawl::wasm::is_wasm_body(&fetched.body) {
@@ -677,8 +706,20 @@ where
                     }
                 }
             }
+            // The stall gate's "new findings" answer: a byte-identical body is a
+            // repeat, and only deltas in the stored rows count as new.
+            seen_bodies.insert(fetched.body_hash.clone())
+                && (secrets != secrets_before
+                    || route_rows != routes_before
+                    || param_rows != params_before)
         },
     );
+    if outcome.stalled {
+        eprintln!(
+            "crawl: stopped after {} consecutive pages with no new findings (stall_pages={})",
+            options.stall_pages, options.stall_pages
+        );
+    }
 
     if timing {
         if let Ok(samples) = samples.lock() {

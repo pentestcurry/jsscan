@@ -34,3 +34,18 @@ func TestWorkerScriptURLs(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkerScriptURLsSkipsNonLiterals(t *testing.T) {
+	// Only string literals name a script: a variable, a call result or a
+	// template expression has no URL until the page runs.
+	body := []byte(`
+		const w = new Worker(workerPath);
+		const s = new Worker(getWorkerUrl());
+		const i = importScripts(config.scripts);
+		serviceWorker.register("/real-sw.js");
+	`)
+	got := workerScriptURLs(body)
+	if len(got) != 1 || got[0] != "/real-sw.js" {
+		t.Errorf("got %v, want only /real-sw.js", got)
+	}
+}

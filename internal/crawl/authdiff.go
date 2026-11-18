@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"sort"
@@ -268,6 +269,9 @@ func runAuthDiff(ctx context.Context, opts Options, authed *http.Client, routes 
 		method := strings.ToUpper(strings.TrimSpace(route.Method))
 		if method == "?" || method == "" {
 			method = http.MethodGet
+		}
+		if method != http.MethodGet {
+			log.Printf("replay: using method %s for route %s", method, route.URL)
 		}
 		payload, contentType := replayPayload(method, route.URL, observed, bodyShapes, bodyTypes)
 

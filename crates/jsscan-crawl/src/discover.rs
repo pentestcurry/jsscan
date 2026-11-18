@@ -77,6 +77,43 @@ pub fn discover(base: &str, fetched: &Fetched, robots: &[Rule], depth: u32) -> V
     out
 }
 
+/// The scripts a JavaScript body loads outside the document: `serviceWorker.register`,
+/// `importScripts`, `new Worker`/`SharedWorker`.
+///
+/// The AST names them as raw literals; this resolves each against the body URL and
+/// applies the same filters page discovery uses — same host, robots-allowed, deduped —
+/// so a service worker is crawled and analysed like any other script.
+pub fn worker_scripts(base: &str, body: &str, robots: &[Rule], depth: u32) -> Vec<Next> {
+    let Ok(base_url) = Url::parse(base) else {
+        return Vec::new();
+    };
+    let child_depth = depth.saturating_add(1);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+
+    for raw in jsscan_jsparse::walk::extract_worker_scripts(body) {
+        let Ok(joined) = base_url.join(&raw) else {
+            continue;
+        };
+        let normalized = normalize_url(joined.as_str());
+        if normalized.is_empty() || !same_host(base, &normalized) {
+            continue;
+        }
+        let Ok(url) = Url::parse(&normalized) else {
+            continue;
+        };
+        if !allowed(url.path(), robots) {
+            continue;
+        }
+        if !seen.insert(normalized.clone()) {
+            continue;
+        }
+        out.push((normalized.clone(), priority_of(&normalized), child_depth));
+    }
+
+    out
+}
+
 /// A sitemap served as `text/plain` or `application/octet-stream` still parses.
 fn looks_like_sitemap(body: &[u8]) -> bool {
     let head = &body[..body.len().min(512)];
@@ -175,5 +212,31 @@ mod tests {
             0,
         );
         assert!(found.is_empty());
+    }
+
+    #[test]
+    fn worker_scripts_resolve_against_the_body_url() {
+        let body = r#"
+            navigator.serviceWorker.register("/sw.js");
+            importScripts("/vendor/a.js", "/vendor/b.js");
+            const w = new Worker("workers/parse.js");
+            const n = new Worker(workerPath);
+            serviceWorker.register("https://cdn.other.test/lib.js");
+        "#;
+        let found = worker_scripts("https://a.test/app/main.js", body, &[], 0);
+        let urls: Vec<&str> = found.iter().map(|(url, _, _)| url.as_str()).collect();
+        assert!(urls.contains(&"https://a.test/sw.js"), "{urls:?}");
+        assert!(urls.contains(&"https://a.test/vendor/a.js"), "{urls:?}");
+        assert!(urls.contains(&"https://a.test/vendor/b.js"), "{urls:?}");
+        assert!(
+            urls.contains(&"https://a.test/app/workers/parse.js"),
+            "{urls:?}"
+        );
+        assert_eq!(
+            found.len(),
+            4,
+            "variables and cross-host URLs are not followed: {urls:?}"
+        );
+        assert!(found.iter().all(|(_, _, depth)| *depth == 1));
     }
 }

@@ -160,6 +160,10 @@ pub struct Options {
     pub secondary_auth: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub confirm_signals: bool,
+    /// Stop the crawl after this many consecutive pages that added no new
+    /// secrets, routes or parameters. 0 disables the gate.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub stall_pages: u32,
 }
 
 /// One SSE progress frame.
@@ -264,6 +268,11 @@ pub struct SecretRow {
     pub occurrences: u32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub verify_detail: String,
+    /// How many distinct scans hold this exact value — the cross-domain repeat
+    /// signal for the unnamed entropy family. Ranking metadata only: typed
+    /// detectors keep 0 and stored values are never touched.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub domain_count: u32,
 }
 
 /// Serialize a float the way Go's `encoding/json` does: a whole value carries no
