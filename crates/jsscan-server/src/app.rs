@@ -851,6 +851,42 @@ mod tests {
     }
 
     #[test]
+    fn an_omitted_live_key_defaults_to_true() {
+        let path =
+            std::env::temp_dir().join(format!("jsscan-livedefault-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).expect("open");
+        let app = App::new(Some(store.clone()));
+
+        for (body, want) in [
+            (br#"{"domain":"a.test"}"#.to_vec(), true),
+            (br#"{"domain":"a.test","live":false}"#.to_vec(), false),
+        ] {
+            let request = Request::new("POST", "/api/scans").with_body(body);
+            let response = app.handle(&request);
+            assert_eq!(
+                response.status,
+                202,
+                "{}",
+                String::from_utf8_lossy(&response.body)
+            );
+            let payload: serde_json::Value = serde_json::from_slice(&response.body).expect("json");
+            let id = payload["id"].as_str().expect("id");
+            let scan = jsscan_store::read_scan::load_scan_row(&store, id)
+                .expect("row")
+                .expect("scan");
+            assert_eq!(
+                scan.options.live,
+                want,
+                "live default for body {:?}",
+                payload.to_string()
+            );
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn a_created_scan_is_actually_run() {
         let path = std::env::temp_dir().join(format!("jsscan-run-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
