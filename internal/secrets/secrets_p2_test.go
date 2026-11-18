@@ -38,7 +38,7 @@ func TestFirebaseServiceAccountDetected(t *testing.T) {
 func TestFirebaseServiceAccountMissingFields(t *testing.T) {
 	cases := map[string]string{
 		"no private_key_id": `{"type":"service_account","project_id":"demo-project","client_email":"deploy@prod-1.iam.gserviceaccount.com","private_key":"-----BEGIN RSA PRIVATE KEY-----"}`,
-		"no client_email":  `{"type":"service_account","project_id":"demo-project","private_key_id":"0123456789abcdef0123456789abcdef01234567","private_key":"-----BEGIN RSA PRIVATE KEY-----"}`,
+		"no client_email":   `{"type":"service_account","project_id":"demo-project","private_key_id":"0123456789abcdef0123456789abcdef01234567","private_key":"-----BEGIN RSA PRIVATE KEY-----"}`,
 	}
 	for name, blob := range cases {
 		secs := ExtractSecrets([]byte(`cfg = `+blob+`;`), "https://example.com/app.js")
@@ -160,5 +160,37 @@ func TestJWTSigningSecretSupabaseNoRegression(t *testing.T) {
 	}
 	if corpusHasType(secs, "jwt_signing_secret") {
 		t.Error("service_role JWT was retyped as jwt_signing_secret")
+	}
+}
+
+func TestDangerouslyAllowBrowserEscalation(t *testing.T) {
+	key := `sk-proj-Ab3xK9mQ7pR2wT8zL4vN6cF1hD5gE0jI9kLmNoPqrS`
+	body := `const openai = new OpenAI({ apiKey: "` + key + `", dangerouslyAllowBrowser: true });`
+	secs := ExtractSecrets([]byte(body), "https://example.com/app.js")
+	found, ok := firstOfType(secs, "openai_api_key")
+	if !ok {
+		t.Fatalf("openai key not detected (got %v)", typesOf(secs))
+	}
+	if !strings.Contains(found.Description, "dangerouslyAllowBrowser") {
+		t.Errorf("note missing browser-context marker: %q", found.Description)
+	}
+	if found.Severity != "critical" {
+		t.Errorf("severity = %q, want critical (escalated from high)", found.Severity)
+	}
+
+	plain := ExtractSecrets([]byte(`const k = "`+key+`";`), "https://example.com/app.js")
+	for _, s := range plain {
+		if strings.Contains(s.Description, "dangerouslyAllowBrowser") {
+			t.Error("browser-context note fired without the marker")
+		}
+	}
+
+	// The generic entropy family is exempt — only typed detectors escalate.
+	he := `aB3xK9mQ7pR2wT8zL4vN6cF1hD5gE0jI9kLmNoPqrSxyz`
+	secs2 := ExtractSecrets([]byte(`cfg = { dangerouslyAllowBrowser: true, blob: "`+he+`" };`), "https://example.com/app.js")
+	for _, s := range secs2 {
+		if s.Type == "high_entropy_string" && strings.Contains(s.Description, "dangerouslyAllowBrowser") {
+			t.Error("high_entropy_string escalated by the browser rule")
+		}
 	}
 }

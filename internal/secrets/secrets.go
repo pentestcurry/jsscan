@@ -1604,6 +1604,10 @@ func capDecodedSeverity(severity string) string {
 // REACT_APP_* and Expo's EXPO_PUBLIC_*.
 var clientBuildPrefixRe = regexp.MustCompile(`\b(?:VITE_|NEXT_PUBLIC_|REACT_APP_|EXPO_PUBLIC_)[A-Z0-9_]+`)
 
+// dangerouslyAllowBrowserRe marks the OpenAI SDK's browser escape hatch: with
+// it set, the key executes in every visitor's browser at runtime.
+var dangerouslyAllowBrowserRe = regexp.MustCompile(`dangerouslyAllowBrowser\s*:\s*true`)
+
 // bumpSecretSeverity raises a finding one tier. Unknown or empty severities
 // pass through unchanged.
 func bumpSecretSeverity(severity string) string {
@@ -1774,13 +1778,13 @@ var jwtSigningContextRe = regexp.MustCompile(`(?i)jwt[_-]?secret|signing[_-]?key
 // Named token types (access_token, refresh_token, …) and URLs are excluded —
 // a token is not key material, and a URL is not either.
 var jwtSigningRetypeable = map[string]bool{
-	"high_entropy_string":        true,
-	"credential_context_string":  true,
-	"sensitive_call_arg":         true,
-	"secret_key":                 true,
-	"api_key":                    true,
-	"labelled_credential":        true,
-	"env_fallback_secret":        true,
+	"high_entropy_string":       true,
+	"credential_context_string": true,
+	"sensitive_call_arg":        true,
+	"secret_key":                true,
+	"api_key":                   true,
+	"labelled_credential":       true,
+	"env_fallback_secret":       true,
 }
 
 // retagJWTSigningSecret upgrades an unnamed credential to jwt_signing_secret
@@ -2066,6 +2070,23 @@ func extractSecrets(body []byte, sourceURL string, typedOnly bool) []Secret {
 				if !p.generic && clientBuildPrefixRe.MatchString(chunk) {
 					severity = bumpSecretSeverity(severity)
 					description += " — client-build prefix — value is public by construction (VITE_/NEXT_PUBLIC_/REACT_APP_/EXPO_PUBLIC_)"
+				}
+				// The OpenAI SDK's browser escape hatch: dangerouslyAllowBrowser
+				// in the surrounding context means the key executes in every
+				// visitor's browser, whatever the build prefix says.
+				if !p.generic {
+					lo := match[0] - 300
+					if lo < 0 {
+						lo = 0
+					}
+					hi := match[1] + 300
+					if hi > len(chunk) {
+						hi = len(chunk)
+					}
+					if dangerouslyAllowBrowserRe.MatchString(chunk[lo:hi]) {
+						severity = bumpSecretSeverity(severity)
+						description += " — OpenAI SDK in browser context (dangerouslyAllowBrowser: true) — key is exposed to every visitor"
+					}
 				}
 
 				found := Secret{

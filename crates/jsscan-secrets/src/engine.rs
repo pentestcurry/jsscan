@@ -168,6 +168,16 @@ fn jwt_signing_retypeable(type_name: &str) -> bool {
     )
 }
 
+static DANGEROUSLY_ALLOW_BROWSER_RE: OnceLock<Regex> = OnceLock::new();
+
+/// The OpenAI SDK's browser escape hatch: with it set, the key executes in
+/// every visitor's browser at runtime.
+#[allow(clippy::expect_used)]
+fn dangerously_allow_browser_re() -> &'static Regex {
+    DANGEROUSLY_ALLOW_BROWSER_RE
+        .get_or_init(|| Regex::new(r"dangerouslyAllowBrowser\s*:\s*true").expect("dab re"))
+}
+
 #[allow(clippy::expect_used)]
 fn client_build_prefix_re() -> &'static Regex {
     CLIENT_BUILD_PREFIX.get_or_init(|| {
@@ -435,6 +445,19 @@ impl<'a> State<'a> {
                 description.push_str(
                     " — client-build prefix — value is public by construction (VITE_/NEXT_PUBLIC_/REACT_APP_/EXPO_PUBLIC_)",
                 );
+            }
+            // The OpenAI SDK's browser escape hatch: dangerouslyAllowBrowser in
+            // the surrounding context means the key executes in every visitor's
+            // browser, whatever the build prefix says.
+            if !pattern.generic {
+                let lo = whole.start().saturating_sub(300);
+                let hi = (whole.end() + 300).min(chunk.len());
+                if dangerously_allow_browser_re().is_match(&chunk[lo..hi]) {
+                    severity = bump_secret_severity(&severity);
+                    description.push_str(
+                        " — OpenAI SDK in browser context (dangerouslyAllowBrowser: true) — key is exposed to every visitor",
+                    );
+                }
             }
 
             self.hits.push(Hit {

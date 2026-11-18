@@ -5419,3 +5419,41 @@ fn test_jwt_signing_secret_supabase_no_regression() {
         "service_role JWT was retyped as jwt_signing_secret"
     );
 }
+
+#[test]
+fn test_dangerously_allow_browser_escalation() {
+    let key = "sk-proj-Ab3xK9mQ7pR2wT8zL4vN6cF1hD5gE0jI9kLmNoPqrS";
+    let found = scan(&format!(
+        "const openai = new OpenAI({{ apiKey: \"{key}\", dangerouslyAllowBrowser: true }});"
+    ));
+    let hit = found
+        .iter()
+        .find(|h| h.type_name == "openai_api_key")
+        .expect("openai key not detected");
+    assert!(
+        hit.description.contains("dangerouslyAllowBrowser"),
+        "note missing browser-context marker: {hit:?}"
+    );
+    assert_eq!(hit.severity, "critical", "severity not escalated: {hit:?}");
+
+    let plain = scan(&format!("const k = \"{key}\";"));
+    assert!(
+        plain
+            .iter()
+            .all(|h| !h.description.contains("dangerouslyAllowBrowser")),
+        "browser-context note fired without the marker"
+    );
+
+    // The generic entropy family is exempt — only typed detectors escalate.
+    let he = "aB3xK9mQ7pR2wT8zL4vN6cF1hD5gE0jI9kLmNoPqrSxyz";
+    let secs2 = scan(&format!(
+        "cfg = {{ dangerouslyAllowBrowser: true, blob: \"{he}\" }};"
+    ));
+    for hit in &secs2 {
+        if hit.type_name == crate::contextlabel::HIGH_ENTROPY_TYPE
+            && hit.description.contains("dangerouslyAllowBrowser")
+        {
+            panic!("high_entropy_string escalated by the browser rule");
+        }
+    }
+}
