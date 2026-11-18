@@ -5300,11 +5300,12 @@
     const byValue = new Map();
     for (const s of secrets) {
       const key = s.type + " " + s.value;
-      if (!byValue.has(key)) byValue.set(key, { type: s.type, value: s.value, severity: s.severity, verified: s.verified, verify_detail: s.verify_detail, domain_count: s.domain_count || 0, files: new Set(), sources: [], occurrences: 0 });
+      if (!byValue.has(key)) byValue.set(key, { type: s.type, value: s.value, severity: s.severity, verified: s.verified, verify_detail: s.verify_detail, domain_count: s.domain_count || 0, files: new Set(), sources: [], occurrences: 0, symbol: "" });
       const entry = byValue.get(key);
       if (s.source_url) entry.files.add(s.source_url);
       if (entry.sources.length < 4) entry.sources.push(s.source_url);
       entry.occurrences += s.occurrences || 1;
+      if (!entry.symbol && (s.enclosing_symbol_path || s.webpack_module_id)) entry.symbol = s.enclosing_symbol_path || s.webpack_module_id;
     }
     const distinctRows = [...byValue.values()];
     const groupByValue = state.secretGroup === "value";
@@ -5388,7 +5389,7 @@
                 <td class="hide-sm">${s.verified === true ? `<span class="badge sev-critical">live</span>` : s.verified === false ? `<span class="badge sev-low" title="${esc(s.verify_detail || "the check did not confirm the credential")}">not confirmed</span>` : `<span class="muted">—</span>`}</td>
                 <td class="hide-sm">${s.occurrences} place(s)</td>
                 <td class="hide-sm"></td>
-                <td class="hide-sm"></td>
+                <td class="hide-sm">${s.symbol ? esc(s.symbol.length > 60 ? s.symbol.slice(0, 57) + "..." : s.symbol) : ""}</td>
                 <td class="url-col">${s.sources.map((u) => `<a class="url" href="${esc(u)}" target="_blank" rel="noopener">${esc(u)}</a>`).join("<br>")}</td>
               </tr>`).join("")
             : (showAllSecrets ? visible : visible.slice(0, 500)).map((s) => `
