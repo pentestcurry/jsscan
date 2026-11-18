@@ -356,4 +356,30 @@ mod tests {
         assert!(!flagged.contains("real.ops.software.nokia.com"));
         assert!(!flagged.contains("api-v2.upstox.com"));
     }
+
+    #[test]
+    fn low_confidence_needs_the_flood_threshold() {
+        // 50% drop is not a flood; 0 drops is corroboration, not fabrication.
+        let make = |rate_size: usize, rate_dropped: usize| FilterReport {
+            families: vec![FamilyReport {
+                template: "#.ops.software.nokia.com".to_string(),
+                size: rate_size,
+                dropped: rate_dropped,
+                sources: vec!["anubis".to_string()],
+            }],
+            ..FilterReport::default()
+        };
+        let names = vec![Name {
+            name: "9.9.ops.software.nokia.com".to_string(),
+            sources: vec!["anubis".to_string()],
+        }];
+        assert!(
+            !low_confidence_names(&names, &make(20, 10)).contains("9.9.ops.software.nokia.com"),
+            "a 50% drop rate must not flag"
+        );
+        assert!(
+            !low_confidence_names(&names, &make(20, 0)).contains("9.9.ops.software.nokia.com"),
+            "zero drops must not flag"
+        );
+    }
 }
