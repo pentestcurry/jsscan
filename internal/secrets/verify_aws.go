@@ -17,12 +17,15 @@ import (
 // created, listed or deleted, and the response never echoes the credentials.
 
 const (
-	awsSTSHost     = "sts.amazonaws.com"
-	awsSTSEndpoint = "https://sts.amazonaws.com/"
-	awsRegion      = "us-east-1"
-	awsService     = "sts"
-	awsPayload     = "Action=GetCallerIdentity&Version=2011-06-15"
+	awsSTSHost = "sts.amazonaws.com"
+	awsRegion  = "us-east-1"
+	awsService = "sts"
+	awsPayload = "Action=GetCallerIdentity&Version=2011-06-15"
 )
+
+// awsSTSEndpoint is a var so tests can point the signed probe at an httptest
+// server; production always uses the const value below.
+var awsSTSEndpoint = "https://sts.amazonaws.com/"
 
 // verifyAWSPair signs and sends GetCallerIdentity. A 200 with the identity result means
 // the pair is live; an explicit InvalidClientTokenId/SignatureDoesNotMatch means the

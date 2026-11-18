@@ -490,8 +490,8 @@ func (c Candidate) check(ctx context.Context, client *http.Client, limiter *prov
 	case "aws_access_key_id":
 		if c.Secret == "" {
 			// An access key id alone cannot be signed with, so there is nothing to ask
-			// AWS — reported as not verified rather than guessed at.
-			return false, "no paired secret in this scan"
+			// AWS — reported as inconclusive rather than guessed at.
+			return false, "aws_secret_access_key not found in same body — cannot verify without both parts"
 		}
 		return verifyAWSPair(ctx, client, c.Value, c.Secret)
 

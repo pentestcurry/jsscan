@@ -322,6 +322,23 @@ impl<'a> State<'a> {
     }
     /// Upgrade a Supabase `service_role` JWT after detection.
     ///
+    /// Data-quality classifiers run on the merged hit set before the Supabase
+    /// re-tag: a service_role JWT must still reach critical regardless of what
+    /// the JWT classifier made of its claims.
+    fn classify_findings(&mut self) {
+        for hit in &mut self.hits {
+            classify_credential_in_url(hit);
+            crate::note::classify_jwt(hit);
+            if hit.type_name == "private_key_pem" {
+                let note = crate::note::note_private_key_pem(&hit.value);
+                if !note.is_empty() {
+                    hit.description.push_str(" — ");
+                    hit.description.push_str(&note);
+                }
+            }
+        }
+    }
+
     /// A service_role key is an API key with row-level security switched off. It travels
     /// in the same JWT shape as every other token, so the upgrade happens on the decoded
     /// claim rather than in the pattern table. A key unwrapped from base64 stays medium:
@@ -388,6 +405,7 @@ pub fn extract_typed(body: &[u8], source_url: &str) -> Vec<Hit> {
         }
     }
     state.merge();
+    state.classify_findings();
     state.retag_supabase_service_role();
     state.hits
 }
@@ -463,6 +481,7 @@ pub fn extract(body: &[u8], source_url: &str) -> Vec<Hit> {
     }
 
     state.merge();
+    state.classify_findings();
     state.retag_supabase_service_role();
     cap_generic_hits(state.hits)
 }
@@ -483,6 +502,118 @@ fn cap_generic_hits(hits: Vec<Hit>) -> Vec<Hit> {
     let mut out = typed;
     out.extend(generic);
     out
+}
+
+/// Query-parameter names that are credential names in their own right. A param
+/// outside this set needs a credential-grade value before the finding keeps
+/// its severity.
+const KNOWN_URL_CREDENTIAL_NAMES: [&str; 19] = [
+    "token",
+    "api_key",
+    "apikey",
+    "secret",
+    "access_token",
+    "auth",
+    "password",
+    "passwd",
+    "key",
+    "client_secret",
+    "refresh_token",
+    "bearer",
+    "authorization",
+    "x-api-key",
+    "private_key",
+    "session",
+    "sid",
+    "jwt",
+    "credential",
+];
+
+/// One name=value pair from a URL's query string.
+struct UrlQueryParam {
+    name: String,
+    value: String,
+}
+
+/// Extract the query pairs from a credential_in_url match. The stored value is
+/// the URL itself; pairs split on ? and &, names lowercased.
+fn url_query_params(raw: &str) -> Vec<UrlQueryParam> {
+    let Some(start) = raw.find(['?', '&']) else {
+        return Vec::new();
+    };
+    raw[start + 1..]
+        .split('&')
+        .filter_map(|seg| {
+            let (name, value) = seg.split_once('=')?;
+            Some(UrlQueryParam {
+                name: name.to_lowercase(),
+                value: value.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Whether a value matches any named (non-generic) detector — the
+/// ghp_/sk-/xoxb-/AKIA/ya29./sk-ant- family. A value only the entropy family
+/// would claim does not count: bare randomness in a URL parameter is exactly
+/// the noise this gate exists for.
+fn matches_typed_secret_shape(value: &str) -> bool {
+    crate::registry().iter().any(|pattern| {
+        if pattern.generic {
+            return false;
+        }
+        if !pattern.regex.is_match(value) {
+            return false;
+        }
+        pattern.validate.is_none_or(|validate| validate(value))
+    })
+}
+
+/// The three-condition noise rule for one query parameter: the name is not a
+/// known secret name, the value is short or low-entropy, and the value matches
+/// no typed detector. All three must hold — a typed prefix or a known name
+/// keeps the finding at its detector severity.
+fn low_signal_url_param(name: &str, value: &str) -> bool {
+    if KNOWN_URL_CREDENTIAL_NAMES.contains(&name) {
+        return false;
+    }
+    let weak = value.len() < 16 || calculate_entropy(value) < 3.2;
+    weak && !matches_typed_secret_shape(value)
+}
+
+/// Whether a query name belongs to the credential class the detector itself
+/// matches (token/key/secret/password).
+fn url_param_looks_credential_named(name: &str) -> bool {
+    name.contains("token")
+        || name.contains("key")
+        || name.contains("secret")
+        || name.contains("password")
+}
+
+/// Downgrade a credential_in_url finding to info when every credential-named
+/// query parameter in the URL is low-signal — tracking and session params that
+/// merely share the name shape. One high-signal parameter keeps the detector
+/// severity. The type and stored value are untouched.
+fn classify_credential_in_url(hit: &mut Hit) {
+    if hit.type_name != "credential_in_url" {
+        return;
+    }
+    let mut candidates = 0;
+    for param in url_query_params(&hit.value) {
+        if !url_param_looks_credential_named(&param.name) {
+            continue;
+        }
+        candidates += 1;
+        if !low_signal_url_param(&param.name, &param.value) {
+            return;
+        }
+    }
+    if candidates == 0 {
+        return;
+    }
+    hit.severity = "info".to_string();
+    hit.description
+        .push_str(" — low-signal URL parameter — name or value does not meet credential shape");
 }
 
 #[cfg(test)]

@@ -5074,3 +5074,164 @@ mod verify_wave10_port {
         assert_eq!(hit.value, value);
     }
 }
+
+mod verify_wave11_port {
+    use super::verify_port::*;
+    use super::*;
+    use crate::verify::ProbeRequest;
+    use base64::Engine;
+
+    fn b64url_json(v: &str) -> String {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.as_bytes())
+    }
+
+    fn make_jwt(payload: &str) -> String {
+        format!(
+            "{}.{}.{}",
+            b64url_json(r#"{"alg":"HS256","typ":"JWT"}"#),
+            b64url_json(payload),
+            "S".repeat(12)
+        )
+    }
+
+    #[test]
+    fn credential_in_url_noise_gate_downgrades_low_signal_params() {
+        let body = concat!(
+            r#"var a = "https://x.test/cb?utm_token=abAB12abAB12";"#,
+            "\n",
+            r#"var b = "https://x.test/cb?token=ghp_aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3";"#,
+            "\n",
+            r#"var c = "https://x.test/cb?api_key=A3fJ9kL2mN4pQ6r7sT8uV1wX";"#,
+            "\n",
+            r#"var d = "https://x.test/cb?state=x7Kp2mN9qR4sT7uV1wXyZ&auth_token=abAB12abAB12";"#,
+            "\n"
+        );
+        let hits = scan(body);
+        let urls: Vec<&Hit> = hits
+            .iter()
+            .filter(|hit| hit.type_name == "credential_in_url")
+            .collect();
+        assert_eq!(urls.len(), 4, "got {hits:?}");
+
+        let sev_of = |needle: &str| -> &Hit {
+            urls.iter()
+                .find(|hit| hit.value.contains(needle))
+                .unwrap_or_else(|| panic!("no credential_in_url containing {needle}"))
+        };
+
+        let utm = sev_of("utm_token");
+        assert_eq!(utm.severity, "info", "{utm:?}");
+        assert!(
+            utm.description.contains("low-signal URL parameter"),
+            "{utm:?}"
+        );
+
+        assert_ne!(sev_of("token=ghp_").severity, "info");
+        assert_ne!(sev_of("api_key=").severity, "info");
+
+        let state = sev_of("state=");
+        assert_eq!(state.severity, "info", "{state:?}");
+    }
+
+    #[test]
+    fn jwt_classifier_expires_test_issuers_and_notes_no_expiry() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let cases: Vec<(&str, String, &str, &str)> = vec![
+            (
+                "expired",
+                format!(
+                    r#"{{"role":"user","iss":"https://idp.example-corp.com","exp":{}}}"#,
+                    now - 86400
+                ),
+                "medium",
+                "JWT expired at",
+            ),
+            (
+                "test issuer",
+                format!(
+                    r#"{{"role":"user","iss":"http://localhost:8080","exp":{}}}"#,
+                    now + 86400
+                ),
+                "info",
+                "JWT from test/local issuer",
+            ),
+            (
+                "no expiry prod",
+                r#"{"role":"user","iss":"https://idp.example-corp.com"}"#.to_string(),
+                "high",
+                "no expiry — permanent credential",
+            ),
+            (
+                "future exp prod",
+                format!(
+                    r#"{{"role":"user","iss":"https://idp.example-corp.com","exp":{}}}"#,
+                    now + 86400
+                ),
+                "high",
+                "",
+            ),
+        ];
+        for (name, payload, want_sev, want_note) in cases {
+            let jwt = make_jwt(&payload);
+            let hits = scan(&format!("token: \"{jwt}\";"));
+            let hit = hits
+                .iter()
+                .find(|hit| hit.type_name == "jwt")
+                .unwrap_or_else(|| panic!("{name}: no jwt hit in {hits:?}"));
+            assert_eq!(hit.severity, want_sev, "{name}: {hit:?}");
+            if !want_note.is_empty() {
+                assert!(
+                    hit.description.contains(want_note),
+                    "{name}: {} missing {want_note}",
+                    hit.description
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn private_key_pem_findings_carry_the_key_type_note() {
+        // The Rust side has no rsa/der crates, so the note is type-only — the
+        // same degradation the Go side takes when DER parsing fails.
+        let hits = scan("-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA7xYz9QwErTyUiOp12\n-----END RSA PRIVATE KEY-----\n");
+        let hit = hits
+            .iter()
+            .find(|hit| hit.type_name == "private_key_pem")
+            .unwrap_or_else(|| panic!("no private_key_pem hit: {hits:?}"));
+        assert!(hit.description.contains("RSA private key"), "{hit:?}");
+        assert!(hit.description.contains("rotate immediately"), "{hit:?}");
+
+        for (header, want) in [
+            ("EC PRIVATE KEY", "EC private key"),
+            ("OPENSSH PRIVATE KEY", "OpenSSH private key"),
+            ("PRIVATE KEY", "PKCS#8 private key"),
+        ] {
+            let note = crate::note::note_private_key_pem(&format!("-----BEGIN {header}-----"));
+            assert!(note.contains(want), "{header}: {note}");
+            assert!(note.contains("rotate immediately"), "{header}: {note}");
+        }
+    }
+
+    #[test]
+    fn aws_access_key_without_secret_reports_inconclusive() {
+        let mut fake = vfake(|_request: &ProbeRequest| None);
+        let out = verdicts(
+            &[cand("aws_access_key_id", "AKIAIOSFODNN7EXAMPLE")],
+            &mut fake,
+        );
+        assert_eq!(out.len(), 1);
+        assert!(!out[0].verified);
+        assert!(
+            out[0].detail.contains("cannot verify without both parts"),
+            "{:?}",
+            out[0].detail
+        );
+        assert!(
+            fake.requests.is_empty(),
+            "an unpaired key must not be dialed"
+        );
+    }
+}

@@ -935,8 +935,12 @@ pub fn check(
         "aws_access_key_id" => {
             if candidate.secret.is_empty() {
                 // An access key id alone cannot be signed with, so there is nothing to
-                // ask AWS — reported as not verified rather than guessed at.
-                return (false, "no paired secret in this scan".to_string());
+                // ask AWS — reported as inconclusive rather than guessed at.
+                return (
+                    false,
+                    "aws_secret_access_key not found in same body — cannot verify without both parts"
+                        .to_string(),
+                );
             }
             crate::verify_aws::verify_pair(
                 &candidate.value,
@@ -1434,6 +1438,20 @@ pub fn jwt_claim_string(token: &str, claim: &str) -> String {
         .and_then(|value| value.as_str())
         .unwrap_or("")
         .to_string()
+}
+
+/// A numeric JWT claim (`exp`, `iat`, `nbf`). Absent or non-numeric claims
+/// report `None` so callers can tell "no exp" from "exp: 0".
+pub fn jwt_claim_i64(token: &str, claim: &str) -> Option<i64> {
+    let parts: Vec<&str> = token.split('.').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(parts[1])
+        .ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&payload).ok()?;
+    claims.get(claim)?.as_i64()
 }
 
 /// The project label from a service-role JWT: `ref` when present, else the host in

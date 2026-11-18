@@ -1323,24 +1323,45 @@ func validResendToken(value string) bool {
 	return digit && letter
 }
 
-// jwtClaimString decodes a JWT's payload and returns one string claim. Only the
-// payload is read — no signature check, because the job is to label and route the
-// value, not to establish that it is live.
-func jwtClaimString(token, claim string) string {
+// jwtClaims decodes a JWT's payload once; jwtClaimString and jwtClaimInt64 are
+// the typed views over it. Only the payload is read — no signature check,
+// because the job is to label and route the value, not to establish that it is
+// live.
+func jwtClaims(token string) map[string]any {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		return ""
+		return nil
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return ""
+		return nil
 	}
 	var claims map[string]any
 	if err := json.Unmarshal(raw, &claims); err != nil {
-		return ""
+		return nil
 	}
+	return claims
+}
+
+func jwtClaimString(token, claim string) string {
+	claims := jwtClaims(token)
 	s, _ := claims[claim].(string)
 	return s
+}
+
+// jwtClaimInt64 reads a numeric claim (exp, iat, nbf). Absent or non-numeric
+// claims report false so callers can tell "no exp" from "exp: 0".
+func jwtClaimInt64(token, claim string) (int64, bool) {
+	claims := jwtClaims(token)
+	switch v := claims[claim].(type) {
+	case float64:
+		return int64(v), true
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return n, true
+		}
+	}
+	return 0, false
 }
 
 // splitLongLine splits a line longer than maxLineLength into chunks at token boundaries
@@ -1572,6 +1593,112 @@ func bumpSecretSeverity(severity string) string {
 	default:
 		return severity
 	}
+}
+
+// knownURLCredentialNames are the query-parameter names that are credential
+// names in their own right. A param outside this set needs a credential-grade
+// value before the finding keeps its severity.
+var knownURLCredentialNames = map[string]bool{
+	"token": true, "api_key": true, "apikey": true, "secret": true,
+	"access_token": true, "auth": true, "password": true, "passwd": true,
+	"key": true, "client_secret": true, "refresh_token": true, "bearer": true,
+	"authorization": true, "x-api-key": true, "private_key": true,
+	"session": true, "sid": true, "jwt": true, "credential": true,
+}
+
+// urlQueryParam is one name=value pair from a URL's query string.
+type urlQueryParam struct {
+	name  string
+	value string
+}
+
+// urlQueryParams extracts the query pairs from a credential_in_url match. The
+// stored value is the URL itself; pairs are split on ? and &, names lowercased.
+func urlQueryParams(raw string) []urlQueryParam {
+	q := raw
+	if i := strings.IndexAny(q, "?&"); i >= 0 {
+		q = q[i+1:]
+	} else {
+		return nil
+	}
+	var out []urlQueryParam
+	for _, seg := range strings.Split(q, "&") {
+		eq := strings.Index(seg, "=")
+		if eq < 0 {
+			continue
+		}
+		out = append(out, urlQueryParam{
+			name:  strings.ToLower(seg[:eq]),
+			value: seg[eq+1:],
+		})
+	}
+	return out
+}
+
+// matchesTypedSecretShape reports whether a value matches any named (non-generic)
+// detector — the ghp_/sk-/xoxb-/AKIA/ya29./sk-ant- family. A value that only the
+// entropy family would claim does not count: bare randomness in a URL parameter
+// is exactly the noise this gate exists for.
+func matchesTypedSecretShape(value string) bool {
+	for i := range patterns {
+		p := &patterns[i]
+		if p.generic {
+			continue
+		}
+		if !p.regex.MatchString(value) {
+			continue
+		}
+		if p.validator != nil && !p.validator(value) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// lowSignalURLParam applies the three-condition noise rule to one query
+// parameter: the name is not a known secret name, the value is short or
+// low-entropy, and the value matches no typed detector. All three must hold —
+// a typed prefix or a known name keeps the finding at its detector severity.
+func lowSignalURLParam(name, value string) bool {
+	if knownURLCredentialNames[name] {
+		return false
+	}
+	weak := len(value) < 16 || calculateEntropy(value) < 3.2
+	return weak && !matchesTypedSecretShape(value)
+}
+
+// urlParamLooksCredentialNamed reports whether a query name belongs to the
+// credential class the detector itself matches (token/key/secret/password).
+func urlParamLooksCredentialNamed(name string) bool {
+	return strings.Contains(name, "token") || strings.Contains(name, "key") ||
+		strings.Contains(name, "secret") || strings.Contains(name, "password")
+}
+
+// classifyCredentialInURL downgrades a credential_in_url finding to info when
+// every credential-named query parameter in the URL is low-signal — tracking
+// and session params that merely share the name shape. One high-signal
+// parameter keeps the detector severity. The type and the stored value are
+// untouched.
+func classifyCredentialInURL(f *Secret) {
+	if f.Type != "credential_in_url" {
+		return
+	}
+	candidates := 0
+	for _, prm := range urlQueryParams(f.Value) {
+		if !urlParamLooksCredentialNamed(prm.name) {
+			continue
+		}
+		candidates++
+		if !lowSignalURLParam(prm.name, prm.value) {
+			return
+		}
+	}
+	if candidates == 0 {
+		return
+	}
+	f.Severity = "info"
+	f.Description += " — low-signal URL parameter — name or value does not meet credential shape"
 }
 
 // validCloudflareAPIToken bounds the scoped token the way the provider issues
@@ -1847,6 +1974,20 @@ func extractSecrets(body []byte, sourceURL string, typedOnly bool) []Secret {
 		}
 	}
 	secrets = deduped
+
+	// Data-quality classifiers: URL-credential noise, JWT expiry/issuer and the
+	// PEM key-type note all run on the deduplicated set, before the Supabase
+	// re-tag (a service_role JWT must still reach critical regardless of what
+	// the JWT classifier made of its claims).
+	for i := range secrets {
+		classifyCredentialInURL(&secrets[i])
+		classifyJWT(&secrets[i])
+		if secrets[i].Type == "private_key_pem" {
+			if note := notePrivateKeyPEM(secrets[i].Value); note != "" {
+				secrets[i].Description += " — " + note
+			}
+		}
+	}
 
 	// A Supabase service_role key is an API key with row-level security switched
 	// off; it travels in the same JWT shape as every other token, so the upgrade
