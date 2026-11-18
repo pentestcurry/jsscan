@@ -207,13 +207,59 @@ fn is_executable(path: &Path) -> bool {
     path.is_file()
 }
 
+/// The browser command line, built apart from `render` so a test can assert the
+/// flags without a browser.
+///
+/// The host pin and the cookies are both scoped to the target: `--host-resolver-rules`
+/// pins the URL's host to the address the caller's netguard resolved, and the
+/// cookies are `name=value` pairs Chrome sends to the pinned origin — never to a
+/// host the resolver rules did not map.
+fn chrome_args(
+    user_dir: &Path,
+    raw_url: &str,
+    pin_ip: &str,
+    auth_cookies: &[String],
+) -> Vec<String> {
+    let mut args = vec![
+        "--headless=new".to_string(),
+        "--disable-gpu".to_string(),
+        "--no-sandbox".to_string(),
+        "--disable-dev-shm-usage".to_string(),
+        "--no-first-run".to_string(),
+        "--disable-extensions".to_string(),
+        "--disable-background-networking".to_string(),
+        "--virtual-time-budget=5000".to_string(),
+        format!("--user-data-dir={}", user_dir.display()),
+        "--dump-dom".to_string(),
+    ];
+    if !pin_ip.is_empty() {
+        if let Some(host) = host_of(raw_url) {
+            args.push(format!("--host-resolver-rules=MAP {host} {pin_ip}"));
+        }
+    }
+    for cookie in auth_cookies {
+        let cookie = cookie.trim();
+        if !cookie.is_empty() {
+            args.push(format!("--cookie={cookie}"));
+        }
+    }
+    args.push(raw_url.to_string());
+    args
+}
+
 /// Load `raw_url` and return the DOM the browser built.
 ///
 /// `pin_ip`, when set, pins the URL's host to that address with `--host-resolver-rules`,
 /// so the browser resolves the host the way the caller's netguard just did instead of
 /// asking DNS again and making a rebind possible. The caller resolves; this function
 /// never does.
-pub fn render(browser: &str, raw_url: &str, pin_ip: &str, timeout: Duration) -> Result<String> {
+pub fn render(
+    browser: &str,
+    raw_url: &str,
+    pin_ip: &str,
+    auth_cookies: &[String],
+    timeout: Duration,
+) -> Result<String> {
     if browser.trim().is_empty() {
         return Err(anyhow!("no browser"));
     }
@@ -231,26 +277,10 @@ pub fn render(browser: &str, raw_url: &str, pin_ip: &str, timeout: Duration) -> 
     std::fs::create_dir_all(&user_dir)?;
 
     let mut command = Command::new(browser);
-    command
-        .arg("--headless=new")
-        .arg("--disable-gpu")
-        .arg("--no-sandbox")
-        .arg("--disable-dev-shm-usage")
-        .arg("--no-first-run")
-        .arg("--disable-extensions")
-        .arg("--disable-background-networking")
-        .arg("--virtual-time-budget=5000")
-        .arg(format!("--user-data-dir={}", user_dir.display()))
-        .arg("--dump-dom");
-    if !pin_ip.is_empty() {
-        if let Some(host) = host_of(raw_url) {
-            command.arg(format!("--host-resolver-rules=MAP {host} {pin_ip}"));
-        }
+    for arg in chrome_args(&user_dir, raw_url, pin_ip, auth_cookies) {
+        command.arg(arg);
     }
-    command
-        .arg(raw_url)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     // Its own process group, so the deadline can take the browser's children with it; a
     // browser that hangs must not outlive the call.
@@ -412,7 +442,7 @@ mod tests {
 
     #[test]
     fn rendering_without_a_browser_is_an_error() {
-        assert!(render("", "https://example.com/", "", Duration::from_secs(1)).is_err());
+        assert!(render("", "https://example.com/", "", &[], Duration::from_secs(1)).is_err());
     }
 
     #[cfg(unix)]
@@ -423,6 +453,7 @@ mod tests {
             &browser.to_string_lossy(),
             "https://example.com/",
             "",
+            &[],
             Duration::from_secs(20),
         )
         .expect_err("cap");
@@ -438,6 +469,7 @@ mod tests {
             &browser.to_string_lossy(),
             "https://example.com/",
             "",
+            &[],
             Duration::from_secs(10),
         )
         .expect("render");
@@ -454,6 +486,7 @@ mod tests {
             &browser.to_string_lossy(),
             "https://example.com/",
             "",
+            &[],
             Duration::from_millis(300),
         );
         assert!(result.is_err(), "a hang is an error, not an empty page");
@@ -471,5 +504,40 @@ mod tests {
         let error = find().expect_err("refused");
         std::env::remove_var("JSSCAN_BROWSER");
         assert!(error.to_string().contains("not a readable file"), "{error}");
+    }
+
+    #[test]
+    fn chrome_args_carry_cookies_before_the_url_and_keep_the_pin() {
+        let dir = Path::new("/tmp/jsscan-render-test");
+        let args = chrome_args(
+            dir,
+            "https://app.example.com/",
+            "93.184.216.34",
+            &[
+                "session=abc".to_string(),
+                " ".to_string(),
+                "theme=dark".to_string(),
+            ],
+        );
+        let joined = args.join(" ");
+        assert!(joined.contains("--cookie=session=abc"), "{args:?}");
+        assert!(joined.contains("--cookie=theme=dark"), "{args:?}");
+        assert!(
+            joined.contains("--host-resolver-rules=MAP app.example.com 93.184.216.34"),
+            "{args:?}"
+        );
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("https://app.example.com/")
+        );
+        let url_at = args
+            .iter()
+            .position(|a| a == "https://app.example.com/")
+            .expect("url arg present");
+        let cookie_at = args
+            .iter()
+            .position(|a| a == "--cookie=session=abc")
+            .expect("cookie arg present");
+        assert!(cookie_at < url_at, "cookies precede the URL: {args:?}");
     }
 }

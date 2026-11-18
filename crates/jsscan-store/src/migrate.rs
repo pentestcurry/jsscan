@@ -324,6 +324,7 @@ CREATE TABLE scan_secrets_v2 (
   token_meta_json TEXT NOT NULL DEFAULT '{}',
   policy_status TEXT NOT NULL DEFAULT 'UNCLASSIFIED',
   verified INTEGER, verify_detail TEXT NOT NULL DEFAULT '',
+  domain_count INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (scan_id, type, value)
 )"#,
         [],
@@ -345,10 +346,10 @@ CREATE TABLE scan_secrets_v2 (
         r#"
 INSERT INTO scan_secrets_v2
   (scan_id,type,value,context,source_url,line_number,severity,description,entropy,confidence,note,
-   occurrences,ast_sink_type,enclosing_symbol_path,webpack_module_id,token_meta_json,policy_status,verified,verify_detail)
+   occurrences,ast_sink_type,enclosing_symbol_path,webpack_module_id,token_meta_json,policy_status,verified,verify_detail,domain_count)
 SELECT s.scan_id,s.type,s.value,s.context,s.source_url,s.line_number,s.severity,s.description,s.entropy,s.confidence,s.note,
        g.occ,
-       {ast},{path},{module},{meta},{policy},{verified},{detail}
+       {ast},{path},{module},{meta},{policy},{verified},{detail},{domain}
   FROM (SELECT scan_id,type,value, MIN(rowid) AS keep_rowid, COUNT(*) AS occ
           FROM scan_secrets GROUP BY scan_id,type,value) g
   JOIN scan_secrets s ON s.rowid = g.keep_rowid"#,
@@ -359,6 +360,7 @@ SELECT s.scan_id,s.type,s.value,s.context,s.source_url,s.line_number,s.severity,
         policy = pick("policy_status", "'UNCLASSIFIED'"),
         verified = pick("verified", "NULL"),
         detail = pick("verify_detail", "''"),
+        domain = pick("domain_count", "0"),
     );
     tx.execute(&copy_sql, []).context("copy secrets")?;
     tx.execute("DROP TABLE scan_secrets", [])

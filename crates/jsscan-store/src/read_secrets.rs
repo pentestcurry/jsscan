@@ -26,8 +26,8 @@ pub fn load_secrets(store: &Store, scan_id: &str) -> Result<Vec<SecretRow>> {
     let mut stmt = conn.prepare(
         "SELECT type, value, context, source_url, line_number, severity, description, entropy,
                 confidence, note, verified, verify_detail, ast_sink_type, enclosing_symbol_path,
-                webpack_module_id, token_meta_json, policy_status, occurrences
-         FROM scan_secrets WHERE scan_id=? ORDER BY severity DESC, type",
+                webpack_module_id, token_meta_json, policy_status, occurrences, domain_count
+         FROM scan_secrets WHERE scan_id=? ORDER BY severity DESC, type, domain_count",
     )?;
 
     let rows = stmt.query_map([scan_id], |row| {
@@ -51,6 +51,7 @@ pub fn load_secrets(store: &Store, scan_id: &str) -> Result<Vec<SecretRow>> {
             token_meta_json: read_text(row, 15)?,
             policy_status: read_text(row, 16)?,
             occurrences: row.get::<_, i64>(17)?.max(0) as u32,
+            domain_count: row.get::<_, i64>(18)?.max(0) as u32,
             ..SecretRow::default()
         })
     })?;

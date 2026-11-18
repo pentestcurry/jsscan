@@ -42,8 +42,8 @@ pub use read_evidence::{
 };
 pub use read_findings::{load_findings, load_findings_with_rollup, FindingRollup};
 pub use read_scan::{
-    auth_configured, evidence_count, load_exclusions, load_hosts, load_names, load_nuclei,
-    load_params, scan_domain,
+    auth_configured, auth_cookies, evidence_count, load_exclusions, load_hosts, load_names,
+    load_nuclei, load_params, scan_domain,
 };
 pub use read_secrets::{load_secrets, secret_rollup, secret_verdict_counts};
 pub use read_table::{load_module_exports, load_source_names, load_table};

@@ -48,7 +48,7 @@ func TestFindRefusesANamedBrowserThatIsNotThere(t *testing.T) {
 }
 
 func TestRenderRefusesWithoutABrowser(t *testing.T) {
-	if _, err := Render(context.Background(), "", "https://example.com/", "", time.Second); err == nil {
+	if _, err := Render(context.Background(), "", "https://example.com/", "", nil, time.Second); err == nil {
 		t.Error("rendered with no browser, want an error")
 	}
 }
@@ -57,7 +57,7 @@ func TestRenderRefusesWithoutABrowser(t *testing.T) {
 // what keeps a browser pass from becoming a memory problem.
 func TestRenderCapsOutput(t *testing.T) {
 	b := stub(t, `dd if=/dev/zero bs=1048576 count=10 2>/dev/null | tr '\0' 'x'`)
-	_, err := Render(context.Background(), b, "https://example.com/", "", 20*time.Second)
+	_, err := Render(context.Background(), b, "https://example.com/", "", nil, 20*time.Second)
 	if err == nil || !strings.Contains(err.Error(), "exceeded") {
 		t.Errorf("err = %v, want an output-cap error", err)
 	}
@@ -67,7 +67,7 @@ func TestRenderCapsOutput(t *testing.T) {
 // Chrome is chatty, and a rendered document is the point of the call.
 func TestRenderReturnsTheDOMItGot(t *testing.T) {
 	b := stub(t, `printf '<html><body><a href="/next">next</a></body></html>'`)
-	out, err := Render(context.Background(), b, "https://example.com/", "", 10*time.Second)
+	out, err := Render(context.Background(), b, "https://example.com/", "", nil, 10*time.Second)
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
@@ -84,11 +84,36 @@ func TestRenderKillsTheProcessGroupOnTimeout(t *testing.T) {
 	// makes the parent's death take it with it.
 	b := stub(t, `sleep 60 & sleep 60`)
 	start := time.Now()
-	out, err := Render(context.Background(), b, "https://example.com/", "", 300*time.Millisecond)
+	out, err := Render(context.Background(), b, "https://example.com/", "", nil, 300*time.Millisecond)
 	if err == nil {
 		t.Errorf("returned %q, want a timeout error", out)
 	}
 	if elapsed := time.Since(start); elapsed > 15*time.Second {
 		t.Errorf("took %s; the deadline did not preempt the browser", elapsed)
+	}
+}
+
+// The cookie flags must sit before the URL, and the host pin must still be
+// there: a cookie is only safe because the resolver rules already bound the
+// browser to the address netguard chose.
+func TestChromeArgsCarryCookiesBeforeTheURL(t *testing.T) {
+	args := chromeArgs("/tmp/profile", "https://app.example.com/", "93.184.216.34", []string{"session=abc", "theme=dark"})
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--cookie=session=abc") {
+		t.Errorf("missing session cookie in %v", args)
+	}
+	if !strings.Contains(joined, "--cookie=theme=dark") {
+		t.Errorf("missing theme cookie in %v", args)
+	}
+	if !strings.Contains(joined, "--host-resolver-rules=MAP app.example.com 93.184.216.34") {
+		t.Errorf("host pin missing in %v", args)
+	}
+	if args[len(args)-1] != "https://app.example.com/" {
+		t.Errorf("URL must be last, got %v", args[len(args)-1])
+	}
+	for i, a := range args {
+		if a == "--cookie=session=abc" && i > len(args)-2 {
+			t.Errorf("cookie must precede the URL: %v", args)
+		}
 	}
 }

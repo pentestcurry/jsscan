@@ -669,9 +669,17 @@ func (s *Store) insertSecretsTx(tx *sql.Tx, id string, secrets []SecretRow) erro
 		return err
 	}
 	defer func() { _ = stmt.Close() }()
+	upd, err := tx.Prepare(domainCountRefresh)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = upd.Close() }()
 	for _, sec := range secrets {
 		sink, sym, mod, meta, pol := secretDefaults(sec)
 		if _, err := stmt.Exec(id, sec.Type, sec.Value, sec.Context, sec.SourceURL, sec.LineNumber, sec.Severity, sec.Description, sec.Entropy, sec.Confidence, sec.Note, sink, sym, mod, meta, pol); err != nil {
+			return err
+		}
+		if err := refreshDomainCount(tx, upd, sec); err != nil {
 			return err
 		}
 	}

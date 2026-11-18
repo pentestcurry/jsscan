@@ -461,6 +461,10 @@ pub const ADDED_COLUMNS: &[&str] = &[
     // the probe failing — and the difference decides whether the row belongs
     // in a report as a dead key or an unanswered question.
     r#"ALTER TABLE scan_secrets ADD COLUMN verify_detail TEXT NOT NULL DEFAULT ''"#,
+    // Cross-domain repeat count for the unnamed entropy family: how many
+    // distinct scans hold the same value. Typed detectors stay 0; the Secrets
+    // tab sorts repeats last. The stored value is never modified.
+    r#"ALTER TABLE scan_secrets ADD COLUMN domain_count INTEGER NOT NULL DEFAULT 0"#,
     // Which identity the differential replay compared the primary against. A
     // role-versus-role replay is an IDOR test; an unauthenticated one is a
     // broken-access-control test, and a reader cannot tell them apart without

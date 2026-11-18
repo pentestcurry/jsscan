@@ -537,3 +537,69 @@ fn findings_and_params_share_one_flush() {
         .expect("count");
     assert_eq!((findings, params), (1, 1));
 }
+
+#[test]
+fn domain_count_tracks_cross_scan_repeats() {
+    let dir = TestDir::new();
+    let store = open(&dir);
+
+    let value = "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z".to_string();
+    for id in ["dc-scan-1", "dc-scan-2", "dc-scan-3"] {
+        create(&store, id);
+        let mut writer = BatchWriter::new(store.clone(), id, 100, Duration::from_secs(30));
+        writer
+            .add_secret(SecretRow {
+                r#type: "high_entropy_string".to_string(),
+                value: value.clone(),
+                severity: "low".to_string(),
+                ..SecretRow::default()
+            })
+            .expect("add");
+        writer.close().expect("close");
+    }
+
+    for id in ["dc-scan-1", "dc-scan-2", "dc-scan-3"] {
+        let count: i64 = store
+            .read_db()
+            .query_row(
+                "SELECT domain_count FROM scan_secrets WHERE scan_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .expect("domain_count");
+        assert_eq!(
+            count, 3,
+            "scan {id}: every row reports the cross-scan count"
+        );
+    }
+}
+
+#[test]
+fn domain_count_leaves_typed_detectors_at_zero() {
+    let dir = TestDir::new();
+    let store = open(&dir);
+
+    for id in ["dc-typed-1", "dc-typed-2"] {
+        create(&store, id);
+        let mut writer = BatchWriter::new(store.clone(), id, 100, Duration::from_secs(30));
+        writer
+            .add_secret(SecretRow {
+                r#type: "github_token".to_string(),
+                value: "ghp_abcdefghijklmnopqrstuvwxyz0123456789".to_string(),
+                severity: "critical".to_string(),
+                ..SecretRow::default()
+            })
+            .expect("add");
+        writer.close().expect("close");
+    }
+
+    let count: i64 = store
+        .read_db()
+        .query_row(
+            "SELECT domain_count FROM scan_secrets WHERE scan_id = 'dc-typed-1'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("domain_count");
+    assert_eq!(count, 0, "typed detectors are never repeat-counted");
+}

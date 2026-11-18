@@ -165,6 +165,17 @@ func (s *server) handleRender(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The scan's session cookies ride along so the render sees the authenticated
+	// DOM the crawl saw; name=value pairs are the shape Chrome's --cookie takes.
+	var authCookies []string
+	if sc.Options.AuthConfig != nil {
+		for _, c := range sc.Options.AuthConfig.Cookies {
+			if c.Name != "" {
+				authCookies = append(authCookies, c.Name+"="+c.Value)
+			}
+		}
+	}
+
 	hosts := renderTargets(sc, body.Hosts, maxRenderHosts)
 	outs := make([]renderOutcome, 0, len(hosts))
 	var canaryRows []platform.FindingRow
@@ -184,7 +195,7 @@ func (s *server) handleRender(w http.ResponseWriter, r *http.Request) {
 			outs = append(outs, renderOutcome{Host: host, Error: rerr.Error()})
 			continue
 		}
-		dom, rerr := render.Render(r.Context(), browser, url, ips[0].String(), render.DefaultTimeout)
+		dom, rerr := render.Render(r.Context(), browser, url, ips[0].String(), authCookies, render.DefaultTimeout)
 		if rerr != nil {
 			outs = append(outs, renderOutcome{Host: host, Error: rerr.Error()})
 			continue
@@ -197,13 +208,13 @@ func (s *server) handleRender(w http.ResponseWriter, r *http.Request) {
 				canaryWarnings = append(canaryWarnings, fmt.Sprintf("%s: the generated canary already occurs in the baseline DOM; fragment feed skipped", host))
 			} else {
 				fedA := url + "#jsscan=" + canaryA
-				domA, aerr := render.Render(r.Context(), browser, fedA, ips[0].String(), render.DefaultTimeout)
+				domA, aerr := render.Render(r.Context(), browser, fedA, ips[0].String(), authCookies, render.DefaultTimeout)
 				if aerr != nil {
 					canaryWarnings = append(canaryWarnings, fmt.Sprintf("%s: canary feed A failed: %v", host, aerr))
 				} else if len(render.FindCanary(domA, canaryA)) > 0 {
 					canaryB := render.NewCanary()
 					fedB := url + "#jsscan=" + canaryB
-					domB, berr := render.Render(r.Context(), browser, fedB, ips[0].String(), render.DefaultTimeout)
+					domB, berr := render.Render(r.Context(), browser, fedB, ips[0].String(), authCookies, render.DefaultTimeout)
 					if berr != nil {
 						canaryWarnings = append(canaryWarnings, fmt.Sprintf("%s: canary feed B failed: %v", host, berr))
 					} else {

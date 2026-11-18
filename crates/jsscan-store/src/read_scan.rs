@@ -481,6 +481,40 @@ pub fn auth_configured(store: &Store, scan_id: &str) -> Result<bool> {
     Ok(configured)
 }
 
+/// The scan's session cookies as `name=value` pairs, for callers that hand the
+/// browser the operator's login — the render pass is the only one.
+///
+/// `auth_config` stays opaque everywhere else; this reads just the cookie list and
+/// drops anything that is not a named pair, so a malformed row renders anonymously
+/// rather than failing.
+pub fn auth_cookies(store: &Store, scan_id: &str) -> Result<Vec<String>> {
+    let raw: Option<String> = store
+        .read_db()
+        .query_row(
+            "SELECT options_json FROM scans WHERE id=?1",
+            [scan_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let mut cookies = Vec::new();
+    if let Some(options) = raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()) {
+        if let Some(list) = options
+            .get("auth_config")
+            .and_then(|auth| auth.get("cookies"))
+            .and_then(Value::as_array)
+        {
+            for cookie in list {
+                let name = cookie.get("name").and_then(Value::as_str).unwrap_or("");
+                let value = cookie.get("value").and_then(Value::as_str).unwrap_or("");
+                if !name.is_empty() {
+                    cookies.push(format!("{name}={value}"));
+                }
+            }
+        }
+    }
+    Ok(cookies)
+}
+
 /// `ScopeStats`: alive hosts after out-of-scope removal, plus the two exclusion counts
 /// that mean different things — patterns written and hosts actually matched.
 fn scope_stats(hosts: &[HostRow], excluded_patterns: usize) -> Value {

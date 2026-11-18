@@ -315,6 +315,10 @@ CREATE INDEX IF NOT EXISTS idx_net_runs_created ON net_runs(created_at DESC);
 	// the probe failing — and the difference decides whether the row belongs
 	// in a report as a dead key or an unanswered question.
 	_, _ = s.db.Exec(`ALTER TABLE scan_secrets ADD COLUMN verify_detail TEXT NOT NULL DEFAULT ''`)
+	// Cross-domain repeat count for the unnamed entropy family: how many
+	// distinct scans hold the same value. Typed detectors are never counted —
+	// the column stays 0 for them and the Secrets tab sorts repeats last.
+	_, _ = s.db.Exec(`ALTER TABLE scan_secrets ADD COLUMN domain_count INTEGER NOT NULL DEFAULT 0`)
 	// Which identity the differential replay compared the primary against. A
 	// role-versus-role replay is an IDOR test; an unauthenticated one is a
 	// broken-access-control test, and a reader cannot tell them apart without
@@ -706,6 +710,7 @@ CREATE TABLE scan_secrets_v2 (
   token_meta_json TEXT NOT NULL DEFAULT '{}',
   policy_status TEXT NOT NULL DEFAULT 'UNCLASSIFIED',
   verified INTEGER, verify_detail TEXT NOT NULL DEFAULT '',
+  domain_count INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (scan_id, type, value)
 )`); err != nil {
 		return fmt.Errorf("create v2 secrets table: %w", err)
@@ -725,10 +730,10 @@ CREATE TABLE scan_secrets_v2 (
 	copySQL := fmt.Sprintf(`
 INSERT INTO scan_secrets_v2
   (scan_id,type,value,context,source_url,line_number,severity,description,entropy,confidence,note,
-   occurrences,ast_sink_type,enclosing_symbol_path,webpack_module_id,token_meta_json,policy_status,verified,verify_detail)
+   occurrences,ast_sink_type,enclosing_symbol_path,webpack_module_id,token_meta_json,policy_status,verified,verify_detail,domain_count)
 SELECT s.scan_id,s.type,s.value,s.context,s.source_url,s.line_number,s.severity,s.description,s.entropy,s.confidence,s.note,
        g.occ,
-       %s,%s,%s,%s,%s,%s,%s
+       %s,%s,%s,%s,%s,%s,%s,%s
   FROM (SELECT scan_id,type,value, MIN(rowid) AS keep_rowid, COUNT(*) AS occ
           FROM scan_secrets GROUP BY scan_id,type,value) g
   JOIN scan_secrets s ON s.rowid = g.keep_rowid`,
@@ -738,7 +743,8 @@ SELECT s.scan_id,s.type,s.value,s.context,s.source_url,s.line_number,s.severity,
 		col("token_meta_json", "'{}'"),
 		col("policy_status", "'UNCLASSIFIED'"),
 		col("verified", "NULL"),
-		col("verify_detail", "''"))
+		col("verify_detail", "''"),
+		col("domain_count", "0"))
 	if _, err := tx.Exec(copySQL); err != nil {
 		return fmt.Errorf("copy secrets: %w", err)
 	}

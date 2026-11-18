@@ -2825,6 +2825,9 @@
               <label class="field">Rate Limit (req/s)
                 <input type="number" name="nuclei_rate_limit" placeholder="50" min="1" />
               </label>
+              <label class="field" title="Stop the crawl after this many consecutive pages that added no new secrets, routes or parameters — the automatic stop for a site whose URL space never empties.">Stall pages — stop after N empty pages (0 = never)
+                <input type="number" name="stall_pages" placeholder="0" min="0" />
+              </label>
               <label class="field">Timeout (seconds)
                 <input type="number" name="nuclei_timeout" placeholder="15" min="1" />
               </label>
@@ -2953,6 +2956,7 @@
       sources: state.allSources || [],
       tools: state.allTools || [],
       skip_nuclei: fd.has("run_nuclei") ? fd.get("run_nuclei") !== "1" : false,
+      stall_pages: parseInt(fd.get("stall_pages") || "0", 10) || 0,
     };
 
     // Auth config
@@ -5290,7 +5294,7 @@
     const byValue = new Map();
     for (const s of secrets) {
       const key = s.type + " " + s.value;
-      if (!byValue.has(key)) byValue.set(key, { type: s.type, value: s.value, severity: s.severity, verified: s.verified, verify_detail: s.verify_detail, files: new Set(), sources: [], occurrences: 0 });
+      if (!byValue.has(key)) byValue.set(key, { type: s.type, value: s.value, severity: s.severity, verified: s.verified, verify_detail: s.verify_detail, domain_count: s.domain_count || 0, files: new Set(), sources: [], occurrences: 0 });
       const entry = byValue.get(key);
       if (s.source_url) entry.files.add(s.source_url);
       if (entry.sources.length < 4) entry.sources.push(s.source_url);
@@ -5374,7 +5378,7 @@
               <tr>
                 <td>${esc(s.type)}</td>
                 <td class="sev-${esc(s.severity || "")}">${esc(s.severity || "")}</td>
-                <td class="secret-value"><code>${esc(s.value)}</code></td>
+                <td class="secret-value"><code>${esc(s.value)}</code>${s.type === "high_entropy_string" && (s.domain_count || 0) >= 5 ? ` <span class="badge count" title="This value appears on ${s.domain_count} distinct scanned domains">×${s.domain_count} domains</span>` : ""}</td>
                 <td class="hide-sm">${s.verified === true ? `<span class="badge sev-critical">live</span>` : s.verified === false ? `<span class="badge sev-low" title="${esc(s.verify_detail || "the check did not confirm the credential")}">not confirmed</span>` : `<span class="muted">—</span>`}</td>
                 <td class="hide-sm">${s.occurrences} place(s)</td>
                 <td class="hide-sm"></td>
@@ -5385,7 +5389,7 @@
               <tr>
                 <td>${esc(s.type)}</td>
                 <td class="sev-${esc(s.severity)}">${esc(s.severity || "")}</td>
-                <td class="secret-value"><code>${esc(s.value)}</code></td>
+                <td class="secret-value"><code>${esc(s.value)}</code>${s.type === "high_entropy_string" && (s.domain_count || 0) >= 5 ? ` <span class="badge count" title="This value appears on ${s.domain_count} distinct scanned domains">×${s.domain_count} domains</span>` : ""}</td>
                 <td class="hide-sm">${s.verified === true
                   ? `<span class="badge sev-critical">live</span>`
                   : s.verified === false

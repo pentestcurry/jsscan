@@ -55,6 +55,10 @@ pub fn handler(store: &Store, request: &Request, id: &str) -> Response {
         }
     };
 
+    // The scan's session cookies ride along so the render sees the authenticated
+    // DOM the crawl saw; the store hands back name=value pairs.
+    let auth_cookies = jsscan_store::auth_cookies(store, id).unwrap_or_default();
+
     let hosts = match jsscan_store::load_hosts(store, id) {
         Ok(rows) => rows,
         Err(error) => return Response::json(500, json!({ "error": error.to_string() })),
@@ -101,6 +105,7 @@ pub fn handler(store: &Store, request: &Request, id: &str) -> Response {
             &browser,
             &page_url,
             &pin,
+            &auth_cookies,
             jsscan_render::DEFAULT_TIMEOUT,
         ) {
             Ok(dom) => dom,
@@ -120,6 +125,7 @@ pub fn handler(store: &Store, request: &Request, id: &str) -> Response {
                 host,
                 &page_url,
                 &pin,
+                &auth_cookies,
                 &dom,
                 &mut canary_rows,
                 &mut collected_warnings,
@@ -245,11 +251,13 @@ fn warnings(shell: &Value) -> Vec<String> {
 
 /// Two distinct inert tokens into the URL fragment; the same structural context must appear
 /// under both before a row is recorded.
+#[allow(clippy::too_many_arguments)]
 fn canary_feed(
     browser: &str,
     host: &str,
     page_url: &str,
     pin: &str,
+    auth_cookies: &[String],
     baseline: &str,
     rows: &mut Vec<FindingRow>,
     warnings: &mut Vec<String>,
@@ -262,7 +270,13 @@ fn canary_feed(
         return;
     }
     let fed_a = format!("{page_url}#jsscan={canary_a}");
-    let dom_a = match jsscan_render::render(browser, &fed_a, pin, jsscan_render::DEFAULT_TIMEOUT) {
+    let dom_a = match jsscan_render::render(
+        browser,
+        &fed_a,
+        pin,
+        auth_cookies,
+        jsscan_render::DEFAULT_TIMEOUT,
+    ) {
         Ok(dom) => dom,
         Err(error) => {
             warnings.push(format!("{host}: canary feed A failed: {error}"));
@@ -276,7 +290,13 @@ fn canary_feed(
 
     let canary_b = jsscan_render::new_canary();
     let fed_b = format!("{page_url}#jsscan={canary_b}");
-    let dom_b = match jsscan_render::render(browser, &fed_b, pin, jsscan_render::DEFAULT_TIMEOUT) {
+    let dom_b = match jsscan_render::render(
+        browser,
+        &fed_b,
+        pin,
+        auth_cookies,
+        jsscan_render::DEFAULT_TIMEOUT,
+    ) {
         Ok(dom) => dom,
         Err(error) => {
             warnings.push(format!("{host}: canary feed B failed: {error}"));

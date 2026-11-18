@@ -54,27 +54,15 @@ func Find() (string, error) {
 	return "", fmt.Errorf("no headless browser found: install chromium, or set JSSCAN_BROWSER to a Chrome/Chromium/Edge binary")
 }
 
-// Render loads rawURL and returns the DOM the browser built.
+// chromeArgs builds the browser command line. It is separate from Render so a
+// test can assert the flags without a browser.
 //
-// pinIP, when set, pins the URL's host to that address with --host-resolver-rules, so
-// the browser resolves the host the way netguard just did instead of asking DNS again
-// and making a rebind possible. The caller resolves; this function never does.
-func Render(ctx context.Context, browser, rawURL, pinIP string, timeout time.Duration) (string, error) {
-	if strings.TrimSpace(browser) == "" {
-		return "", fmt.Errorf("no browser")
-	}
-	if timeout <= 0 {
-		timeout = DefaultTimeout
-	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	userDir, err := os.MkdirTemp("", "jsscan-render-")
-	if err != nil {
-		return "", err
-	}
-	defer os.RemoveAll(userDir)
-
+// The host pin and the cookies are both scoped to the target: --host-resolver-rules
+// pins the URL's host to the address netguard resolved, so a redirect to another
+// host is not followed to a different address, and the cookies are only meaningful
+// for the pinned origin — Chrome sends them to the site the URL names, never to a
+// host the resolver rules did not map.
+func chromeArgs(userDir, rawURL, pinIP string, authCookies []string) []string {
 	args := []string{
 		"--headless=new",
 		"--disable-gpu",
@@ -92,7 +80,37 @@ func Render(ctx context.Context, browser, rawURL, pinIP string, timeout time.Dur
 			args = append(args, "--host-resolver-rules=MAP "+u.Hostname()+" "+pinIP)
 		}
 	}
+	for _, c := range authCookies {
+		if strings.TrimSpace(c) != "" {
+			args = append(args, "--cookie="+c)
+		}
+	}
 	args = append(args, rawURL)
+	return args
+}
+
+// Render loads rawURL and returns the DOM the browser built.
+//
+// pinIP, when set, pins the URL's host to that address with --host-resolver-rules, so
+// the browser resolves the host the way netguard just did instead of asking DNS again
+// and making a rebind possible. The caller resolves; this function never does.
+func Render(ctx context.Context, browser, rawURL, pinIP string, authCookies []string, timeout time.Duration) (string, error) {
+	if strings.TrimSpace(browser) == "" {
+		return "", fmt.Errorf("no browser")
+	}
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	userDir, err := os.MkdirTemp("", "jsscan-render-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(userDir)
+
+	args := chromeArgs(userDir, rawURL, pinIP, authCookies)
 
 	cmd := exec.CommandContext(ctx, browser, args...)
 	configureExecProcGroup(cmd)

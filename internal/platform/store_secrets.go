@@ -164,6 +164,25 @@ func secretVerifyContext(r SecretRow) map[string]string {
 	return ctx
 }
 
+// domainCountRefresh recomputes, for every stored row carrying the value, how
+// many distinct scans hold that high-entropy string. Typed detectors are never
+// touched — their domain_count stays 0 — and the stored value itself is never
+// modified; only the ranking metadata changes.
+const domainCountRefresh = `UPDATE scan_secrets
+SET domain_count = (
+  SELECT COUNT(DISTINCT scan_id) FROM scan_secrets
+  WHERE type = 'high_entropy_string' AND value = ?1
+)
+WHERE type = 'high_entropy_string' AND value = ?1`
+
+func refreshDomainCount(tx *sql.Tx, upd *sql.Stmt, sec SecretRow) error {
+	if sec.Type != "high_entropy_string" {
+		return nil
+	}
+	_, err := upd.Exec(sec.Value)
+	return err
+}
+
 func (s *Store) InsertSecrets(id string, secrets []SecretRow) error {
 	if len(secrets) == 0 {
 		return nil
@@ -182,9 +201,17 @@ func (s *Store) InsertSecrets(id string, secrets []SecretRow) error {
 		return err
 	}
 	defer func() { _ = stmt.Close() }()
+	upd, err := tx.Prepare(domainCountRefresh)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = upd.Close() }()
 	for _, sec := range secrets {
 		sink, sym, mod, meta, pol := secretDefaults(sec)
 		if _, err := stmt.Exec(id, sec.Type, sec.Value, sec.Context, sec.SourceURL, sec.LineNumber, sec.Severity, sec.Description, sec.Entropy, sec.Confidence, sec.Note, sink, sym, mod, meta, pol); err != nil {
+			return err
+		}
+		if err := refreshDomainCount(tx, upd, sec); err != nil {
 			return err
 		}
 	}
@@ -215,8 +242,8 @@ func secretDefaults(sec SecretRow) (sink, sym, mod, meta, pol string) {
 func (s *Store) loadSecrets(ctx context.Context, id string) ([]SecretRow, error) {
 	rows, err := s.readDB().QueryContext(ctx, `
 SELECT type, value, context, source_url, line_number, severity, description, entropy, confidence, note, verified, verify_detail,
- ast_sink_type, enclosing_symbol_path, webpack_module_id, token_meta_json, policy_status, occurrences
-FROM scan_secrets WHERE scan_id=? ORDER BY severity DESC, type`, id)
+ ast_sink_type, enclosing_symbol_path, webpack_module_id, token_meta_json, policy_status, occurrences, domain_count
+FROM scan_secrets WHERE scan_id=? ORDER BY severity DESC, type, domain_count`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -226,7 +253,7 @@ FROM scan_secrets WHERE scan_id=? ORDER BY severity DESC, type`, id)
 		var s SecretRow
 		var verified sql.NullInt64
 		if err := rows.Scan(&s.Type, &s.Value, &s.Context, &s.SourceURL, &s.LineNumber, &s.Severity, &s.Description, &s.Entropy, &s.Confidence, &s.Note, &verified, &s.VerifyDetail,
-			&s.ASTSinkType, &s.SymbolPath, &s.ModuleID, &s.TokenMeta, &s.Policy, &s.Occurrences); err != nil {
+			&s.ASTSinkType, &s.SymbolPath, &s.ModuleID, &s.TokenMeta, &s.Policy, &s.Occurrences, &s.DomainCount); err != nil {
 			return nil, err
 		}
 		if verified.Valid {

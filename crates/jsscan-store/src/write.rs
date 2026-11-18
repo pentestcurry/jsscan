@@ -120,6 +120,15 @@ pub(crate) fn insert_secrets_tx(
   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
   ON CONFLICT(scan_id, type, value) DO UPDATE SET occurrences = scan_secrets.occurrences + 1",
     )?;
+    // Cross-domain repeat count for the entropy family: recomputed for every
+    // row carrying the value on each insert, so earlier scans' rows catch up.
+    // Typed detectors are never touched and stored values never change.
+    let mut domain_stmt = tx.prepare(
+        "UPDATE scan_secrets SET domain_count = (
+           SELECT COUNT(DISTINCT scan_id) FROM scan_secrets
+           WHERE type = 'high_entropy_string' AND value = ?1
+         ) WHERE type = 'high_entropy_string' AND value = ?1",
+    )?;
     for row in rows {
         let (sink, symbol, module, meta, policy) = secret_defaults(row);
         stmt.execute(params![
@@ -140,6 +149,9 @@ pub(crate) fn insert_secrets_tx(
             meta,
             policy,
         ])?;
+        if row.r#type == "high_entropy_string" {
+            domain_stmt.execute(params![row.value])?;
+        }
     }
     Ok(())
 }
