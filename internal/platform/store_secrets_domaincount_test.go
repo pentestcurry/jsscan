@@ -84,3 +84,38 @@ func TestDomainCountLeavesTypedDetectorsAtZero(t *testing.T) {
 		t.Errorf("typed detector domain_count = %d, want 0", rows[0].DomainCount)
 	}
 }
+
+// credential_in_url repeats across scans get the same cross-domain count —
+// tracking params (?state=…, ?ref=…) are the same noise problem as unnamed
+// entropy, so the column tracks both types.
+func TestDomainCountTracksCredentialInURL(t *testing.T) {
+	s := openDomainCountTestStore(t)
+
+	const value = "https://app.example.com/cb?state=x7Kp2mQ9vR4tY8uI1oP3aS6dF0gH"
+	for _, id := range []string{"ciu-scan-1", "ciu-scan-2", "ciu-scan-3"} {
+		if _, err := s.CreateScan(id, Options{Domain: "example.com"}); err != nil {
+			t.Fatalf("create scan %s: %v", id, err)
+		}
+		err := s.InsertSecrets(id, []SecretRow{{
+			Type:     "credential_in_url",
+			Value:    value,
+			Severity: "medium",
+		}})
+		if err != nil {
+			t.Fatalf("insert secrets for %s: %v", id, err)
+		}
+	}
+
+	for _, id := range []string{"ciu-scan-1", "ciu-scan-2", "ciu-scan-3"} {
+		rows, err := s.GetScanSecrets(id)
+		if err != nil {
+			t.Fatalf("GetScanSecrets %s: %v", id, err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("scan %s: want 1 secret row, got %d", id, len(rows))
+		}
+		if rows[0].DomainCount != 3 {
+			t.Errorf("scan %s: domain_count = %d, want 3", id, rows[0].DomainCount)
+		}
+	}
+}

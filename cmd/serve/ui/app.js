@@ -5384,7 +5384,7 @@
               <tr>
                 <td>${esc(s.type)}</td>
                 <td class="sev-${esc(s.severity || "")}">${esc(s.severity || "")}</td>
-                <td class="secret-value"><code>${esc(s.value)}</code>${s.type === "high_entropy_string" && (s.domain_count || 0) >= 5 ? ` <span class="badge count" title="This value appears on ${s.domain_count} distinct scanned domains">×${s.domain_count} domains</span>` : ""}</td>
+                <td class="secret-value"><code>${esc(s.value)}</code>${(s.type === "high_entropy_string" || s.type === "credential_in_url") && (s.domain_count || 0) >= 5 ? ` <span class="badge count" title="This value appears on ${s.domain_count} distinct scanned domains">×${s.domain_count} domains</span>` : ""}</td>
                 <td class="hide-sm">${s.verified === true ? `<span class="badge sev-critical">live</span>` : s.verified === false ? `<span class="badge sev-low" title="${esc(s.verify_detail || "the check did not confirm the credential")}">not confirmed</span>` : `<span class="muted">—</span>`}</td>
                 <td class="hide-sm">${s.occurrences} place(s)</td>
                 <td class="hide-sm"></td>
@@ -5395,7 +5395,7 @@
               <tr>
                 <td>${esc(s.type)}</td>
                 <td class="sev-${esc(s.severity)}">${esc(s.severity || "")}</td>
-                <td class="secret-value"><code>${esc(s.value)}</code>${s.type === "high_entropy_string" && (s.domain_count || 0) >= 5 ? ` <span class="badge count" title="This value appears on ${s.domain_count} distinct scanned domains">×${s.domain_count} domains</span>` : ""}</td>
+                <td class="secret-value"><code>${esc(s.value)}</code>${(s.type === "high_entropy_string" || s.type === "credential_in_url") && (s.domain_count || 0) >= 5 ? ` <span class="badge count" title="This value appears on ${s.domain_count} distinct scanned domains">×${s.domain_count} domains</span>` : ""}</td>
                 <td class="hide-sm">${s.verified === true
                   ? `<span class="badge sev-critical">live</span>`
                   : s.verified === false

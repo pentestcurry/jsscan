@@ -603,3 +603,39 @@ fn domain_count_leaves_typed_detectors_at_zero() {
         .expect("domain_count");
     assert_eq!(count, 0, "typed detectors are never repeat-counted");
 }
+
+#[test]
+fn domain_count_tracks_credential_in_url() {
+    let dir = TestDir::new();
+    let store = open(&dir);
+
+    let value = "https://app.example.com/cb?state=x7Kp2mQ9vR4tY8uI1oP3aS6dF0gH".to_string();
+    for id in ["ciu-scan-1", "ciu-scan-2", "ciu-scan-3"] {
+        create(&store, id);
+        let mut writer = BatchWriter::new(store.clone(), id, 100, Duration::from_secs(30));
+        writer
+            .add_secret(SecretRow {
+                r#type: "credential_in_url".to_string(),
+                value: value.clone(),
+                severity: "medium".to_string(),
+                ..SecretRow::default()
+            })
+            .expect("add");
+        writer.close().expect("close");
+    }
+
+    for id in ["ciu-scan-1", "ciu-scan-2", "ciu-scan-3"] {
+        let count: i64 = store
+            .read_db()
+            .query_row(
+                "SELECT domain_count FROM scan_secrets WHERE scan_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .expect("domain_count");
+        assert_eq!(
+            count, 3,
+            "scan {id}: every credential_in_url row reports the cross-scan count"
+        );
+    }
+}

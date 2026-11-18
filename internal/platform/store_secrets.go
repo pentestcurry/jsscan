@@ -165,18 +165,19 @@ func secretVerifyContext(r SecretRow) map[string]string {
 }
 
 // domainCountRefresh recomputes, for every stored row carrying the value, how
-// many distinct scans hold that high-entropy string. Typed detectors are never
-// touched — their domain_count stays 0 — and the stored value itself is never
-// modified; only the ranking metadata changes.
+// many distinct scans hold that repeat-prone value. The entropy family and
+// credential_in_url are tracked — other typed detectors are never touched —
+// and the stored value itself is never modified; only the ranking metadata
+// changes.
 const domainCountRefresh = `UPDATE scan_secrets
 SET domain_count = (
   SELECT COUNT(DISTINCT scan_id) FROM scan_secrets
-  WHERE type = 'high_entropy_string' AND value = ?1
+  WHERE type IN ('high_entropy_string', 'credential_in_url') AND value = ?1
 )
-WHERE type = 'high_entropy_string' AND value = ?1`
+WHERE type IN ('high_entropy_string', 'credential_in_url') AND value = ?1`
 
 func refreshDomainCount(tx *sql.Tx, upd *sql.Stmt, sec SecretRow) error {
-	if sec.Type != "high_entropy_string" {
+	if sec.Type != "high_entropy_string" && sec.Type != "credential_in_url" {
 		return nil
 	}
 	_, err := upd.Exec(sec.Value)
