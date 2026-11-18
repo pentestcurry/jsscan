@@ -174,6 +174,16 @@ var extendedPatterns = []pattern{
 		description: "npm registry token in a .npmrc",
 		validator:   validNPMRCAuthToken,
 	},
+	{
+		// A Google OAuth2 access token: an opaque string under the ya29.
+		// prefix. The prefix is exclusive to Google-issued tokens, so the
+		// shape alone is the signal; the tokeninfo endpoint verifies it.
+		regex:       regexp.MustCompile(`\bya29\.[A-Za-z0-9._\-]{20,200}`),
+		typeName:    "google_oauth_token",
+		severity:    "high",
+		description: "Google OAuth2 access token",
+		validator:   validGoogleOAuthToken,
+	},
 }
 
 // entropyPattern is the unnamed-credential family, and it is the last entry
@@ -355,4 +365,19 @@ func validHTTPBasicAuth(v string) bool {
 
 func validNPMRCAuthToken(v string) bool {
 	return len(v) == 40 && strings.HasPrefix(v, "npm_")
+}
+
+func validGoogleOAuthToken(v string) bool {
+	rest, ok := strings.CutPrefix(v, "ya29.")
+	if !ok || len(rest) < 20 || len(rest) > 200 {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
+			c != '.' && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
 }

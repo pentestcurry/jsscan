@@ -159,7 +159,7 @@ var verifierChecks = []Check{
 		Headers: map[string]string{"Notion-Version": "2022-06-28"},
 	},
 	{
-		Types:      []string{"datadog_access_token"},
+		Types:      []string{"datadog_access_token", "datadog_api_key"},
 		URLFunc:    func() string { return datadogValidateURL },
 		AuthHeader: "DD-API-KEY",
 	},
@@ -209,6 +209,11 @@ var verifierChecks = []Check{
 		URLFunc:    func() string { return anthropicModelsURL },
 		AuthHeader: "x-api-key",
 		Headers:    map[string]string{"anthropic-version": "2023-06-01"},
+		// Anthropic checks auth before request shape, so a bad key answers
+		// authentication_error; a 400/429 without that marker is inconclusive,
+		// not a dead-credential claim.
+		FailureBody: "authentication_error",
+		DocURL:      "https://docs.anthropic.com/en/api/errors",
 	},
 	{
 		Types:      []string{"notion_integration_secret"},
@@ -424,6 +429,33 @@ var verifierChecks = []Check{
 		FailureBody: "API_KEY_INVALID",
 		DocURL:      "https://firebase.google.com/docs/firestore/reference/rest",
 	},
+	{
+		// Google OAuth2 access tokens: the tokeninfo endpoint is the
+		// read-only "who am I" for them; a bad token answers invalid_token.
+		Types:       []string{"google_oauth_token"},
+		URLFunc:     func() string { return googleTokeninfoURL },
+		QueryParam:  "access_token",
+		FailureBody: "invalid_token",
+		DocURL:      "https://developers.google.com/identity/protocols/oauth2/web-server",
+	},
+	{
+		// Cloudflare API tokens have a purpose-built verify route; a bad
+		// token answers success:false.
+		Types:      []string{"cloudflare_api_token"},
+		URLFunc:    func() string { return cloudflareVerifyURL },
+		AuthHeader: "Authorization", AuthPrefix: "Bearer ",
+		FailureBody: `"success":false`,
+		DocURL:      "https://developers.cloudflare.com/api/resources/user/subresources/tokens/methods/verify/",
+	},
+	{
+		// Discord bot tokens: users/@me with the Bot scheme is the identity
+		// GET; a bad token answers 401 with its own error body.
+		Types:      []string{"discord_bot_token"},
+		URLFunc:    func() string { return discordUsersMeURL },
+		AuthHeader: "Authorization", AuthPrefix: "Bot ",
+		FailureBody: "401: Unauthorized",
+		DocURL:      "https://discord.com/developers/docs/reference",
+	},
 }
 
 // failureFixtures are the decisive failure bodies. Each is the provider's own
@@ -440,6 +472,10 @@ var failureFixtures = map[string]string{
 	"contentful_personal_access_token": `{"message":"An access token is required.","sys":{"id":"AccessTokenInvalid","type":"Error"}}`,
 	"okta_api_token":                   `{"errorCode":"E0000011","errorSummary":"Invalid Token provided"}`,
 	"firebase_web_api_key":             `{"error":{"code":400,"message":"API_KEY_INVALID","status":"INVALID_ARGUMENT"}}`,
+	"anthropic_api_key":                `{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}`,
+	"google_oauth_token":               `{"error":"invalid_token","error_description":"Invalid Value"}`,
+	"cloudflare_api_token":             `{"success":false,"errors":[{"code":9109,"message":"Invalid access token"}],"messages":[],"result":null}`,
+	"discord_bot_token":                `{"message":"401: Unauthorized","code":0}`,
 }
 
 // unpinnedFailureBodies are the rows whose provider error body the research has

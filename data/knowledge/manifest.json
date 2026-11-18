@@ -1,5 +1,5 @@
 {
-  "built_at": "2026-11-17T00:00:00Z",
+  "built_at": "2026-11-18T00:00:00Z",
   "packs": {
     "jsdetect": {
       "counts": {
@@ -13,10 +13,10 @@
         "state_changing": 0
       },
       "file": "jsdetect/catalog.json",
-      "knowledge_version": "jsdetect-20261117-fa227bcf0487",
+      "knowledge_version": "jsdetect-20261118-fa227bcf0487",
       "rows": 17,
       "schema_version": 1,
-      "sha256": "959210e9295b1a9ec802388460ae584b320cf89f943ca13f3417398e3616df90"
+      "sha256": "fd4cb9da975ad784b2ec2817662c37a40017ab0ebe5016cd1eca5890bd960762"
     },
     "netvapt": {
       "counts": {
@@ -30,12 +30,12 @@
         "state_changing": 82
       },
       "file": "netvapt/catalog.json",
-      "knowledge_version": "netvapt-20261117-553709190b76",
+      "knowledge_version": "netvapt-20261118-553709190b76",
       "rows": 1628,
       "schema_version": 1,
-      "sha256": "328b835bb8066550067e9b38bfa36f911bc84ea8378dd10c6269eadfffa27a9f"
+      "sha256": "07a2acb47a1f38515f9fc5dd04ea91fa133d948a5f30b50d196e99a31c5d5066"
     }
   },
   "schema_version": 1,
-  "source_digest": "e760319e7bb6d278cf3f859db31943a94ffb848304fc10d6818e4b52b3f4afbd"
+  "source_digest": "a4c0c73fa1c21012fcae85a793708239fba73bb0277126c1d6cb5c801faf99b2"
 }

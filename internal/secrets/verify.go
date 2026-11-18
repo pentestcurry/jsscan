@@ -139,6 +139,14 @@ var verifiableTypes = map[string]bool{
 	"firebase_web_api_key":          true,
 	"auth0_client_secret":           true,
 	"dockerhub_access_token":        true,
+	// The 2026-11 token batch: Google OAuth access tokens verify through the
+	// tokeninfo endpoint, Cloudflare API tokens through the purpose-built
+	// verify route, Discord bot tokens through users/@me, and the Datadog API
+	// key shares the validate endpoint its access token already uses.
+	"google_oauth_token":   true,
+	"cloudflare_api_token": true,
+	"discord_bot_token":    true,
+	"datadog_api_key":      true,
 	// Deliberately absent from the long tail: microsoft_teams_webhook (a
 	// webhook answers a GET with an error whether or not it is live, and the
 	// only way to know is to post, which the rules forbid), the keyword-
@@ -235,6 +243,14 @@ var (
 	// exchange (POST /v2/users/login, PAT as the basic-auth password); it is
 	// a var so the provider test can point it at httptest.
 	dockerHubLoginURL = "https://hub.docker.com/v2/users/login"
+
+	// The 2026-11 batch. googleTokeninfoURL takes the token as the
+	// access_token query parameter; cloudflareVerifyURL is the
+	// purpose-built token check; discordUsersMeURL is the bot identity GET.
+	// All vars so provider tests point them at httptest.
+	googleTokeninfoURL  = "https://www.googleapis.com/oauth2/v1/tokeninfo"
+	cloudflareVerifyURL = "https://api.cloudflare.com/client/v4/user/tokens/verify"
+	discordUsersMeURL   = "https://discord.com/api/v10/users/@me"
 )
 
 // supabaseRESTURL builds the PostgREST root for a project ref; a test swaps it for a
@@ -396,8 +412,14 @@ func (c Candidate) provider() string {
 		return "gitlab"
 	case "notion_api_token":
 		return "notion"
-	case "datadog_access_token":
+	case "datadog_access_token", "datadog_api_key":
 		return "datadog"
+	case "google_oauth_token":
+		return "google"
+	case "cloudflare_api_token":
+		return "cloudflare"
+	case "discord_bot_token":
+		return "discord"
 	case "openrouter_api_key":
 		return "openrouter"
 	case "groq_api_key":
@@ -473,6 +495,15 @@ func (c Candidate) check(ctx context.Context, client *http.Client, limiter *prov
 		return verifyAWSPair(ctx, client, c.Value, c.Secret)
 
 	case "slack_token":
+		// auth.test only speaks for bot and user tokens (and app-level
+		// tokens); the xoxa/xoxr/xoxs shapes the detector also claims have no
+		// read-only check, so they are skipped rather than probed into a
+		// misleading rejection.
+		lower := strings.ToLower(c.Value)
+		if !strings.HasPrefix(lower, "xoxb-") && !strings.HasPrefix(lower, "xoxp-") &&
+			!strings.HasPrefix(lower, "xoxs-") && !strings.HasPrefix(lower, "xapp-") {
+			return false, "token prefix has no read-only check (xoxb/xoxp/xoxs/xapp only)"
+		}
 		req, err = http.NewRequestWithContext(ctx, http.MethodPost, slackAuthTestURL, nil)
 		if err != nil {
 			return false, "build error"

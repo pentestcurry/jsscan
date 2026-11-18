@@ -30,6 +30,10 @@
 //! `decode.go` — base64 blobs, `String.fromCharCode`, escapes and fold chains. A
 //! body that ships its config as a base64 blob therefore yields nothing yet.
 
+use std::sync::OnceLock;
+
+use regex::Regex;
+
 use crate::b64::{base64_blob_pattern, decode_base64_text};
 use crate::decode::decode_chunk;
 use crate::entropy::{calculate_entropy, entropy_ok, CFG_ENTROPY_FLOOR, ENTROPY_THRESHOLD};
@@ -80,6 +84,31 @@ fn cap_decoded_severity(severity: &str) -> &'static str {
         "critical" | "high" => "medium",
         "medium" => "medium",
         _ => "low",
+    }
+}
+
+static CLIENT_BUILD_PREFIX: OnceLock<Regex> = OnceLock::new();
+
+/// The build-time env prefixes that inline a value into every visitor's
+/// bundle: Vite's `VITE_*`, Next.js's `NEXT_PUBLIC_*`, CRA's `REACT_APP_*`
+/// and Expo's `EXPO_PUBLIC_*`.
+#[allow(clippy::expect_used)]
+fn client_build_prefix_re() -> &'static Regex {
+    CLIENT_BUILD_PREFIX.get_or_init(|| {
+        Regex::new(r"\b(?:VITE_|NEXT_PUBLIC_|REACT_APP_|EXPO_PUBLIC_)[A-Z0-9_]+")
+            .expect("client-build prefix regex")
+    })
+}
+
+/// A value under a client-build env prefix is public by construction, so the
+/// finding escalates one tier. Critical and unknown severities pass through.
+fn bump_secret_severity(severity: &str) -> String {
+    match severity {
+        "info" => "low".to_string(),
+        "low" => "medium".to_string(),
+        "medium" => "high".to_string(),
+        "high" => "critical".to_string(),
+        other => other.to_string(),
     }
 }
 
@@ -232,6 +261,15 @@ impl<'a> State<'a> {
             }
             if self.cfg_like {
                 description.push_str(" (from config-like file)");
+            }
+            // A value assigned under a client-build env prefix is public by
+            // construction: the build ships the literal to every visitor, so
+            // the finding escalates one tier and says why. The generic
+            // entropy family is exempt — it already sits at low and a Vite
+            // bundle is full of env names.
+            if !pattern.generic && client_build_prefix_re().is_match(chunk) {
+                severity = bump_secret_severity(&severity);
+                description.push_str(" (client-build prefix — value is public by construction)");
             }
 
             self.hits.push(Hit {

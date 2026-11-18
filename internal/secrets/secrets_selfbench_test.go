@@ -86,6 +86,11 @@ var benchContexts = map[string]func(string) []byte{
 	"kw:firebase": func(s string) []byte {
 		return []byte(`firebaseConfig={apiKey:"` + s + `",authDomain:"demo.firebaseapp.com"};`)
 	},
+	// Wave 10: the Cloudflare API *token* keyword — distinct from the global
+	// API key, and the only thing that names the scoped credential.
+	"kw:cloudflare_api_token": func(s string) []byte {
+		return []byte(`cloudflare_api_token: "` + s + `";`)
+	},
 }
 
 // selfBenchPEMBody stands in for key material: real base64, mixed character classes.

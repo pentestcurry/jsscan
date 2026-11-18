@@ -142,6 +142,13 @@ pub fn extended_patterns() -> &'static [Pattern] {
                 "npm registry token in a .npmrc",
                 valid_npmrc_auth_token,
             ),
+            built(
+                r"\bya29\.[A-Za-z0-9._\-]{20,200}",
+                "google_oauth_token",
+                "high",
+                "Google OAuth2 access token",
+                valid_google_oauth_token,
+            ),
         ]
     })
 }
@@ -281,4 +288,14 @@ fn valid_http_basic_auth(value: &str) -> bool {
 
 fn valid_npmrc_auth_token(value: &str) -> bool {
     value.len() == 40 && value.starts_with("npm_")
+}
+
+fn valid_google_oauth_token(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("ya29.") else {
+        return false;
+    };
+    (20..=200).contains(&rest.len())
+        && rest
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }

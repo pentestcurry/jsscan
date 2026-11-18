@@ -453,6 +453,16 @@ var corePatterns = []pattern{
 		description: "Cloudflare API key",
 	},
 	{
+		// A Cloudflare API *token* (the scoped credential the dashboard
+		// issues), distinct from the account's global API key: the token
+		// verifies through the purpose-built /user/tokens/verify route.
+		regex:       regexp.MustCompile(`(?i)cloudflare[_-]?api[_-]?token["']?\s*[:=]\s*["']?([a-zA-Z0-9_\-]{30,})["']?`),
+		typeName:    "cloudflare_api_token",
+		severity:    "critical",
+		description: "Cloudflare API token",
+		validator:   validCloudflareAPIToken,
+	},
+	{
 		regex:       regexp.MustCompile(`(?i)cloudflare[_-]?zone[_-]?id["']?\s*[:=]\s*["']?([a-zA-Z0-9]{32})["']?`),
 		typeName:    "cloudflare_zone_id",
 		severity:    "medium",
@@ -1543,6 +1553,44 @@ func capDecodedSeverity(severity string) string {
 	return severity
 }
 
+// clientBuildPrefixRe names the build-time env prefixes that inline a value
+// into every visitor's bundle: Vite's VITE_*, Next.js's NEXT_PUBLIC_*, CRA's
+// REACT_APP_* and Expo's EXPO_PUBLIC_*.
+var clientBuildPrefixRe = regexp.MustCompile(`\b(?:VITE_|NEXT_PUBLIC_|REACT_APP_|EXPO_PUBLIC_)[A-Z0-9_]+`)
+
+// bumpSecretSeverity raises a finding one tier. Unknown or empty severities
+// pass through unchanged.
+func bumpSecretSeverity(severity string) string {
+	switch severity {
+	case "info":
+		return "low"
+	case "low":
+		return "medium"
+	case "medium":
+		return "high"
+	case "high":
+		return "critical"
+	default:
+		return severity
+	}
+}
+
+// validCloudflareAPIToken bounds the scoped token the way the provider issues
+// it: tens of characters from the token alphabet, never a paragraph.
+func validCloudflareAPIToken(v string) bool {
+	if len(v) < 30 || len(v) > 100 {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
+			c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
 // validFirebaseDatabaseURL accepts one lowercase label under one of the two
 // provider domains. The verifier reuses this before building the probe URL, so
 // a crafted value can never aim the request at another host.
@@ -1712,6 +1760,17 @@ func extractSecrets(body []byte, sourceURL string, typedOnly bool) []Secret {
 				}
 				if cfgLike {
 					description += " (from config-like file)"
+				}
+				// A value assigned under a client-build env prefix is public by
+				// construction: Vite inlines VITE_*, Next.js inlines
+				// NEXT_PUBLIC_*, CRA uses REACT_APP_* and Expo uses
+				// EXPO_PUBLIC_*. The build ships the literal to every visitor,
+				// so the finding escalates one tier and says why. The generic
+				// entropy family is exempt — it already sits at low and a
+				// Vite bundle is full of env names.
+				if !p.generic && clientBuildPrefixRe.MatchString(chunk) {
+					severity = bumpSecretSeverity(severity)
+					description += " (client-build prefix — value is public by construction)"
 				}
 
 				found := Secret{

@@ -469,7 +469,7 @@ pub const NO_VALIDATOR: [(&str, &str); 58] = [
 ];
 
 /// Types with no read-only verifier, and the reason.
-pub const NO_VERIFIER: [(&str, &str); 78] = [
+pub const NO_VERIFIER: [(&str, &str); 76] = [
     (
         "cohere_api_key",
         "no read-only identity endpoint is pinned in research 17; the key is detected, not probed",
@@ -671,10 +671,6 @@ pub const NO_VERIFIER: [(&str, &str); 78] = [
         "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
     ),
     (
-        "discord_bot_token",
-        "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
-    ),
-    (
         "bot_token",
         "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
     ),
@@ -692,10 +688,6 @@ pub const NO_VERIFIER: [(&str, &str); 78] = [
     ),
     (
         "cloudflare_zone_id",
-        "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
-    ),
-    (
-        "datadog_api_key",
         "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
     ),
     (

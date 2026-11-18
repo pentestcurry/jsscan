@@ -317,6 +317,13 @@ pub fn core_patterns() -> &'static [Pattern] {
                 "critical",
                 "Cloudflare API key",
             ),
+            built(
+                r#"(?i)cloudflare[_-]?api[_-]?token["']?\s*[:=]\s*["']?([a-zA-Z0-9_\-]{30,})["']?"#,
+                "cloudflare_api_token",
+                "critical",
+                "Cloudflare API token",
+                valid_cloudflare_api_token,
+            ),
             plain(
                 r#"(?i)cloudflare[_-]?zone[_-]?id["']?\s*[:=]\s*["']?([a-zA-Z0-9]{32})["']?"#,
                 "cloudflare_zone_id",
@@ -394,6 +401,15 @@ fn valid_google_oauth_client_secret(value: &str) -> bool {
         return false;
     };
     (20..=60).contains(&body.len()) && is_alnum_dash(body)
+}
+
+/// Bounds the scoped token the way the provider issues it: tens of characters
+/// from the token alphabet, never a paragraph.
+fn valid_cloudflare_api_token(value: &str) -> bool {
+    (30..=100).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
 /// The four dash-separated segments: version, app id, numeric id, opaque body.

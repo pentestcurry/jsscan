@@ -144,6 +144,12 @@ const BITRISE_ME_URL: &str = "https://api.bitrise.io/v0.1/me";
 const FIRESTORE_DOCUMENTS_BASE: &str = "https://firestore.googleapis.com/v1/projects";
 /// The documented PAT validation path for Docker Hub.
 const DOCKERHUB_LOGIN_URL: &str = "https://hub.docker.com/v2/users/login";
+/// Google OAuth2 tokeninfo: the token goes in the access_token query parameter.
+const GOOGLE_TOKENINFO_URL: &str = "https://www.googleapis.com/oauth2/v1/tokeninfo";
+/// Cloudflare's purpose-built API-token verify route.
+const CLOUDFLARE_VERIFY_URL: &str = "https://api.cloudflare.com/client/v4/user/tokens/verify";
+/// Discord's bot identity GET; the token goes in the Authorization header.
+const DISCORD_USERS_ME_URL: &str = "https://discord.com/api/v10/users/@me";
 
 const SLACK_AUTH_TEST_URL: &str = "https://slack.com/api/auth.test";
 const STRIPE_CHARGES_URL: &str = "https://api.stripe.com/v1/charges?limit=1";
@@ -160,7 +166,7 @@ const DISCORD_PROBE_HOSTS: [&str; 4] = [
 ];
 
 /// The decisive failure bodies, each the provider's own error shape.
-pub const FAILURE_FIXTURES: [(&str, &str); 7] = [
+pub const FAILURE_FIXTURES: [(&str, &str); 11] = [
     (
         "pagerduty_token",
         r#"{"error":{"message":"Invalid Input Provided"}}"#,
@@ -186,6 +192,22 @@ pub const FAILURE_FIXTURES: [(&str, &str); 7] = [
     (
         "firebase_web_api_key",
         r#"{"error":{"code":400,"message":"API_KEY_INVALID","status":"INVALID_ARGUMENT"}}"#,
+    ),
+    (
+        "anthropic_api_key",
+        r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#,
+    ),
+    (
+        "google_oauth_token",
+        r#"{"error":"invalid_token","error_description":"Invalid Value"}"#,
+    ),
+    (
+        "cloudflare_api_token",
+        r#"{"success":false,"errors":[{"code":9109,"message":"Invalid access token"}],"messages":[],"result":null}"#,
+    ),
+    (
+        "discord_bot_token",
+        r#"{"message":"401: Unauthorized","code":0}"#,
     ),
 ];
 
@@ -235,7 +257,7 @@ pub const UNPINNED_DOC_URLS: [(&str, &str); 1] = [(
 )];
 
 /// Every type the pass may probe: the table's types plus the special shapes.
-pub const VERIFIABLE: [&str; 59] = [
+pub const VERIFIABLE: [&str; 63] = [
     "github_token",
     "slack_token",
     "stripe_secret_key",
@@ -295,6 +317,14 @@ pub const VERIFIABLE: [&str; 59] = [
     "firebase_web_api_key",
     "auth0_client_secret",
     "dockerhub_access_token",
+    // The 2026-11 token batch: Google OAuth access tokens verify through
+    // tokeninfo, Cloudflare API tokens through the purpose-built verify
+    // route, Discord bot tokens through users/@me, and the Datadog API key
+    // shares the validate endpoint its access token already uses.
+    "google_oauth_token",
+    "cloudflare_api_token",
+    "discord_bot_token",
+    "datadog_api_key",
 ];
 
 /// Is this detector type covered by the active verifier?
@@ -562,7 +592,7 @@ pub fn table() -> &'static [Check] {
                 .bearer("Authorization")
                 .static_headers(&[("Notion-Version", "2022-06-28")]),
             Check::new(
-                &["datadog_access_token"],
+                &["datadog_access_token", "datadog_api_key"],
                 Endpoint::Fixed(DATADOG_VALIDATE_URL),
             )
             .header("DD-API-KEY"),
@@ -593,7 +623,9 @@ pub fn table() -> &'static [Check] {
                 Endpoint::Fixed(ANTHROPIC_MODELS_URL),
             )
             .header("x-api-key")
-            .static_headers(&[("anthropic-version", "2023-06-01")]),
+            .static_headers(&[("anthropic-version", "2023-06-01")])
+            .failure("authentication_error")
+            .doc("https://docs.anthropic.com/en/api/getting-started"),
             Check::new(
                 &["notion_integration_secret"],
                 Endpoint::Fixed(NOTION_USERS_URL),
@@ -738,6 +770,34 @@ pub fn table() -> &'static [Check] {
             // inconclusive: the key works, the data does not.
             .failure("API_KEY_INVALID")
             .doc("https://firebase.google.com/docs/firestore/reference/rest"),
+            Check::new(
+                &["google_oauth_token"],
+                Endpoint::Fixed(GOOGLE_TOKENINFO_URL),
+            )
+            .query("access_token")
+            // A live token returns 200 with the account claims; invalid_token
+            // is the documented invalid-credential body.
+            .failure("invalid_token")
+            .doc("https://developers.google.com/identity/protocols/oauth2/web-server"),
+            Check::new(
+                &["cloudflare_api_token"],
+                Endpoint::Fixed(CLOUDFLARE_VERIFY_URL),
+            )
+            .bearer("Authorization")
+            // Cloudflare wraps every answer in a success envelope; an invalid
+            // token answers 401 with success:false, so that marker is decisive.
+            .failure(r#""success":false"#)
+            .doc(
+                "https://developers.cloudflare.com/api/operations/user-api-tokens-verify-api-token",
+            ),
+            Check::new(
+                &["discord_bot_token"],
+                Endpoint::Fixed(DISCORD_USERS_ME_URL),
+            )
+            .header("Authorization")
+            .prefix("Bot ")
+            .failure("401: Unauthorized")
+            .doc("https://discord.com/developers/docs/topics/oauth2"),
         ]
     })
 }
@@ -853,6 +913,16 @@ pub fn check(
         }
 
         "slack_token" => {
+            // auth.test only accepts the bot/user/app token families — a value
+            // outside them cannot be a live Slack credential.
+            let lower = candidate.value.to_ascii_lowercase();
+            if !(lower.starts_with("xoxb-")
+                || lower.starts_with("xoxp-")
+                || lower.starts_with("xoxs-")
+                || lower.starts_with("xoxapp-"))
+            {
+                return (false, "token prefix has no read-only check".to_string());
+            }
             let request = ProbeRequest {
                 method: "POST".to_string(),
                 url: SLACK_AUTH_TEST_URL.to_string(),

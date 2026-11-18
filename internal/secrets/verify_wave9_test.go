@@ -168,8 +168,8 @@ func TestVerifyAuth0ClientSecret(t *testing.T) {
 	defer func() { auth0DomainAllowed = origAllowed }()
 
 	ctx := map[string]string{
-		"auth0_domain":     srv.URL,
-		"auth0_client_id":  "0123456789abcdef0123456789abcdef",
+		"auth0_domain":    srv.URL,
+		"auth0_client_id": "0123456789abcdef0123456789abcdef",
 	}
 	out := Verify(context.Background(), []Candidate{
 		{Type: "auth0_client_secret", Value: "good", Context: ctx},

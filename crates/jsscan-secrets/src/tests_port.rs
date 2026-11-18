@@ -4802,3 +4802,251 @@ mod knowledge_port {
         (tp, fp, fn_, tn)
     }
 }
+
+// Go's verify_wave10_test.go: the Slack prefix gate, Anthropic status mapping,
+// the Google/Cloudflare/Discord/Datadog identity checks, the client-build
+// escalation and the two new detectors.
+
+mod verify_wave10_port {
+    use super::verify_port::*;
+    use crate::engine::{extract, Hit};
+    use crate::verify::{verify_all, Candidate, ProbeRequest, ProbeResponse, Verdict};
+
+    fn verdict_map(
+        cands: &[Candidate],
+        fake: &mut VFake<impl FnMut(&ProbeRequest) -> Option<ProbeResponse>>,
+    ) -> std::collections::HashMap<String, Verdict> {
+        verify_all(cands, fake, &mut NoDial)
+            .into_iter()
+            .map(|verdict| (verdict.value.clone(), verdict))
+            .collect()
+    }
+
+    #[test]
+    fn slack_prefix_gate_skips_unverifiable_families() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            if header(request, "authorization") == "Bearer xoxb-good" {
+                body(200, r#"{"ok":true,"team":"t"}"#)
+            } else {
+                body(200, r#"{"ok":false,"error":"invalid_auth"}"#)
+            }
+        });
+        let out = verdict_map(
+            &[
+                cand("slack_token", "xoxb-good"),
+                cand("slack_token", "xoxb-dead"),
+                cand("slack_token", "xoxa-notverifiable"),
+            ],
+            &mut fake,
+        );
+        assert!(out["xoxb-good"].verified, "{:?}", out["xoxb-good"]);
+        assert!(!out["xoxb-dead"].verified);
+        let skipped = &out["xoxa-notverifiable"];
+        assert!(!skipped.verified);
+        assert!(skipped.detail.contains("no read-only check"), "{skipped:?}");
+        assert_eq!(fake.requests.len(), 2, "xoxa must not be dialed");
+    }
+
+    #[test]
+    fn anthropic_statuses_map_live_dead_and_inconclusive() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            assert!(!header(request, "x-api-key").is_empty());
+            assert!(!header(request, "anthropic-version").is_empty());
+            match header(request, "x-api-key") {
+                "good" => body(200, r#"{"data":[]}"#),
+                "dead" => body(
+                    401,
+                    r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#,
+                ),
+                "limited" => ok(429),
+                _ => body(
+                    400,
+                    r#"{"type":"error","error":{"type":"invalid_request_error"}}"#,
+                ),
+            }
+        });
+        let out = verdict_map(
+            &[
+                cand("anthropic_api_key", "good"),
+                cand("anthropic_api_key", "dead"),
+                cand("anthropic_api_key", "limited"),
+                cand("anthropic_api_key", "badshape"),
+            ],
+            &mut fake,
+        );
+        assert!(out["good"].verified, "{:?}", out["good"]);
+        assert!(!out["dead"].verified);
+        for value in ["limited", "badshape"] {
+            let verdict = &out[value];
+            assert!(!verdict.verified, "{verdict:?}");
+            assert!(
+                verdict.detail.contains("inconclusive"),
+                "{value} = {verdict:?}, want inconclusive"
+            );
+        }
+    }
+
+    #[test]
+    fn google_oauth_token_verifies_through_tokeninfo() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            let token = request
+                .url
+                .split("access_token=")
+                .nth(1)
+                .unwrap_or("")
+                .split('&')
+                .next()
+                .unwrap_or("");
+            match token {
+                "good" => body(
+                    200,
+                    r#"{"aud":"123","scope":"openid","email":"a@b.c","expires_in":"3000"}"#,
+                ),
+                "dead" => body(
+                    400,
+                    r#"{"error":"invalid_token","error_description":"Invalid Value"}"#,
+                ),
+                _ => ok(500),
+            }
+        });
+        let out = verdict_map(
+            &[
+                cand("google_oauth_token", "good"),
+                cand("google_oauth_token", "dead"),
+                cand("google_oauth_token", "oops"),
+            ],
+            &mut fake,
+        );
+        assert!(out["good"].verified, "{:?}", out["good"]);
+        assert!(!out["dead"].verified);
+        let oops = &out["oops"];
+        assert!(!oops.verified);
+        assert!(oops.detail.contains("inconclusive"), "{oops:?}");
+    }
+
+    #[test]
+    fn cloudflare_api_token_verifies_through_the_verify_route() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            assert!(
+                request.url.contains("/user/tokens/verify"),
+                "{}",
+                request.url
+            );
+            match header(request, "authorization") {
+                "Bearer good" => body(
+                    200,
+                    r#"{"result":{"id":"t1","status":"active"},"success":true,"errors":[]}"#,
+                ),
+                _ => body(
+                    400,
+                    r#"{"success":false,"errors":[{"code":9109,"message":"Invalid access token"}],"messages":[],"result":null}"#,
+                ),
+            }
+        });
+        let out = verdict_map(
+            &[
+                cand("cloudflare_api_token", "good"),
+                cand("cloudflare_api_token", "dead"),
+            ],
+            &mut fake,
+        );
+        assert!(out["good"].verified, "{:?}", out["good"]);
+        assert!(!out["dead"].verified);
+    }
+
+    #[test]
+    fn discord_bot_token_verifies_through_users_me() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            assert!(request.url.contains("/users/@me"), "{}", request.url);
+            match header(request, "authorization") {
+                "Bot good" => body(200, r#"{"id":"1","username":"bot"}"#),
+                _ => body(401, r#"{"message":"401: Unauthorized","code":0}"#),
+            }
+        });
+        let out = verdict_map(
+            &[
+                cand("discord_bot_token", "good"),
+                cand("discord_bot_token", "dead"),
+            ],
+            &mut fake,
+        );
+        assert!(out["good"].verified, "{:?}", out["good"]);
+        assert!(!out["dead"].verified);
+    }
+
+    #[test]
+    fn datadog_api_key_verifies_through_validate() {
+        let mut fake = vfake(|request: &ProbeRequest| {
+            assert!(request.url.contains("/api/v1/validate"), "{}", request.url);
+            if header(request, "dd-api-key") == "good" {
+                body(200, r#"{"valid":true}"#)
+            } else {
+                ok(403)
+            }
+        });
+        let out = verdict_map(
+            &[
+                cand("datadog_api_key", "good"),
+                cand("datadog_api_key", "dead"),
+            ],
+            &mut fake,
+        );
+        assert!(out["good"].verified, "{:?}", out["good"]);
+        assert!(!out["dead"].verified);
+    }
+
+    #[test]
+    fn client_build_prefix_escalates_severity_one_tier() {
+        let token = format!("xoxb-{}", "aB3xK9".repeat(8));
+        let plain = extract(
+            format!("const s = \"{token}\";").as_bytes(),
+            "https://x.test/a.js",
+        );
+        let prefixed = extract(
+            format!("const VITE_SLACK_TOKEN = \"{token}\";").as_bytes(),
+            "https://x.test/a.js",
+        );
+        fn slack_hit(hits: &[Hit]) -> Option<&Hit> {
+            hits.iter().find(|hit| hit.type_name == "slack_token")
+        }
+        let (Some(p), Some(q)) = (slack_hit(&plain), slack_hit(&prefixed)) else {
+            panic!("slack token not detected: {plain:?} {prefixed:?}");
+        };
+        assert_eq!(p.severity, "high");
+        assert_eq!(q.severity, "critical");
+        assert!(
+            q.description.contains("client-build prefix"),
+            "{}",
+            q.description
+        );
+        assert!(!p.description.contains("client-build prefix"));
+    }
+
+    #[test]
+    fn google_oauth_token_is_detected() {
+        let value = "ya29.a0AfH6SMkQw3rTy9Pz2Lm5Nv8Bx4KdJ7FgH2JkL9MnB4VcX7Zq";
+        let hits = extract(
+            format!("token = \"{value}\";").as_bytes(),
+            "https://x.test/a.js",
+        );
+        let hit = hits
+            .iter()
+            .find(|hit| hit.type_name == "google_oauth_token")
+            .unwrap_or_else(|| panic!("ya29 token not detected: {hits:?}"));
+        assert_eq!(hit.severity, "high");
+    }
+
+    #[test]
+    fn cloudflare_api_token_is_detected_with_its_value() {
+        let value = "Cf0T0k3nAb3dEf6hIj9kLm2nOp5qRs8tUv1wXy4zA7bC9dE2";
+        let hits = extract(
+            format!("cloudflare_api_token: \"{value}\";").as_bytes(),
+            "https://x.test/a.js",
+        );
+        let hit = hits
+            .iter()
+            .find(|hit| hit.type_name == "cloudflare_api_token")
+            .unwrap_or_else(|| panic!("cloudflare token not detected: {hits:?}"));
+        assert_eq!(hit.value, value);
+    }
+}

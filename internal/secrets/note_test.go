@@ -14,9 +14,9 @@ func testJWT(payload string) string {
 }
 
 var (
-	anonSupabaseJWT   = testJWT(`{"role":"anon","iss":"https://abcdefghijkl.supabase.co/auth/v1"}`)
-	serviceRoleJWT    = testJWT(`{"role":"service_role","iss":"https://abcdefghijkl.supabase.co/auth/v1"}`)
-	otherAnonJWT      = testJWT(`{"role":"anon","iss":"https://login.example.com"}`)
+	anonSupabaseJWT = testJWT(`{"role":"anon","iss":"https://abcdefghijkl.supabase.co/auth/v1"}`)
+	serviceRoleJWT  = testJWT(`{"role":"service_role","iss":"https://abcdefghijkl.supabase.co/auth/v1"}`)
+	otherAnonJWT    = testJWT(`{"role":"anon","iss":"https://login.example.com"}`)
 )
 
 func TestNoteForPublishablePrefixes(t *testing.T) {
