@@ -161,7 +161,7 @@ func TestGenericDetectorsRejectContextNoise(t *testing.T) {
 		body string
 		typ  string
 	}{
-		{`jwt.sign(payload, "zK83mQz9LrTbVnXp4WhSdJv");`, "sensitive_call_arg"},
+		{`jwt.sign(payload, "zK83mQz9LrTbVnXp4WhSdJv");`, "jwt_signing_secret"},
 		{`headers = { Authorization: "Bearer Bx83kQht94Lm2ZbWxMvN1Ck5" }`, "bearer_token"},
 		{`fetch("https://api.example.com/auth?apikey=aB3xK9mQ7pR2wT8zL4vN")`, "credential_in_url"},
 	}

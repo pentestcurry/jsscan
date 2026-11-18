@@ -201,3 +201,12 @@ true,wave10_google_oauth,plain,ya29.a0AfH6SMkQw3rTy9Pz2Lm5Nv8Bx4KdJ7FgH2JkL9MnB4
 false,wave10_google_oauth_short,plain,ya29.tooshort
 true,wave10_cloudflare_token,kw:cloudflare_api_token,Cf0T0k3nAb3dEf6hIj9kLm2nOp5qRs8tUv1wXy4zA7bC9dE2
 false,wave10_cloudflare_token_short,kw:cloudflare_api_token,short
+true,firebase_service_account,svcacct,a@b.iam.gserviceaccount.com
+false,firebase_service_account_missing_id,svcacct-noid,a@b.iam.gserviceaccount.com
+true,database_connection_string,dburl,postgres://admin:s3cret@db.prod.example.com/myapp
+true,database_connection_string_redis,dburl,redis://:r3dis_pass@cache.prod.example.com:6379
+false,database_connection_string_no_creds,dburl,amqp://localhost:5672
+false,database_connection_string_redis_no_creds,dburl,redis://localhost:6379
+true,jwt_signing_secret,signcall,aB3xK9mQ7pR2wT8zL4vN6cF1hD5gE0jI
+false,jwt_signing_secret_alg_name,signcall,HS256
+true,sensitive_call_arg,ecsign,V4ultS3cr3tK3yXyZ01234567aBc

@@ -233,7 +233,7 @@ pub const NO_BENCH_ROW: [(&str, &str); 46] = [
 /// Types with no shape validator, and why.
 ///
 /// Ported from `noValidator` in `internal/secrets/discipline.go`.
-pub const NO_VALIDATOR: [(&str, &str); 58] = [
+pub const NO_VALIDATOR: [(&str, &str); 60] = [
     (
         "labelled_credential",
         "the rule is the validator — the label and the shape gate are what decide",
@@ -466,10 +466,18 @@ pub const NO_VALIDATOR: [(&str, &str); 58] = [
         "supabase_service_role_jwt",
         "re-typed from the pattern that produces it — the shape validator runs there",
     ),
+    (
+        "jwt_signing_secret",
+        "re-typed from the pattern that produces it — the shape validator runs there",
+    ),
+    (
+        "firebase_service_account",
+        "multi-field window detector — the four-marker co-occurrence is the shape rule, not a single-value validator",
+    ),
 ];
 
 /// Types with no read-only verifier, and the reason.
-pub const NO_VERIFIER: [(&str, &str); 76] = [
+pub const NO_VERIFIER: [(&str, &str); 79] = [
     (
         "cohere_api_key",
         "no read-only identity endpoint is pinned in research 17; the key is detected, not probed",
@@ -774,6 +782,18 @@ pub const NO_VERIFIER: [(&str, &str); 76] = [
         "credential_context_string",
         "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
     ),
+    (
+        "firebase_service_account",
+        "no read-only verifier — the only check is an OAuth2 token exchange, which is a write",
+    ),
+    (
+        "database_connection_string",
+        "no read-only verifier — no safe probe exists for a production database",
+    ),
+    (
+        "jwt_signing_secret",
+        "no read-only verifier — the value is a signing key, and the only check is minting a token",
+    ),
 ];
 
 /// The reason a type has no verifier, or `None` when it has one — or has no policy,
@@ -788,7 +808,11 @@ pub fn no_verifier_reason(type_name: &str) -> Option<&'static str> {
 /// Explained types that are not pattern rows. `labelled_credential` is produced after
 /// extraction by the binding-name pass (`contextlabel::extract_with_labels`), so it has
 /// no `Pattern` of its own; the list is deliberate and pinned by a test.
-pub const NOT_IN_THE_RUST_REGISTRY: [&str; 1] = ["labelled_credential"];
+pub const NOT_IN_THE_RUST_REGISTRY: [&str; 3] = [
+    "labelled_credential",
+    "firebase_service_account",
+    "jwt_signing_secret",
+];
 
 /// Verifiable types the Rust engine cannot produce. Empty: the Supabase `service_role`
 /// re-tag now runs in the engine (`extract` → `retag_supabase_service_role`), so every

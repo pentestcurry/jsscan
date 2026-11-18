@@ -89,6 +89,22 @@ pub fn core_mid_patterns() -> &'static [Pattern] {
                 "high",
                 "MySQL connection string with password",
             ),
+            // A credential-bearing database URL is a named leak class of its
+            // own: wider scheme set than database_url (redis, amqp, mssql,
+            // mariadb, cockroachdb) and a hard requirement that userinfo carry
+            // credentials. Ordered before database_url so it wins the value
+            // when both match; a URL with no '@' in its authority is left to
+            // database_url or to nothing.
+            {
+                let mut pattern = plain(
+                    r#"\b((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp|mssql|mariadb|cockroachdb)://[^\s'"]{10,})\b"#,
+                    "database_connection_string",
+                    "high",
+                    "Database connection string with credentials — rotate the password immediately",
+                );
+                pattern.validate = Some(valid_database_conn_string);
+                pattern
+            },
             // The whole connection URL, which the password-only detectors above
             // discard: the verifier can at least prove the host:port answers.
             plain(
@@ -195,6 +211,19 @@ pub(crate) fn valid_firebase_database_url(value: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
         && !label.starts_with('-')
         && !label.ends_with('-')
+}
+
+/// Credential-free URLs are not secrets: the authority must carry userinfo
+/// ('@'). The typed-password precedence check lives in the engine's post-pass,
+/// next to `matches_typed_secret_shape`, for the same reason Go keeps it out of
+/// the validator — it would make the pattern table depend on itself.
+pub(crate) fn valid_database_conn_string(value: &str) -> bool {
+    let rest = match value.find("://") {
+        Some(index) => &value[index + 3..],
+        None => value,
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    authority.rfind('@').is_some()
 }
 
 #[allow(clippy::expect_used)]

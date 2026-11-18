@@ -73,10 +73,15 @@ fn is_fallback_type(type_name: &str) -> bool {
     matches!(type_name, "api_key" | "secret_key")
 }
 
-/// Types the engine produces by upgrading an already-detected value rather than by a
-/// pattern row of their own. Kept here, next to the code that does the upgrade, so the
-/// verifier-discipline test can tell "no producer" from "produced after detection".
-pub const RETAGGED_TYPES: [&str; 1] = ["supabase_service_role_jwt"];
+/// Types the engine produces without a pattern row of their own: post-detection
+/// upgrades (supabase_service_role_jwt, jwt_signing_secret) and the multi-field
+/// chunk detector (firebase_service_account). Kept here so the
+/// verifier-discipline test can tell "no producer" from "produced another way".
+pub const RETAGGED_TYPES: [&str; 3] = [
+    "supabase_service_role_jwt",
+    "jwt_signing_secret",
+    "firebase_service_account",
+];
 
 /// A decoded value never ranks above medium: it was recovered, not read.
 fn cap_decoded_severity(severity: &str) -> &'static str {
@@ -92,6 +97,77 @@ static CLIENT_BUILD_PREFIX: OnceLock<Regex> = OnceLock::new();
 /// The build-time env prefixes that inline a value into every visitor's
 /// bundle: Vite's `VITE_*`, Next.js's `NEXT_PUBLIC_*`, CRA's `REACT_APP_*`
 /// and Expo's `EXPO_PUBLIC_*`.
+/// Firebase service-account markers. A service-account JSON carries all four
+/// fields; none of them alone is a credential, so detection is a multi-field
+/// window check, not a regex on a single value.
+const FIREBASE_WINDOW_CHARS: usize = 2048;
+
+static FIREBASE_TYPE_RE: OnceLock<Regex> = OnceLock::new();
+static FIREBASE_KEY_ID_RE: OnceLock<Regex> = OnceLock::new();
+static FIREBASE_EMAIL_RE: OnceLock<Regex> = OnceLock::new();
+static FIREBASE_KEY_RE: OnceLock<Regex> = OnceLock::new();
+static FIREBASE_PROJECT_RE: OnceLock<Regex> = OnceLock::new();
+
+#[allow(clippy::expect_used)]
+fn firebase_type_re() -> &'static Regex {
+    FIREBASE_TYPE_RE
+        .get_or_init(|| Regex::new(r#""type"\s*:\s*"service_account""#).expect("firebase type re"))
+}
+#[allow(clippy::expect_used)]
+fn firebase_key_id_re() -> &'static Regex {
+    FIREBASE_KEY_ID_RE.get_or_init(|| {
+        Regex::new(r#""private_key_id"\s*:\s*"[a-f0-9]{40}""#).expect("firebase key id re")
+    })
+}
+#[allow(clippy::expect_used)]
+fn firebase_email_re() -> &'static Regex {
+    FIREBASE_EMAIL_RE.get_or_init(|| {
+        Regex::new(r#""client_email"\s*:\s*"([a-z0-9._-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com)""#)
+            .expect("firebase email re")
+    })
+}
+#[allow(clippy::expect_used)]
+fn firebase_key_re() -> &'static Regex {
+    FIREBASE_KEY_RE.get_or_init(|| {
+        Regex::new(r#""private_key"\s*:\s*"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"#)
+            .expect("firebase key re")
+    })
+}
+#[allow(clippy::expect_used)]
+fn firebase_project_re() -> &'static Regex {
+    FIREBASE_PROJECT_RE
+        .get_or_init(|| Regex::new(r#""project_id"\s*:\s*"([^"]+)""#).expect("firebase project re"))
+}
+
+/// jwtSigningContextRe marks the surrounding text that turns an unnamed
+/// high-entropy value into a JWT/HMAC signing key.
+static JWT_SIGNING_CONTEXT_RE: OnceLock<Regex> = OnceLock::new();
+
+#[allow(clippy::expect_used)]
+fn jwt_signing_context_re() -> &'static Regex {
+    JWT_SIGNING_CONTEXT_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)jwt[_-]?secret|signing[_-]?key|\b(?:HS|RS)(?:256|384|512)\b|jose\.sign|jwt\.sign\s*\(|createhmac\s*\(|crypto\.createhmac|\bsecret["'`]?\s*[:=]"#,
+        )
+        .expect("jwt signing context re")
+    })
+}
+
+/// The unnamed-credential types eligible for the signing-key upgrade. Named
+/// token types and URLs are excluded — a token is not key material.
+fn jwt_signing_retypeable(type_name: &str) -> bool {
+    matches!(
+        type_name,
+        "high_entropy_string"
+            | "credential_context_string"
+            | "sensitive_call_arg"
+            | "secret_key"
+            | "api_key"
+            | "labelled_credential"
+            | "env_fallback_secret"
+    )
+}
+
 #[allow(clippy::expect_used)]
 fn client_build_prefix_re() -> &'static Regex {
     CLIENT_BUILD_PREFIX.get_or_init(|| {
@@ -159,6 +235,93 @@ impl<'a> State<'a> {
                 lookahead,
                 skip_generic,
             );
+        }
+        self.scan_firebase_service_account(chunk, line_number, decoded_label);
+    }
+
+    /// Multi-field Firebase service-account check over one chunk. All four
+    /// markers must start inside a single 2048-char window; the reported value
+    /// is the client_email, which uniquely names the account.
+    fn scan_firebase_service_account(
+        &mut self,
+        chunk: &str,
+        line_number: usize,
+        decoded_label: &str,
+    ) {
+        let markers = [
+            firebase_type_re(),
+            firebase_key_id_re(),
+            firebase_email_re(),
+            firebase_key_re(),
+        ];
+        let mut starts: Vec<usize> = Vec::new();
+        for re in markers {
+            starts.extend(re.find_iter(chunk).map(|m| m.start()));
+        }
+        for start in starts {
+            let end = (start + FIREBASE_WINDOW_CHARS).min(chunk.len());
+            let window = &chunk[start..end];
+            if !firebase_type_re().is_match(window)
+                || !firebase_key_id_re().is_match(window)
+                || !firebase_key_re().is_match(window)
+            {
+                continue;
+            }
+            let Some(email_match) = firebase_email_re().captures(window) else {
+                continue;
+            };
+            let email = email_match[1].to_string();
+            let mut key = format!("firebase_service_account:{email}:{}", self.source_url);
+            if !decoded_label.is_empty() {
+                key.push(':');
+                key.push_str(decoded_label);
+            }
+            if self.seen.contains(&key) {
+                continue;
+            }
+            self.seen.insert(key);
+            self.named.insert(email.clone());
+
+            let project = firebase_project_re()
+                .captures(window)
+                .map(|m| m[1].to_string())
+                .unwrap_or_else(|| "<project-id>".to_string());
+            let mut severity = "critical".to_string();
+            let mut description = format!(
+                "Firebase service account credential — full project admin access; revoke at console.firebase.google.com/project/{project}/settings/serviceaccounts"
+            );
+            if !decoded_label.is_empty() {
+                severity = cap_decoded_severity(&severity).to_string();
+                description.push_str(&format!(" ({decoded_label})"));
+            }
+            if self.cfg_like {
+                description.push_str(" (from config-like file)");
+            }
+            let mut context = chunk.trim().to_string();
+            if context.len() > CONTEXT_LIMIT {
+                context.truncate(CONTEXT_LIMIT);
+                context.push_str("...");
+            }
+            let entropy = calculate_entropy(&email);
+            self.hits.push(Hit {
+                type_name: "firebase_service_account",
+                value: email.clone(),
+                context,
+                line_number,
+                severity,
+                description,
+                entropy,
+                confidence: crate::confidence::determine_confidence(
+                    "firebase_service_account",
+                    &email,
+                    entropy,
+                )
+                .to_string(),
+                generic: false,
+                claimless: false,
+                label: String::new(),
+            });
+            return;
         }
     }
 
@@ -326,9 +489,19 @@ impl<'a> State<'a> {
     /// re-tag: a service_role JWT must still reach critical regardless of what
     /// the JWT classifier made of its claims.
     fn classify_findings(&mut self) {
+        // Typed-detector precedence: a database URL whose password segment is
+        // itself a typed credential (ghp_…, sk-…) belongs to that detector —
+        // the specific pattern already claimed the password on the same chunk.
+        self.hits.retain(|hit| {
+            hit.type_name != "database_connection_string"
+                || conn_string_password(&hit.value)
+                    .map(|password| password.is_empty() || !matches_typed_secret_shape(&password))
+                    .unwrap_or(true)
+        });
         for hit in &mut self.hits {
             classify_credential_in_url(hit);
             crate::note::classify_jwt(hit);
+            retag_jwt_signing_secret(hit);
             if hit.type_name == "private_key_pem" {
                 let note = crate::note::note_private_key_pem(&hit.value);
                 if !note.is_empty() {
@@ -551,6 +724,45 @@ fn url_query_params(raw: &str) -> Vec<UrlQueryParam> {
             })
         })
         .collect()
+}
+
+/// The password segment of a database URL's userinfo, or None when the
+/// authority carries no 'user:password@' shape.
+fn conn_string_password(value: &str) -> Option<String> {
+    let rest = match value.find("://") {
+        Some(index) => &value[index + 3..],
+        None => value,
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let at = authority.rfind('@')?;
+    let userinfo = &authority[..at];
+    userinfo
+        .find(':')
+        .map(|colon| userinfo[colon + 1..].to_string())
+}
+
+/// Upgrade an unnamed credential to jwt_signing_secret when the surrounding
+/// context names a JWT/HMAC signing role. Only the generic families are
+/// eligible: a typed detector already named the value for what it is, and the
+/// jwt type belongs to the Supabase pass.
+fn retag_jwt_signing_secret(hit: &mut Hit) {
+    if !jwt_signing_retypeable(hit.type_name) {
+        return;
+    }
+    if hit.value.len() < 20 || hit.entropy < 3.8 {
+        return;
+    }
+    if !jwt_signing_context_re().is_match(&hit.context)
+        && !jwt_signing_context_re().is_match(&hit.label)
+    {
+        return;
+    }
+    hit.type_name = "jwt_signing_secret";
+    hit.severity = "critical".to_string();
+    hit.description =
+        "potential JWT signing secret — allows minting arbitrary valid tokens".to_string();
+    hit.confidence =
+        crate::confidence::determine_confidence(hit.type_name, &hit.value, hit.entropy).to_string();
 }
 
 /// Whether a value matches any named (non-generic) detector — the

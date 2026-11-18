@@ -570,6 +570,19 @@ var corePatterns = []pattern{
 		description: "MySQL connection string with password",
 	},
 	{
+		// A credential-bearing database URL is a named leak class of its own:
+		// wider scheme set than database_url (redis, amqp, mssql, mariadb,
+		// cockroachdb) and a hard requirement that userinfo carry credentials.
+		// Ordered before database_url so it wins the value when both match; a
+		// URL with no '@' in its authority is left to database_url or to
+		// nothing, because a bare host:port path is not a secret.
+		regex:       regexp.MustCompile(`\b((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp|mssql|mariadb|cockroachdb)://[^\s'"]{10,})\b`),
+		typeName:    "database_connection_string",
+		severity:    "high",
+		description: "Database connection string with credentials — rotate the password immediately",
+		validator:   validDatabaseConnString,
+	},
+	{
 		// The whole connection URL, which the password-only detectors above discard. The
 		// verifier can at least prove from it that the host:port answers.
 		regex:       regexp.MustCompile(`(?i)\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?)://[^\s"'<>;,)\\` + "`" + `]{8,}`),
@@ -756,6 +769,19 @@ var falsePositivePatterns = []*regexp.Regexp{
 	// Matched value-only, so a real secret next to it on the same line survives.
 	regexp.MustCompile(`^SECRET_DO_NOT_PASS(?:_THIS_OR_YOU_WILL_BE_FIRED)?$`),
 }
+
+// Firebase service-account markers. A service-account JSON carries all four
+// fields; none of them alone is a credential ("type":"service_account" is a
+// library constant), so detection is a multi-field window check, not a regex
+// on a single value.
+var (
+	firebaseTypeRe      = regexp.MustCompile(`"type"\s*:\s*"service_account"`)
+	firebaseKeyIDRe     = regexp.MustCompile(`"private_key_id"\s*:\s*"[a-f0-9]{40}"`)
+	firebaseEmailRe     = regexp.MustCompile(`"client_email"\s*:\s*"([a-z0-9._-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com)"`)
+	firebaseKeyRe       = regexp.MustCompile(`"private_key"\s*:\s*"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
+	firebaseProjectRe   = regexp.MustCompile(`"project_id"\s*:\s*"([^"]+)"`)
+	firebaseWindowChars = 2048
+)
 
 // uuidValuePattern matches a value that is entirely a UUID. It is kept apart from
 // the shape rules because it is context dependent: a UUID sitting next to "apiKey"
@@ -1668,6 +1694,42 @@ func lowSignalURLParam(name, value string) bool {
 	return weak && !matchesTypedSecretShape(value)
 }
 
+// validDatabaseConnString keeps credential-free URLs out of the detector: the
+// authority must carry userinfo ('@'). A bare host:port path is not a secret.
+func validDatabaseConnString(v string) bool {
+	rest := v
+	if i := strings.Index(rest, "://"); i >= 0 {
+		rest = rest[i+3:]
+	}
+	authority := rest
+	if i := strings.IndexAny(authority, "/?#"); i >= 0 {
+		authority = authority[:i]
+	}
+	return strings.LastIndex(authority, "@") >= 0
+}
+
+// connStringPassword extracts the password segment of a database URL's
+// userinfo, or "" when the authority carries no 'user:password@' shape.
+func connStringPassword(v string) string {
+	rest := v
+	if i := strings.Index(rest, "://"); i >= 0 {
+		rest = rest[i+3:]
+	}
+	authority := rest
+	if i := strings.IndexAny(authority, "/?#"); i >= 0 {
+		authority = authority[:i]
+	}
+	at := strings.LastIndex(authority, "@")
+	if at < 0 {
+		return ""
+	}
+	userinfo := authority[:at]
+	if colon := strings.Index(userinfo, ":"); colon >= 0 {
+		return userinfo[colon+1:]
+	}
+	return ""
+}
+
 // urlParamLooksCredentialNamed reports whether a query name belongs to the
 // credential class the detector itself matches (token/key/secret/password).
 func urlParamLooksCredentialNamed(name string) bool {
@@ -1699,6 +1761,46 @@ func classifyCredentialInURL(f *Secret) {
 	}
 	f.Severity = "info"
 	f.Description += " — low-signal URL parameter — name or value does not meet credential shape"
+}
+
+// jwtSigningContextRe marks the surrounding text that turns an unnamed
+// high-entropy value into a JWT/HMAC signing key: the variable names, the
+// algorithm names, the signing-call shapes and the bare secret labels.
+var jwtSigningContextRe = regexp.MustCompile(`(?i)jwt[_-]?secret|signing[_-]?key|\b(?:HS|RS)(?:256|384|512)\b|jose\.sign|jwt\.sign\s*\(|createhmac\s*\(|crypto\.createhmac|\bsecret["'` + "`" + `]?\s*[:=]`)
+
+// jwtSigningRetypeable lists the unnamed-credential types eligible for the
+// signing-key upgrade: the generic entropy family, the keyword-labelled
+// strings, the static call arguments and the fallback/supplemental detectors.
+// Named token types (access_token, refresh_token, …) and URLs are excluded —
+// a token is not key material, and a URL is not either.
+var jwtSigningRetypeable = map[string]bool{
+	"high_entropy_string":        true,
+	"credential_context_string":  true,
+	"sensitive_call_arg":         true,
+	"secret_key":                 true,
+	"api_key":                    true,
+	"labelled_credential":        true,
+	"env_fallback_secret":        true,
+}
+
+// retagJWTSigningSecret upgrades an unnamed credential to jwt_signing_secret
+// when the surrounding context names a JWT/HMAC signing role. Only the generic
+// families are eligible: a typed detector already named the value for what it
+// is, and the jwt type belongs to the Supabase pass.
+func retagJWTSigningSecret(f *Secret) {
+	if !jwtSigningRetypeable[f.Type] {
+		return
+	}
+	if len(f.Value) < 20 || f.Entropy < 3.8 {
+		return
+	}
+	if !jwtSigningContextRe.MatchString(f.Context) && !jwtSigningContextRe.MatchString(f.Label) {
+		return
+	}
+	f.Type = "jwt_signing_secret"
+	f.Severity = "critical"
+	f.Description = "potential JWT signing secret — allows minting arbitrary valid tokens"
+	f.Confidence = determineConfidence(f.Type, f.Value, f.Entropy)
 }
 
 // validCloudflareAPIToken bounds the scoped token the way the provider issues
@@ -1776,6 +1878,73 @@ func extractSecrets(body []byte, sourceURL string, typedOnly bool) []Secret {
 	entropyFloor := entropyThreshold
 	if cfgLike {
 		entropyFloor = cfgEntropyFloor
+	}
+
+	// scanFirebase runs the multi-field service-account check over one chunk.
+	// All four markers must start inside a single firebaseWindowChars window;
+	// the reported value is the client_email, which uniquely names the account.
+	scanFirebase := func(chunk string, lineNum int, decodedLabel string) {
+		var starts []int
+		for _, re := range []*regexp.Regexp{firebaseTypeRe, firebaseKeyIDRe, firebaseEmailRe, firebaseKeyRe} {
+			for _, m := range re.FindAllStringIndex(chunk, -1) {
+				starts = append(starts, m[0])
+			}
+		}
+		for _, start := range starts {
+			end := start + firebaseWindowChars
+			if end > len(chunk) {
+				end = len(chunk)
+			}
+			window := chunk[start:end]
+			if !firebaseTypeRe.MatchString(window) || !firebaseKeyIDRe.MatchString(window) ||
+				!firebaseKeyRe.MatchString(window) {
+				continue
+			}
+			em := firebaseEmailRe.FindStringSubmatch(window)
+			if em == nil {
+				continue
+			}
+			email := em[1]
+			key := "firebase_service_account:" + email + ":" + sourceURL
+			if decodedLabel != "" {
+				key += ":" + decodedLabel
+			}
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			named[email] = struct{}{}
+
+			project := "<project-id>"
+			if pm := firebaseProjectRe.FindStringSubmatch(window); pm != nil {
+				project = pm[1]
+			}
+			severity, description := "critical",
+				"Firebase service account credential — full project admin access; revoke at console.firebase.google.com/project/"+project+"/settings/serviceaccounts"
+			if decodedLabel != "" {
+				severity = capDecodedSeverity(severity)
+				description += " (" + decodedLabel + ")"
+			}
+			if cfgLike {
+				description += " (from config-like file)"
+			}
+			context := strings.TrimSpace(chunk)
+			if len(context) > 200 {
+				context = context[:200] + "..."
+			}
+			secrets = append(secrets, Secret{
+				Type:        "firebase_service_account",
+				Value:       email,
+				Context:     context,
+				SourceURL:   sourceURL,
+				LineNumber:  lineNum,
+				Severity:    severity,
+				Description: description,
+				Entropy:     calculateEntropy(email),
+				Confidence:  determineConfidence("firebase_service_account", email, calculateEntropy(email)),
+			})
+			return
+		}
 	}
 
 	// scanChunk runs every pattern over one piece of text. decodedLabel marks a
@@ -1917,6 +2086,7 @@ func extractSecrets(body []byte, sourceURL string, typedOnly bool) []Secret {
 				secrets = append(secrets, found)
 			}
 		}
+		scanFirebase(chunk, lineNum, decodedLabel)
 	}
 
 	for lineNum, line := range lines {
@@ -1975,6 +2145,20 @@ func extractSecrets(body []byte, sourceURL string, typedOnly bool) []Secret {
 	}
 	secrets = deduped
 
+	// Typed-detector precedence: a database URL whose password segment is itself
+	// a typed credential (ghp_…, sk-…) belongs to that detector — the specific
+	// pattern already claimed the password on the same chunk.
+	kept := secrets[:0]
+	for _, f := range secrets {
+		if f.Type == "database_connection_string" {
+			if pw := connStringPassword(f.Value); pw != "" && matchesTypedSecretShape(pw) {
+				continue
+			}
+		}
+		kept = append(kept, f)
+	}
+	secrets = kept
+
 	// Data-quality classifiers: URL-credential noise, JWT expiry/issuer and the
 	// PEM key-type note all run on the deduplicated set, before the Supabase
 	// re-tag (a service_role JWT must still reach critical regardless of what
@@ -2014,7 +2198,13 @@ func extractSecrets(body []byte, sourceURL string, typedOnly bool) []Secret {
 		sort.Slice(generic, func(i, j int) bool { return generic[i].Entropy > generic[j].Entropy })
 		generic = generic[:maxEntropyHitsPerBody]
 	}
-	return append(secrets, generic...)
+	out := append(secrets, generic...)
+	// The signing-key retype runs on the merged set: the generic family is
+	// appended only now, so it could not participate in the classifier pass.
+	for i := range out {
+		retagJWTSigningSecret(&out[i])
+	}
+	return out
 }
 
 func validateJWT(token string) bool {

@@ -107,9 +107,10 @@ func TestLooksLikeIdentifier(t *testing.T) {
 // single-case word (no credential alphabet) is not.
 func TestContextDetectorFindsLongCredential(t *testing.T) {
 	// signing_key has no dedicated provider pattern, so the context detector is
-	// the one that has to claim it (client_secret has its own rule).
+	// the one that has to claim it (client_secret has its own rule). It is also
+	// a JWT-signing marker, so the finding is retyped to jwt_signing_secret.
 	long := `var signing_key = "Abc123Def456Ghi789Jkl012Mno345Pqr678Stu901Vwx234";`
-	if !corpusHasType(ExtractSecrets([]byte(long), "https://example.com/app.js"), "credential_context_string") {
+	if !corpusHasType(ExtractSecrets([]byte(long), "https://example.com/app.js"), "jwt_signing_secret") {
 		t.Error("a 45-character credential after signing_key was not reported")
 	}
 	prose := `var signing_key = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrst";`

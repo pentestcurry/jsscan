@@ -55,6 +55,18 @@ var benchContexts = map[string]func(string) []byte{
 	"kw:basicauth": func(s string) []byte { return []byte(`headers = { Authorization: "Basic ` + s + `" }`) },
 	// Monday's token is a JWT, so only the keyword can name it.
 	"kw:monday": func(s string) []byte { return []byte(`mondayToken: "` + s + `";`) },
+	// A Firebase service-account blob: the secret column carries the
+	// client_email and the context supplies the other three markers. The
+	// -noid variant drops private_key_id, the field that makes it a credential.
+	"svcacct": func(s string) []byte {
+		return []byte(`{"type":"service_account","project_id":"demo-project","private_key_id":"0123456789abcdef0123456789abcdef01234567","client_email":"` + s + `","private_key":"-----BEGIN RSA PRIVATE KEY-----"}`)
+	},
+	"svcacct-noid": func(s string) []byte {
+		return []byte(`{"type":"service_account","project_id":"demo-project","client_email":"` + s + `","private_key":"-----BEGIN RSA PRIVATE KEY-----"}`)
+	},
+	// A signing-call argument with no JWT marker: jwt.sign contexts now
+	// retype to jwt_signing_secret, so sensitive_call_arg needs its own shape.
+	"ecsign": func(s string) []byte { return []byte(`ec.sign(payload, "` + s + `");`) },
 	// The keyword-anchored batch: each provider's own name next to the value.
 	"kw:apollo":         func(s string) []byte { return []byte(`apollo: "` + s + `";`) },
 	"kw:autodesk":       func(s string) []byte { return []byte(`autodesk: "` + s + `";`) },

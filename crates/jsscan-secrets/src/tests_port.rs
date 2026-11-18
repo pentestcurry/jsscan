@@ -154,8 +154,10 @@ fn test_env_fallback_default_detected() {
 #[test]
 fn test_signing_call_static_key_detected() {
     let found = scan(r#"jwt.sign(payload, "zK83mQz9LrTbVnXp4WhSdJv");"#);
+    // A static key passed to jwt.sign is a signing secret: the retype upgrades
+    // the sensitive_call_arg claim to jwt_signing_secret at critical.
     assert!(
-        has_type(&found, "sensitive_call_arg"),
+        has_type(&found, "jwt_signing_secret"),
         "signing-call key not reported: {found:?}"
     );
 }
@@ -657,8 +659,10 @@ fn test_looks_like_identifier() {
 #[test]
 fn test_context_detector_finds_long_credential() {
     let long = r#"var signing_key = "Abc123Def456Ghi789Jkl012Mno345Pqr678Stu901Vwx234";"#;
+    // signing_key is a JWT-signing marker, so the context detector's claim is
+    // retyped to jwt_signing_secret.
     assert!(
-        has_type(&scan(long), "credential_context_string"),
+        has_type(&scan(long), "jwt_signing_secret"),
         "a 45-character credential after signing_key was not reported"
     );
     let prose = r#"var signing_key = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrst";"#;
@@ -1174,7 +1178,7 @@ fn test_generic_detectors_reject_context_noise() {
     let positives = [
         (
             r#"jwt.sign(payload, "zK83mQz9LrTbVnXp4WhSdJv");"#,
-            "sensitive_call_arg",
+            "jwt_signing_secret",
         ),
         (
             r#"headers = { Authorization: "Bearer Bx83kQht94Lm2ZbWxMvN1Ck5" }"#,
@@ -1444,6 +1448,18 @@ fn bench_body(context: &str, secret: &str) -> String {
         "pem" => format!("{secret}\n{SELF_BENCH_PEM_BODY}"),
         "pemheader" => secret.to_string(),
         "pemplaceholder" => format!("{secret}\nXXXXXXXXXXXXXXXXXXXXXXXXXXXX"),
+        // A Firebase service-account blob: the secret column carries the
+        // client_email and the context supplies the other three markers. The
+        // -noid variant drops private_key_id, the field that makes it a credential.
+        "svcacct" => format!(
+            r#"{{"type":"service_account","project_id":"demo-project","private_key_id":"0123456789abcdef0123456789abcdef01234567","client_email":"{secret}","private_key":"-----BEGIN RSA PRIVATE KEY-----"}}"#
+        ),
+        "svcacct-noid" => format!(
+            r#"{{"type":"service_account","project_id":"demo-project","client_email":"{secret}","private_key":"-----BEGIN RSA PRIVATE KEY-----"}}"#
+        ),
+        // A signing-call argument with no JWT marker: jwt.sign contexts now
+        // retype to jwt_signing_secret, so sensitive_call_arg needs its own shape.
+        "ecsign" => format!(r#"ec.sign(payload, "{secret}");"#),
         other if other.starts_with("kw:") => {
             let keyword = &other[3..];
             match keyword {
@@ -5234,4 +5250,172 @@ mod verify_wave11_port {
             "an unpaired key must not be dialed"
         );
     }
+}
+
+// --- P2 detector batch: firebase_service_account, database_connection_string,
+// jwt_signing_secret — ports of internal/secrets/secrets_p2_test.go ---
+
+const P2_JWT_SECRET: &str = "aB3xK9mQ7pR2wT8zL4vN6cF1hD5gE0jI";
+
+fn p2_service_account_blob(key_id: &str, email: &str) -> String {
+    format!(
+        r#"{{"type":"service_account","project_id":"demo-project","private_key_id":"{key_id}","client_email":"{email}","private_key":"-----BEGIN RSA PRIVATE KEY-----"}}"#
+    )
+}
+
+#[test]
+fn test_firebase_service_account_detected() {
+    let blob = p2_service_account_blob(
+        "0123456789abcdef0123456789abcdef01234567",
+        "deploy@prod-1.iam.gserviceaccount.com",
+    );
+    let secs = scan(&format!("cfg = {blob};"));
+    let found = first_of_type(&secs, "firebase_service_account").unwrap_or_else(|| {
+        panic!(
+            "service-account blob not detected (got {:?})",
+            types_of(&secs)
+        )
+    });
+    assert_eq!(found.severity, "critical");
+    assert!(
+        found.description.contains(
+            "revoke at console.firebase.google.com/project/demo-project/settings/serviceaccounts"
+        ),
+        "note missing revoke URL: {}",
+        found.description
+    );
+    assert_eq!(found.value, "deploy@prod-1.iam.gserviceaccount.com");
+}
+
+#[test]
+fn test_firebase_service_account_missing_fields() {
+    for blob in [
+        r#"{"type":"service_account","project_id":"demo-project","client_email":"deploy@prod-1.iam.gserviceaccount.com","private_key":"-----BEGIN RSA PRIVATE KEY-----"}"#,
+        r#"{"type":"service_account","project_id":"demo-project","private_key_id":"0123456789abcdef0123456789abcdef01234567","private_key":"-----BEGIN RSA PRIVATE KEY-----"}"#,
+    ] {
+        let secs = scan(&format!("cfg = {blob};"));
+        assert!(
+            !has_type(&secs, "firebase_service_account"),
+            "incomplete blob detected as firebase_service_account"
+        );
+    }
+}
+
+#[test]
+fn test_firebase_service_account_window() {
+    // Fields more than 2048 characters apart must not co-occur in one window.
+    let pad = "x".repeat(2100);
+    let blob = format!(
+        r#"{{"type":"service_account",{pad}"private_key_id":"0123456789abcdef0123456789abcdef01234567",{pad}"client_email":"deploy@prod-1.iam.gserviceaccount.com","private_key":"-----BEGIN RSA PRIVATE KEY-----"}}"#
+    );
+    let secs = scan(&format!("cfg = {blob};"));
+    assert!(
+        !has_type(&secs, "firebase_service_account"),
+        "fields spread beyond the 2048-char window were detected"
+    );
+}
+
+#[test]
+fn test_database_connection_string() {
+    for body in [
+        r#"conn = "postgres://user:pass@host.example.com/db";"#,
+        r#"conn = "mongodb+srv://user:pass@cluster.mongodb.net/db";"#,
+        r#"conn = "redis://:password@cache.example.com:6379";"#,
+        r#"conn = "mysql://admin:s3cret@db.example.com/app";"#,
+    ] {
+        let secs = scan(body);
+        let found = first_of_type(&secs, "database_connection_string")
+            .unwrap_or_else(|| panic!("{body}: not detected (got {:?})", types_of(&secs)));
+        assert_eq!(found.severity, "high", "{body}");
+    }
+}
+
+#[test]
+fn test_database_connection_string_rejects() {
+    // No credentials in the authority — not a database_connection_string.
+    for body in [
+        r#"conn = "redis://localhost:6379";"#,
+        r#"conn = "amqp://localhost:5672";"#,
+        r#"conn = "postgres://localhost/myapp";"#,
+    ] {
+        let secs = scan(body);
+        assert!(
+            !has_type(&secs, "database_connection_string"),
+            "{body}: detected as database_connection_string"
+        );
+    }
+}
+
+#[test]
+fn test_database_connection_string_typed_precedence() {
+    // The password segment is itself a typed credential: the specific detector
+    // owns it and the URL is not reported as database_connection_string.
+    let secs = scan(
+        r#"conn = "postgres://user:ghp_abcdefghijklmnopqrstuvwxyz0123456789@db.example.com/app";"#,
+    );
+    assert!(
+        !has_type(&secs, "database_connection_string"),
+        "URL with a typed password was reported as database_connection_string"
+    );
+    assert!(
+        has_type(&secs, "github_token"),
+        "typed password not detected (got {:?})",
+        types_of(&secs)
+    );
+}
+
+#[test]
+fn test_jwt_signing_secret_retype() {
+    for body in [
+        format!(r#"const jwtSecret = "{P2_JWT_SECRET}";"#),
+        format!(r#"jwt.sign(payload, "{P2_JWT_SECRET}")"#),
+        format!(r#"const HS256 = "{P2_JWT_SECRET}";"#),
+    ] {
+        let secs = scan(&body);
+        let found = first_of_type(&secs, "jwt_signing_secret")
+            .unwrap_or_else(|| panic!("{body}: not retyped (got {:?})", types_of(&secs)));
+        assert_eq!(found.severity, "critical", "{body}");
+        assert!(
+            found.description.contains("minting arbitrary valid tokens"),
+            "{body}: note = {}",
+            found.description
+        );
+    }
+}
+
+#[test]
+fn test_jwt_signing_secret_stays_generic() {
+    let secs = scan(&format!(r#"const foo = "{P2_JWT_SECRET}";"#));
+    assert!(
+        !has_type(&secs, "jwt_signing_secret"),
+        "unrelated context was retyped as jwt_signing_secret"
+    );
+    let found = first_of_type(&secs, "high_entropy_string").unwrap_or_else(|| {
+        panic!(
+            "value not reported as high_entropy_string (got {:?})",
+            types_of(&secs)
+        )
+    });
+    assert_eq!(found.value, P2_JWT_SECRET);
+}
+
+#[test]
+fn test_jwt_signing_secret_supabase_no_regression() {
+    // A Supabase service_role JWT is the jwt type's own claim — the
+    // signing-key retype must not touch it.
+    let hdr =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(br#"{"role":"service_role","iss":"https://abcdefghijkl.supabase.co/auth/v1"}"#);
+    let svc = format!("{hdr}.{payload}.Qw3rTy9Pz2Lm5Nv8Bx4Kd");
+    let secs = scan(&format!(r#"token: "{svc}""#));
+    assert!(
+        has_type(&secs, "supabase_service_role_jwt"),
+        "service_role JWT not retagged (got {:?})",
+        types_of(&secs)
+    );
+    assert!(
+        !has_type(&secs, "jwt_signing_secret"),
+        "service_role JWT was retyped as jwt_signing_secret"
+    );
 }

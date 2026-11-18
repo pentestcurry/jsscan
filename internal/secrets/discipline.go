@@ -92,6 +92,9 @@ var noVerifier = map[string]string{
 	"bearer_token":                "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
 	"credential_in_url":           "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
 	"credential_context_string":   "no read-only identity endpoint — the provider does not publish one, or the only probe would be a write",
+	"firebase_service_account":    "no read-only verifier — the only check is an OAuth2 token exchange, which is a write",
+	"database_connection_string":  "no read-only verifier — no safe probe exists for a production database",
+	"jwt_signing_secret":          "no read-only verifier — the value is a signing key, and the only check is minting a token",
 }
 
 // noBenchRow lists the detector types the self-bench corpus does not exercise,
@@ -209,4 +212,6 @@ var noValidator = map[string]string{
 	"sentry_dsn":                  "grandfathered — the regex is already a distinctive shape, and this detector predates the validator rule",
 	"env_fallback_secret":         "claimless supplement — it only claims values no other detector named",
 	"supabase_service_role_jwt":   "re-typed from the pattern that produces it — the shape validator runs there",
+	"jwt_signing_secret":          "re-typed from the pattern that produces it — the shape validator runs there",
+	"firebase_service_account":    "multi-field window detector — the four-marker co-occurrence is the shape rule, not a single-value validator",
 }

@@ -66,7 +66,9 @@ func TestEnvFallbackDefaultDetected(t *testing.T) {
 
 func TestSigningCallStaticKeyDetected(t *testing.T) {
 	found := ExtractSecrets([]byte(`jwt.sign(payload, "zK83mQz9LrTbVnXp4WhSdJv");`), "https://example.com/app.js")
-	if !corpusHasType(found, "sensitive_call_arg") {
+	// A static key passed to jwt.sign is a signing secret: the retype upgrades
+	// the sensitive_call_arg claim to jwt_signing_secret at critical.
+	if !corpusHasType(found, "jwt_signing_secret") {
 		t.Fatalf("signing-call key not reported: %+v", found)
 	}
 }
