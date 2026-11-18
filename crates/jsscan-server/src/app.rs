@@ -1517,8 +1517,155 @@ mod tests {
 
         let crawl = app.handle(&Request::new("POST", "/api/scans/r1/crawl"));
         assert_eq!(crawl.status, 202);
+
+        // A restart used to leave the row as error while telling the operator
+        // to press Resume. That row must queue; a real failure must not.
+        store.create_scan("r-interrupt", &options).expect("create");
+        store
+            .db()
+            .execute(
+                "UPDATE scans SET status='error', error='interrupted by server restart; use Resume to continue' WHERE id='r-interrupt'",
+                [],
+            )
+            .expect("stamp");
+        let again = app.handle(&Request::new("POST", "/api/scans/r-interrupt/resume"));
+        assert_eq!(
+            again.status,
+            202,
+            "{}",
+            String::from_utf8_lossy(&again.body)
+        );
+
+        store.create_scan("r-failed", &options).expect("create");
+        store
+            .db()
+            .execute(
+                "UPDATE scans SET status='error', error='dns timeout' WHERE id='r-failed'",
+                [],
+            )
+            .expect("stamp");
+        let refused = app.handle(&Request::new("POST", "/api/scans/r-failed/resume"));
+        assert_eq!(refused.status, 409);
         let body: Value = serde_json::from_slice(&crawl.body).expect("json");
         assert_eq!(body["mode"], "unlimited");
+    }
+
+    #[test]
+    fn stall_pages_defaults_to_10_when_zero() {
+        // Stored options keep the user's 0 ("never stall"); the job the route
+        // queues must carry the pipeline default so a crawl cannot loop forever.
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let options: jsscan_core::model::Options =
+            serde_json::from_value(json!({"domain": "a.test"})).expect("options");
+        store.create_scan("s1", &options).expect("create");
+        store
+            .db()
+            .execute(
+                "INSERT INTO scan_hosts (scan_id, host, status) VALUES ('s1','a.test','alive')",
+                [],
+            )
+            .expect("host");
+
+        let queue = std::sync::Arc::new(jsscan_runner::Queue::start(
+            store.clone(),
+            std::sync::Arc::new(|_url: &str, _headers: &[(String, String)]| {
+                Ok(jsscan_crawl::fetch::Fetched {
+                    status: 200,
+                    headers: jsscan_crawl::http1::Head {
+                        status: 200,
+                        headers: vec![],
+                    },
+                    body: Vec::new(),
+                    body_hash: "h".to_string(),
+                })
+            }),
+        ));
+        let app = App::with_queue(store.clone(), std::sync::Arc::clone(&queue));
+
+        let crawl = app.handle(&Request::new("POST", "/api/scans/s1/crawl"));
+        assert_eq!(
+            crawl.status,
+            202,
+            "{}",
+            String::from_utf8_lossy(&crawl.body)
+        );
+
+        let jobs = queue.submitted();
+        let job = jobs
+            .iter()
+            .find(|job| job.scan_id == "s1")
+            .expect("crawl job queued");
+        assert_eq!(
+            job.options.stall_pages,
+            jsscan_core::model::DEFAULT_STALL_PAGES
+        );
+        // The stored row keeps 0 — the default is a pipeline value, not an edit.
+        let stored = jsscan_store::read_scan::load_scan_row(&store, "s1")
+            .expect("read")
+            .expect("row");
+        assert_eq!(stored.options.stall_pages, 0);
+    }
+
+    #[test]
+    fn seeds_exclude_out_of_zone_hosts() {
+        // Alive hosts outside the scanned domain must never become crawl seeds,
+        // whatever enumeration source produced them.
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let options: jsscan_core::model::Options =
+            serde_json::from_value(json!({"domain": "example.com"})).expect("options");
+        store.create_scan("z1", &options).expect("create");
+        for host in ["api.example.com", "example.com", "api.other.com"] {
+            store
+                .db()
+                .execute(
+                    &format!(
+                        "INSERT INTO scan_hosts (scan_id, host, status) VALUES ('z1','{host}','alive')"
+                    ),
+                    [],
+                )
+                .expect("host");
+        }
+
+        let queue = std::sync::Arc::new(jsscan_runner::Queue::start(
+            store.clone(),
+            std::sync::Arc::new(|_url: &str, _headers: &[(String, String)]| {
+                Ok(jsscan_crawl::fetch::Fetched {
+                    status: 200,
+                    headers: jsscan_crawl::http1::Head {
+                        status: 200,
+                        headers: vec![],
+                    },
+                    body: Vec::new(),
+                    body_hash: "h".to_string(),
+                })
+            }),
+        ));
+        let app = App::with_queue(store.clone(), std::sync::Arc::clone(&queue));
+
+        let crawl = app.handle(&Request::new("POST", "/api/scans/z1/crawl"));
+        assert_eq!(
+            crawl.status,
+            202,
+            "{}",
+            String::from_utf8_lossy(&crawl.body)
+        );
+
+        let jobs = queue.submitted();
+        let job = jobs
+            .iter()
+            .find(|job| job.scan_id == "z1")
+            .expect("crawl job queued");
+        let mut seeds = job.seeds.clone();
+        seeds.sort();
+        assert_eq!(
+            seeds,
+            vec![
+                "https://api.example.com/".to_string(),
+                "https://example.com/".to_string()
+            ]
+        );
     }
 
     #[test]

@@ -62,6 +62,9 @@ pub struct Queue {
     /// One stop token per running scan. A stop request flips it; the pipeline checks at
     /// stage boundaries and the crawl loop checks at its own.
     cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    /// Every job handed to `submit`, in order. The worker drains the channel, so
+    /// this is the only way a test can inspect what a route queued.
+    submitted: Arc<Mutex<Vec<Job>>>,
 }
 
 impl Queue {
@@ -91,6 +94,7 @@ impl Queue {
             Arc::new(Mutex::new(std::collections::HashSet::new()));
         let cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let submitted: Arc<Mutex<Vec<Job>>> = Arc::new(Mutex::new(Vec::new()));
 
         let worker_stop = Arc::clone(&stop);
         let worker_events = Arc::clone(&events);
@@ -117,12 +121,27 @@ impl Queue {
             events,
             running,
             cancels,
+            submitted,
         }
     }
 
     /// Queue a scan. Returns false once the worker is gone.
     pub fn submit(&self, job: Job) -> bool {
-        self.sender.send(job).is_ok()
+        let sent = self.sender.send(job.clone()).is_ok();
+        if sent {
+            if let Ok(mut submitted) = self.submitted.lock() {
+                submitted.push(job);
+            }
+        }
+        sent
+    }
+
+    /// Jobs handed to `submit`, in order — for tests that must see what a route queued.
+    pub fn submitted(&self) -> Vec<Job> {
+        self.submitted
+            .lock()
+            .map(|submitted| submitted.clone())
+            .unwrap_or_default()
     }
 
     /// Ask a running scan to stop. Returns false when nothing is running: a

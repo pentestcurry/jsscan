@@ -79,7 +79,7 @@ func (r *Runner) StartCrawl(parent context.Context, id string) error {
 		return fmt.Errorf("stage still running (status=%s)", sc.Status)
 	}
 
-	seeds := inScopeAliveSeeds(sc.Hosts)
+	seeds := inScopeAliveSeeds(sc.Hosts, sc.Domain)
 	if len(seeds) == 0 {
 		return fmt.Errorf("no in-scope alive hosts to crawl")
 	}
@@ -132,6 +132,12 @@ func (r *Runner) Resume(parent context.Context, id string) error {
 	switch sc.Status {
 	case StatusStopped, StatusCancelled:
 		// ok
+	case StatusError:
+		// Rows written by the Rust restart path before it learned to mark
+		// them stopped. A real failure does not carry this prefix.
+		if !strings.HasPrefix(sc.Error, "interrupted by server restart") {
+			return fmt.Errorf("nothing to resume (status=%s)", sc.Status)
+		}
 	default:
 		return fmt.Errorf("nothing to resume (status=%s)", sc.Status)
 	}
@@ -157,7 +163,7 @@ func (r *Runner) Resume(parent context.Context, id string) error {
 		case StageProbing:
 			stopped, runErr = r.resumeLive(ctx, id, sc)
 		case StageCrawling:
-			seeds := inScopeAliveSeeds(sc.Hosts)
+			seeds := inScopeAliveSeeds(sc.Hosts, sc.Domain)
 			// A resume continues the run that stopped, so the URLs it already fetched in that
 			// same run are refused rather than fetched a second time.
 			hist, err := r.resumeHistory(id)
@@ -398,7 +404,7 @@ func (r *Runner) chainCrawl(ctx context.Context, id string, opts Options, merge 
 	if gerr != nil {
 		return false, gerr
 	}
-	seeds := inScopeAliveSeeds(sc.Hosts)
+	seeds := inScopeAliveSeeds(sc.Hosts, sc.Domain)
 	if len(seeds) == 0 {
 		r.emit(id, "done", 100, "complete (no in-scope alive hosts to crawl)")
 		return false, nil

@@ -44,6 +44,7 @@ func (r *Runner) runCrawl(ctx context.Context, id string, seeds []crawl.SeedHost
 		crawlStallPages = sc.Options.StallPages
 		crawlDomain = sc.Domain
 	}
+	crawlStallPages = stallPagesOrDefault(crawlStallPages)
 
 	batchWriter := r.Store.NewBatchWriter(id, 500, 500*time.Millisecond)
 	defer func() {
@@ -468,4 +469,13 @@ func (r *Runner) runCrawl(ctx context.Context, id string, seeds []crawl.SeedHost
 		return true, nil
 	}
 	return false, nil
+}
+
+// stallPagesOrDefault maps the stored "never stall" (0) onto the pipeline
+// default. The stored row keeps the user's 0; only the crawl call is defaulted.
+func stallPagesOrDefault(v int) int {
+	if v == 0 {
+		return 10
+	}
+	return v
 }

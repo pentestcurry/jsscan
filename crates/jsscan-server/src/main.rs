@@ -71,7 +71,7 @@ fn main() -> std::io::Result<()> {
     }
     match store.recover_interrupted_scans() {
         Ok(0) => {}
-        Ok(count) => eprintln!("recovered {count} interrupted scan(s) as errors"),
+        Ok(count) => eprintln!("recovered {count} interrupted scan(s) as stopped"),
         Err(error) => eprintln!("cannot recover interrupted scans: {error}"),
     }
     match store.recover_interrupted_net_runs() {

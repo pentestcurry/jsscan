@@ -125,15 +125,25 @@ func (d DNSReconCRTSource) Collect(ctx context.Context, domain string) ([]string
 	if err := json.Unmarshal(raw, &rows); err != nil {
 		return nil, fmt.Errorf("dnsrecon decode: %w", err)
 	}
+	return dnsReconNames(rows, domain), nil
+}
+
+// dnsReconNames keeps only names at or under the scanned domain: dnsrecon
+// rows also carry NS records, CNAME targets, ALB names and unrelated hosts.
+func dnsReconNames(rows []map[string]any, domain string) []string {
+	domain = strings.ToLower(domain)
 	names := make([]string, 0, len(rows))
 	for _, r := range rows {
 		for _, key := range []string{"name", "domain", "target"} {
-			if v, ok := r[key].(string); ok && v != "" && strings.Contains(v, ".") {
-				names = append(names, v)
+			if v, ok := r[key].(string); ok && v != "" {
+				low := strings.ToLower(strings.TrimSpace(v))
+				if low == domain || strings.HasSuffix(low, "."+domain) {
+					names = append(names, v)
+				}
 			}
 		}
 	}
-	return names, nil
+	return names
 }
 
 type FierceSource struct {

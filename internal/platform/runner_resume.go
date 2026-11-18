@@ -44,11 +44,18 @@ func (r *Runner) emitStopped(id string) {
 	}
 }
 
-func inScopeAliveSeeds(hosts []HostRow) []crawl.SeedHost {
+func inScopeAliveSeeds(hosts []HostRow, domain string) []crawl.SeedHost {
 	var out []crawl.SeedHost
+	domain = strings.ToLower(strings.TrimSpace(domain))
 	for _, h := range hosts {
 
 		if (h.Status != "alive" && h.Status != "alive_restricted") || h.OutOfScope {
+			continue
+		}
+		// Enumeration sources can still name hosts outside the scanned domain;
+		// only names at or under it may seed the crawl.
+		host := strings.ToLower(strings.TrimSpace(h.Host))
+		if domain != "" && host != domain && !strings.HasSuffix(host, "."+domain) {
 			continue
 		}
 		scheme := ""
@@ -211,7 +218,7 @@ func (r *Runner) runRescan(ctx context.Context, id string, sc *Scan) (bool, erro
 	if ferr != nil {
 		return false, ferr
 	}
-	seeds := inScopeAliveSeeds(fresh.Hosts)
+	seeds := inScopeAliveSeeds(fresh.Hosts, fresh.Domain)
 	if len(seeds) == 0 {
 		r.emit(id, "done", 100, "rescan complete (no in-scope alive hosts to crawl)")
 		return false, nil

@@ -143,13 +143,19 @@ impl Store {
     }
 
     /// Active scans run in memory, so a restart leaves their rows with no
-    /// worker. Mark them `error` with a clear Resume hint instead of showing a
-    /// crawling scan that can never advance. Crawl output and URLs are kept.
+    /// worker. Mark them `stopped` — the status Resume accepts — and remember
+    /// the stage they were in. Crawl output and URLs are kept. `error` is a
+    /// failed run, and Resume refuses it.
     pub fn recover_interrupted_scans(&self) -> Result<usize> {
         let changed = self.db().execute(
             "UPDATE scans
-             SET status='error',
-                 error='interrupted by server restart; use Resume to continue',
+             SET stopped_stage=CASE
+                   WHEN stopped_stage != '' THEN stopped_stage
+                   WHEN status = 'queued' THEN 'enumerating'
+                   ELSE status
+                 END,
+                 status='stopped',
+                 error='interrupted by server restart',
                  finished_at=?1
              WHERE status IN ('queued','enumerating','probing','crawling')",
             params![now_rfc3339_nano()],

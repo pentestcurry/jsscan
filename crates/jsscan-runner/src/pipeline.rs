@@ -187,11 +187,22 @@ where
         let mut discovered = 0usize;
         let mut name_sources: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut source_raw_counts: BTreeMap<String, usize> = BTreeMap::new();
+        // Sources can still emit names outside the scanned domain; the parsers
+        // filter their own tools, and anything that slips through is counted here
+        // so the dashboard's excluded_out_of_domain stays accurate.
+        let domain_lc = options.domain.to_ascii_lowercase();
+        let domain_suffix = format!(".{domain_lc}");
+        let mut excluded_out_of_domain: u64 = 0;
         if github_entry.is_some() {
             let signed = |url: &str, _headers: &[(String, String)]| lookup(url);
             if let Ok(names) = jsscan_enum::sources::github::collect(&options.domain, &signed) {
                 for name in names {
                     if let Some(record) = jsscan_enum::normalize_subdomain(&name) {
+                        let lname = record.name.to_ascii_lowercase();
+                        if lname != domain_lc && !lname.ends_with(&domain_suffix) {
+                            excluded_out_of_domain += 1;
+                            continue;
+                        }
                         if record.wildcard_parent.is_none() {
                             name_sources
                                 .entry(record.name.clone())
@@ -209,6 +220,11 @@ where
             if let Ok(names) = parse(&options.domain, endpoint, &lookup) {
                 for name in names {
                     if let Some(record) = jsscan_enum::normalize_subdomain(&name) {
+                        let lname = record.name.to_ascii_lowercase();
+                        if lname != domain_lc && !lname.ends_with(&domain_suffix) {
+                            excluded_out_of_domain += 1;
+                            continue;
+                        }
                         if record.wildcard_parent.is_none() {
                             name_sources
                                 .entry(record.name.clone())
@@ -244,6 +260,11 @@ where
             let count = names.len();
             for name in names {
                 if let Some(record) = jsscan_enum::normalize_subdomain(&name) {
+                    let lname = record.name.to_ascii_lowercase();
+                    if lname != domain_lc && !lname.ends_with(&domain_suffix) {
+                        excluded_out_of_domain += 1;
+                        continue;
+                    }
                     if record.wildcard_parent.is_none() {
                         name_sources
                             .entry(record.name.clone())
@@ -397,6 +418,7 @@ where
                     "confirmed": confirmed,
                     "sole": sole,
                     "dropped_unresolvable": filter_report.dropped,
+                    "excluded_out_of_domain": excluded_out_of_domain,
                 },
                 "source_counts": source_raw_counts,
                 "source_name_counts": source_name_counts,

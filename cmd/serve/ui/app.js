@@ -2812,7 +2812,7 @@
               </div>
             </details>
             <label class="field" title="0 = never stop. Set to e.g. 50 to stop the crawl automatically when 50 consecutive pages yield no new secrets, routes or parameters.">Stop crawl after N empty pages
-              <input type="number" name="stall_pages" placeholder="0" min="0" />
+              <input type="number" name="stall_pages" value="10" min="1" max="500" />
             </label>
             <details class="collapsible">
               <summary>Nuclei Scan (optional)</summary>
@@ -3678,7 +3678,7 @@
     const inScopeAlive = scope.alive_in_scope ?? hosts.filter((h) => h.status === "alive" && !h.out_of_scope).length;
     const running = scan.status === "queued" || scan.status === "enumerating" ||
       scan.status === "probing" || scan.status === "crawling";
-    const interrupted = scan.status === "error" &&
+    const interrupted = (scan.status === "error" || scan.status === "stopped") &&
       (scan.error || "").startsWith("interrupted by server restart");
     const canResume = ((scan.status === "stopped" || scan.status === "cancelled") &&
       scan.stopped_stage && scan.stopped_stage !== "crawling") || interrupted;

@@ -164,7 +164,7 @@ fn run_kali(domain: &str, name: &str, timeout: Duration) -> Result<Vec<String>, 
             );
             let text = std::fs::read_to_string(&file).unwrap_or_default();
             let _ = std::fs::remove_file(&file);
-            parse_dnsrecon(&text)
+            parse_dnsrecon(&text, domain)
         }
         "fierce" => {
             let output = run_command(
@@ -280,14 +280,17 @@ fn parse_output(format: Format, text: &str) -> Vec<String> {
     }
 }
 
-fn parse_dnsrecon(text: &str) -> Result<Vec<String>, String> {
+fn parse_dnsrecon(text: &str, domain: &str) -> Result<Vec<String>, String> {
     let rows: Vec<serde_json::Value> =
         serde_json::from_str(text.trim()).map_err(|error| format!("dnsrecon decode: {error}"))?;
+    let domain_lc = domain.to_ascii_lowercase();
+    let suffix = format!(".{domain_lc}");
     let mut names = Vec::new();
     for row in rows {
         for key in ["name", "domain", "target"] {
             if let Some(value) = row[key].as_str() {
-                if value.contains('.') {
+                let low = value.trim().to_ascii_lowercase();
+                if low == domain_lc || low.ends_with(&suffix) {
                     names.push(value.to_string());
                 }
             }
@@ -345,8 +348,23 @@ mod tests {
             {"name":"plain"}
         ]"#;
         assert_eq!(
-            parse_dnsrecon(rows).expect("decode"),
+            parse_dnsrecon(rows, "example.com").expect("decode"),
             vec!["a.example.com", "b.example.com", "ns1.example.com"]
+        );
+    }
+
+    #[test]
+    fn dnsrecon_drops_out_of_zone_names() {
+        let rows = r#"[
+            {"name":"a.example.com","type":"A"},
+            {"name":"ns-123.awsdns-45.org","type":"NS"},
+            {"target":"sub.example.com.cdn.cloudflare.net","type":"CNAME"},
+            {"name":"abc.ap-south-1.elb.amazonaws.com","type":"CNAME"},
+            {"domain":"unrelated.test","type":"A"}
+        ]"#;
+        assert_eq!(
+            parse_dnsrecon(rows, "example.com").expect("decode"),
+            vec!["a.example.com"]
         );
     }
 

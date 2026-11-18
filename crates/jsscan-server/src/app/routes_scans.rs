@@ -701,7 +701,12 @@ impl App {
             return Response::json(409, json!({ "error": "scan is already running" }));
         }
         if status == "resuming" {
-            let resumeable = matches!(scan.status.as_str(), "stopped" | "cancelled");
+            // A restart used to stamp these rows `error` while the page said
+            // "use Resume". That status is a failed run, so Resume refused it.
+            // Accept the old rows as well as the stopped/cancelled ones Go resumes.
+            let interrupted =
+                scan.status == "error" && scan.error.starts_with("interrupted by server restart");
+            let resumeable = matches!(scan.status.as_str(), "stopped" | "cancelled") || interrupted;
             if !resumeable {
                 return Response::json(
                     409,
@@ -710,10 +715,19 @@ impl App {
             }
         }
 
+        // Enumeration sources can still name hosts outside the scanned domain;
+        // only names at or under it may seed the crawl.
+        let domain_lc = scan.domain.to_ascii_lowercase();
+        let domain_suffix = format!(".{domain_lc}");
         let mut seeds: Vec<String> = jsscan_store::load_hosts(store, id)
             .unwrap_or_default()
             .into_iter()
-            .filter(|host| host.status == "alive" && !host.out_of_scope)
+            .filter(|host| {
+                host.status == "alive" && !host.out_of_scope && {
+                    let h = host.host.to_ascii_lowercase();
+                    h == domain_lc || h.ends_with(&domain_suffix)
+                }
+            })
             .map(|host| format!("https://{}/", host.host))
             .collect();
         if seeds.is_empty() {
@@ -741,7 +755,11 @@ impl App {
                 // A resume of an opted-in scan keeps asking the archive.
                 archived_bundles: scan.options.archived_bundles,
                 workers: 0,
-                stall_pages: scan.options.stall_pages,
+                stall_pages: if scan.options.stall_pages == 0 {
+                    jsscan_core::model::DEFAULT_STALL_PAGES
+                } else {
+                    scan.options.stall_pages
+                },
             },
             seeds,
         };
@@ -1109,7 +1127,11 @@ impl App {
                             second_headers: Vec::new(),
                             archived_bundles: options.archived_bundles,
                             workers: 0,
-                            stall_pages: options.stall_pages,
+                            stall_pages: if options.stall_pages == 0 {
+                                jsscan_core::model::DEFAULT_STALL_PAGES
+                            } else {
+                                options.stall_pages
+                            },
                             max_requests: std::env::var("JSSCAN_MAX_REQUESTS")
                                 .ok()
                                 .and_then(|value| value.parse().ok())

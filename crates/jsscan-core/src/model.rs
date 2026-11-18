@@ -83,6 +83,11 @@ fn default_true() -> bool {
 }
 
 /// What the UI/API posts to start a scan.
+/// Crawl stall gate default: 0 in stored options means "never stall", which
+/// lets a crawl loop silently for hours. The pipeline substitutes this when the
+/// stored value is 0; an explicit stored value is always honoured.
+pub const DEFAULT_STALL_PAGES: u32 = 10;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Options {
     #[serde(default)]
