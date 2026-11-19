@@ -755,10 +755,16 @@ impl App {
                 // A resume of an opted-in scan keeps asking the archive.
                 archived_bundles: scan.options.archived_bundles,
                 workers: 0,
-                stall_pages: if scan.options.stall_pages == 0 {
-                    jsscan_core::model::DEFAULT_STALL_PAGES
-                } else {
+                // When the user chose unlimited crawling, honour that by keeping
+                // stall_pages at 0 (disabled).  A non-unlimited scan that never stored
+                // a stall_pages value gets the pipeline default so a plain single-host
+                // crawl still terminates without manual intervention.
+                stall_pages: if scan.options.stall_pages != 0 {
                     scan.options.stall_pages
+                } else if scan.options.unlimited {
+                    0
+                } else {
+                    jsscan_core::model::DEFAULT_STALL_PAGES
                 },
             },
             seeds,
@@ -1127,10 +1133,12 @@ impl App {
                             second_headers: Vec::new(),
                             archived_bundles: options.archived_bundles,
                             workers: 0,
-                            stall_pages: if options.stall_pages == 0 {
-                                jsscan_core::model::DEFAULT_STALL_PAGES
-                            } else {
+                            stall_pages: if options.stall_pages != 0 {
                                 options.stall_pages
+                            } else if options.unlimited {
+                                0
+                            } else {
+                                jsscan_core::model::DEFAULT_STALL_PAGES
                             },
                             max_requests: std::env::var("JSSCAN_MAX_REQUESTS")
                                 .ok()

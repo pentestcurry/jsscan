@@ -271,6 +271,15 @@ pub fn open(url: &str, profile: &ClientProfile) -> io::Result<Connection<Stream>
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     let socket = connect(url)?;
 
+    // Apply the response-header timeout as a socket read/write timeout so that a
+    // server which accepts the TCP connection but never sends a byte cannot stall a
+    // worker thread indefinitely. `connect` already enforced the dial timeout; this
+    // covers the read phase that follows.
+    if let Some(timeout) = profile.response_header_timeout {
+        let _ = socket.set_read_timeout(Some(timeout));
+        let _ = socket.set_write_timeout(Some(timeout));
+    }
+
     if parsed.scheme() != "https" {
         return Ok(Connection::new(Stream::Plain(socket)));
     }
