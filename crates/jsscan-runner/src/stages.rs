@@ -126,7 +126,11 @@ const JS_APP_TECH_HINTS: [&str; 6] = ["react", "vue", "angular", "nextjs", "node
 /// that answers every path with 401/403 goes last. It is still crawled (and
 /// still recorded); it just stops competing for the same budget as open app
 /// hosts.
-pub(crate) fn host_crawl_boost(status: &str, hints: &[String]) -> i32 {
+/// Probe body size at which an alive host counts as having served a real
+/// document — Go's `contentRichBodyBytes`.
+pub(crate) const CONTENT_RICH_BODY_BYTES: i64 = 512;
+
+pub(crate) fn host_crawl_boost(status: &str, hints: &[String], content_length: i64) -> i32 {
     let mut boost = 0;
     if status == "alive_restricted" {
         boost += 15;
@@ -136,6 +140,13 @@ pub(crate) fn host_crawl_boost(status: &str, hints: &[String]) -> i32 {
         .any(|hint| JS_APP_TECH_HINTS.contains(&hint.to_ascii_lowercase().as_str()))
     {
         boost -= 10;
+    }
+    if status == "alive" {
+        if content_length >= CONTENT_RICH_BODY_BYTES {
+            boost -= 5;
+        } else if content_length == 0 {
+            boost += 5;
+        }
     }
     boost
 }
@@ -467,11 +478,16 @@ mod tests {
     #[test]
     fn boost_prefers_js_apps_and_postpones_restricted_hosts() {
         assert_eq!(
-            host_crawl_boost("alive", &["nginx".into(), "react".into()]),
-            -10
+            host_crawl_boost("alive", &["nginx".into(), "react".into()], 4096),
+            -15
         );
-        assert_eq!(host_crawl_boost("alive_restricted", &[]), 15);
-        assert_eq!(host_crawl_boost("alive_restricted", &["nextjs".into()]), 5);
-        assert_eq!(host_crawl_boost("alive", &["nginx".into()]), 0);
+        assert_eq!(host_crawl_boost("alive_restricted", &[], 200), 15);
+        assert_eq!(
+            host_crawl_boost("alive_restricted", &["nextjs".into()], 200),
+            5
+        );
+        assert_eq!(host_crawl_boost("alive", &["nginx".into()], 4096), -5);
+        assert_eq!(host_crawl_boost("alive", &["nginx".into()], 0), 5);
+        assert_eq!(host_crawl_boost("alive", &["nginx".into()], 100), 0);
     }
 }

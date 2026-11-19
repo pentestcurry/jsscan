@@ -20,6 +20,7 @@ var noVerifier = map[string]string{
 	"mistral_api_key":             "no read-only identity endpoint is pinned in research 17; the key is detected, not probed",
 	"autodesk_client_id":          "no read-only verifier — the client id is a public identifier, and the provider's only check is a POST that exchanges it for a token",
 	"autodesk_client_secret":      "no read-only verifier — the provider publishes no GET identity endpoint, and the only check is a POST that exchanges it for a token",
+	"azure_storage_account_key":   "no read-only verifier — a storage key proves itself only by touching the account, which is a write-path decision, not a probe",
 	"html2pdf_api_key":            "no read-only verifier — the provider publishes no GET identity endpoint, and the only check is a POST that generates a document",
 	"mailerlite_api_key":          "no read-only verifier — the provider publishes no GET identity endpoint, and the only check reads the account's campaigns",
 	"convertkit_api_key":          "no read-only verifier — the provider publishes no GET identity endpoint, and the only check reads the account's subscribers",

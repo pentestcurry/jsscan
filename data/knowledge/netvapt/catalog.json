@@ -1,5 +1,5 @@
 {
-  "built_at": "2026-11-18T00:00:00Z",
+  "built_at": "2026-11-19T00:00:00Z",
   "default_ports": [
     22,
     53,
@@ -43,7 +43,7 @@
     "snmp-info",
     "version-lead"
   ],
-  "knowledge_version": "netvapt-20261118-553709190b76",
+  "knowledge_version": "netvapt-20261119-553709190b76",
   "methods": [
     {
       "box": "Both",

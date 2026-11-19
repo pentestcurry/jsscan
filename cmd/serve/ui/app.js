@@ -4101,7 +4101,7 @@
           <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=routes-verified">Export verified routes</a>
           <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=params">Export all params</a>
           <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=params-wordlist">Export param wordlist</a>
-          <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=secrets-high">Export high-severity secrets</a>
+          <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=secrets-high" title="Critical and high severity rows only — verbatim values, for triage. For typed signal findings use “Export signal secrets”; for the full forensic dump use the export picker.">Export high-severity secrets</a>
         </div>
         <div class="scope-box">
           <div class="field">Out of scope from hosts page</div>
@@ -5407,7 +5407,7 @@
       <div class="actions" style="margin-bottom:0.75rem">
         <button type="button" class="secondary verify-secrets-now" data-scan="${esc(scan.id)}" title="Run the opt-in read-only live checks against this scan's stored credentials now (GitHub, Slack, Stripe, AWS pair, Google). Nothing is created, listed or deleted at the provider.">Verify Secrets Now</button>
         <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=secrets">Export all secrets (plain text)</a>
-        <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=secrets-high">Export high-severity secrets</a>
+        <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=secrets-high" title="Critical and high severity rows only — verbatim values, for triage. For typed signal findings use “Export signal secrets”; for the full forensic dump use the export picker.">Export high-severity secrets</a>
         <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=secrets-signal" title="Typed provider findings only — the same set the rollup counts as signal. No unnamed entropy strings, no context guesses, nothing demoted.">Export signal secrets</a>
         <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=secrets-values">Export distinct values</a>
       </div>
@@ -5688,7 +5688,7 @@
       <div class="actions" style="margin-bottom: 0.75rem;">
         <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=params">Export all params</a>
         <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=params-wordlist">Export param wordlist</a>
-        <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=secrets-high">Export high-severity secrets</a>
+        <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=secrets-high" title="Critical and high severity rows only — verbatim values, for triage. For typed signal findings use “Export signal secrets”; for the full forensic dump use the export picker.">Export high-severity secrets</a>
       </div>
       ${!params.length ? `<p class="muted">No parameters extracted yet. Run a URI crawl to discover parameters from JavaScript files.</p>`
         : !visible.length ? `<p class="muted">No parameters of this type.</p>`

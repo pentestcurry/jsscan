@@ -513,7 +513,7 @@ pub const NO_VALIDATOR: [(&str, &str); 70] = [
 ];
 
 /// Types with no read-only verifier, and the reason.
-pub const NO_VERIFIER: [(&str, &str); 89] = [
+pub const NO_VERIFIER: [(&str, &str); 90] = [
     (
         "cohere_api_key",
         "no read-only identity endpoint is pinned in research 17; the key is detected, not probed",
@@ -529,6 +529,10 @@ pub const NO_VERIFIER: [(&str, &str); 89] = [
     (
         "autodesk_client_secret",
         "no read-only verifier — the provider publishes no GET identity endpoint, and the only check is a POST that exchanges it for a token",
+    ),
+    (
+        "azure_storage_account_key",
+        "no read-only verifier — a storage key proves itself only by touching the account, which is a write-path decision, not a probe",
     ),
     (
         "html2pdf_api_key",

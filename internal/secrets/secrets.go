@@ -105,7 +105,8 @@ type pattern struct {
 // then the supplemental claimless detectors, and the generic entropy family
 // last, so a value a specific pattern claimed is not also reported as an
 // unnamed string.
-var patterns = append(append(append(append(append(append(append(append(extendedPatterns, aiPatterns...), providerPatterns...), providerPatterns2...), mondayPatterns...), keywordPatterns...), wave9Patterns...), corePatterns...), entropyPattern)
+var preCorePatterns = append(append(append(append(append(append(append(extendedPatterns, aiPatterns...), providerPatterns...), providerPatterns2...), mondayPatterns...), keywordPatterns...), wave9Patterns...), azurePatterns...)
+var patterns = append(append(preCorePatterns, corePatterns...), entropyPattern)
 
 var corePatterns = []pattern{
 	{
@@ -387,7 +388,7 @@ var corePatterns = []pattern{
 	{
 		regex:       regexp.MustCompile(`(?i)firebase[_-]?api[_-]?key["']?\s*[:=]\s*["']?([a-zA-Z0-9_\-]{30,})["']?`),
 		typeName:    "firebase_api_key",
-		severity:    "high",
+		severity:    "medium",
 		description: "Firebase API key",
 	},
 	{
@@ -403,19 +404,19 @@ var corePatterns = []pattern{
 	{
 		regex:       regexp.MustCompile(`(?i)google[_-]?api[_-]?key["']?\s*[:=]\s*["']?([a-zA-Z0-9_\-]{30,})["']?`),
 		typeName:    "google_api_key",
-		severity:    "high",
+		severity:    "medium",
 		description: "Google API key",
 	},
 	{
 		regex:       regexp.MustCompile(`(?i)youtube[_-]?api[_-]?key["']?\s*[:=]\s*["']?([a-zA-Z0-9_\-]{30,})["']?`),
 		typeName:    "youtube_api_key",
-		severity:    "high",
+		severity:    "medium",
 		description: "YouTube API key",
 	},
 	{
 		regex:       regexp.MustCompile(`(?i)maps[_-]?api[_-]?key["']?\s*[:=]\s*["']?([a-zA-Z0-9_\-]{30,})["']?`),
 		typeName:    "google_maps_api_key",
-		severity:    "high",
+		severity:    "medium",
 		description: "Google Maps API key",
 	},
 	{

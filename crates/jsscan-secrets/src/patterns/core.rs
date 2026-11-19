@@ -260,25 +260,25 @@ pub fn core_patterns() -> &'static [Pattern] {
             plain(
                 r#"(?i)firebase[_-]?api[_-]?key["']?\s*[:=]\s*["']?([a-zA-Z0-9_\-]{30,})["']?"#,
                 "firebase_api_key",
-                "high",
+                "medium",
                 "Firebase API key",
             ),
             plain(
                 r#"(?i)google[_-]?api[_-]?key["']?\s*[:=]\s*["']?([a-zA-Z0-9_\-]{30,})["']?"#,
                 "google_api_key",
-                "high",
+                "medium",
                 "Google API key",
             ),
             plain(
                 r#"(?i)youtube[_-]?api[_-]?key["']?\s*[:=]\s*["']?([a-zA-Z0-9_\-]{30,})["']?"#,
                 "youtube_api_key",
-                "high",
+                "medium",
                 "YouTube API key",
             ),
             plain(
                 r#"(?i)maps[_-]?api[_-]?key["']?\s*[:=]\s*["']?([a-zA-Z0-9_\-]{30,})["']?"#,
                 "google_maps_api_key",
-                "high",
+                "medium",
                 "Google Maps API key",
             ),
             plain(

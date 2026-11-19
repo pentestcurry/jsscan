@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"jsscan/internal/platform"
@@ -149,5 +150,55 @@ func TestIsLoopbackURL(t *testing.T) {
 	}
 	if _, err := isLoopbackURL("http://"); err == nil {
 		t.Fatal("empty host must be rejected")
+	}
+}
+
+// The secrets-signal export must carry exactly the rows the rollup counts as
+// signal_values — typed, non-info, non-demoted — or the dashboard's "worth a
+// look" number and the exported file disagree.
+func TestSecretsSignalExportMatchesRollup(t *testing.T) {
+	srv, store := testServerWithStore(t)
+	defer srv.Close()
+
+	if _, err := store.CreateScan("sig1", platform.Options{Domain: "example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	rows := []platform.SecretRow{
+		{Type: "openai_api_key", Value: "sk-proj-signal001", Severity: "critical", SourceURL: "https://a.example.com/app.js"},
+		{Type: "high_entropy_string", Value: "Qw3rTy9Pz2Lm5Nv8XkR7sJ4", Severity: "low", SourceURL: "https://a.example.com/app.js"},
+		{Type: "credential_context_string", Value: "ctxguess0123456789abcdef", Severity: "medium", SourceURL: "https://a.example.com/app.js"},
+		{Type: "google_api_key", Value: "AIzaInfoOnly0000000000000000000", Severity: "info", SourceURL: "https://a.example.com/app.js"},
+		{Type: "stripe_publishable_key", Value: "pk_live_demoted000000000000", Severity: "low", SourceURL: "https://a.example.com/app.js", Policy: "DEMOTED_PUBLIC"},
+		{Type: "aws_access_key_id", Value: "AKIAINVALIDCHECKSUM000", Severity: "high", SourceURL: "https://a.example.com/app.js", Policy: "INVALID_CHECKSUM"},
+	}
+	if err := store.InsertSecrets("sig1", rows); err != nil {
+		t.Fatal(err)
+	}
+
+	rollup, err := store.SecretRollup(t.Context(), "sig1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rollup.SignalValues != 1 {
+		t.Fatalf("signal_values = %d, want 1", rollup.SignalValues)
+	}
+
+	res, err := srv.Client().Get(srv.URL + "/api/scans/sig1/export?format=secrets-signal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("export status %d", res.StatusCode)
+	}
+	body := make([]byte, 1<<20)
+	n, _ := res.Body.Read(body)
+	lines := strings.Split(strings.TrimSpace(string(body[:n])), "\n")
+	// Header + exactly the signal rows.
+	if len(lines) != 1+rollup.SignalValues {
+		t.Fatalf("export rows = %d, want header + %d signal_values; body:\n%s", len(lines)-1, rollup.SignalValues, body[:n])
+	}
+	if !strings.Contains(lines[1], "sk-proj-signal001") {
+		t.Fatalf("signal row missing the typed value: %q", lines[1])
 	}
 }

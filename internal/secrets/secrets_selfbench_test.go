@@ -67,16 +67,36 @@ var benchContexts = map[string]func(string) []byte{
 	// A signing-call argument with no JWT marker: jwt.sign contexts now
 	// retype to jwt_signing_secret, so sensitive_call_arg needs its own shape.
 	"ecsign": func(s string) []byte { return []byte(`ec.sign(payload, "` + s + `");`) },
-	"bearerhost:api.stripe.com": func(s string) []byte { return []byte(`fetch("https://api.stripe.com/v1", { headers: { Authorization: "Bearer ` + s + `" } });`) },
-	"bearerhost:api.github.com": func(s string) []byte { return []byte(`fetch("https://api.github.com/v1", { headers: { Authorization: "Bearer ` + s + `" } });`) },
-	"bearerhost:acme.myshopify.com": func(s string) []byte { return []byte(`fetch("https://acme.myshopify.com/v1", { headers: { Authorization: "Bearer ` + s + `" } });`) },
-	"bearerhost:api.twilio.com": func(s string) []byte { return []byte(`fetch("https://api.twilio.com/v1", { headers: { Authorization: "Bearer ` + s + `" } });`) },
-	"bearerhost:api.sendgrid.com": func(s string) []byte { return []byte(`fetch("https://api.sendgrid.com/v1", { headers: { Authorization: "Bearer ` + s + `" } });`) },
-	"bearerhost:us1.api.mailchimp.com": func(s string) []byte { return []byte(`fetch("https://us1.api.mailchimp.com/v1", { headers: { Authorization: "Bearer ` + s + `" } });`) },
-	"bearerhost:api.hubapi.com": func(s string) []byte { return []byte(`fetch("https://api.hubapi.com/v1", { headers: { Authorization: "Bearer ` + s + `" } });`) },
-	"bearerhost:api.intercom.io": func(s string) []byte { return []byte(`fetch("https://api.intercom.io/v1", { headers: { Authorization: "Bearer ` + s + `" } });`) },
-	"bearerhost:acme.zendesk.com": func(s string) []byte { return []byte(`fetch("https://acme.zendesk.com/v1", { headers: { Authorization: "Bearer ` + s + `" } });`) },
-	"bearerhost:acme.salesforce.com": func(s string) []byte { return []byte(`fetch("https://acme.salesforce.com/v1", { headers: { Authorization: "Bearer ` + s + `" } });`) },
+	"bearerhost:api.stripe.com": func(s string) []byte {
+		return []byte(`fetch("https://api.stripe.com/v1", { headers: { Authorization: "Bearer ` + s + `" } });`)
+	},
+	"bearerhost:api.github.com": func(s string) []byte {
+		return []byte(`fetch("https://api.github.com/v1", { headers: { Authorization: "Bearer ` + s + `" } });`)
+	},
+	"bearerhost:acme.myshopify.com": func(s string) []byte {
+		return []byte(`fetch("https://acme.myshopify.com/v1", { headers: { Authorization: "Bearer ` + s + `" } });`)
+	},
+	"bearerhost:api.twilio.com": func(s string) []byte {
+		return []byte(`fetch("https://api.twilio.com/v1", { headers: { Authorization: "Bearer ` + s + `" } });`)
+	},
+	"bearerhost:api.sendgrid.com": func(s string) []byte {
+		return []byte(`fetch("https://api.sendgrid.com/v1", { headers: { Authorization: "Bearer ` + s + `" } });`)
+	},
+	"bearerhost:us1.api.mailchimp.com": func(s string) []byte {
+		return []byte(`fetch("https://us1.api.mailchimp.com/v1", { headers: { Authorization: "Bearer ` + s + `" } });`)
+	},
+	"bearerhost:api.hubapi.com": func(s string) []byte {
+		return []byte(`fetch("https://api.hubapi.com/v1", { headers: { Authorization: "Bearer ` + s + `" } });`)
+	},
+	"bearerhost:api.intercom.io": func(s string) []byte {
+		return []byte(`fetch("https://api.intercom.io/v1", { headers: { Authorization: "Bearer ` + s + `" } });`)
+	},
+	"bearerhost:acme.zendesk.com": func(s string) []byte {
+		return []byte(`fetch("https://acme.zendesk.com/v1", { headers: { Authorization: "Bearer ` + s + `" } });`)
+	},
+	"bearerhost:acme.salesforce.com": func(s string) []byte {
+		return []byte(`fetch("https://acme.salesforce.com/v1", { headers: { Authorization: "Bearer ` + s + `" } });`)
+	},
 	// The keyword-anchored batch: each provider's own name next to the value.
 	"kw:apollo":         func(s string) []byte { return []byte(`apollo: "` + s + `";`) },
 	"kw:autodesk":       func(s string) []byte { return []byte(`autodesk: "` + s + `";`) },
@@ -104,6 +124,11 @@ var benchContexts = map[string]func(string) []byte{
 	"kw:bitrise": func(s string) []byte { return []byte(`bitriseToken: "` + s + `";`) },
 	"kw:auth0": func(s string) []byte {
 		return []byte(`auth0Config={domain:"t.auth0.com",clientId:"0123456789abcdef0123456789abcdef",client_secret:"` + s + `"};`)
+	},
+	// An Azure storage connection string: the AccountKey label is the tell,
+	// so the wrapper supplies it and the secret column is the bare key.
+	"acctkey": func(s string) []byte {
+		return []byte(`AccountKey="` + s + `";`)
 	},
 	"kw:firebase": func(s string) []byte {
 		return []byte(`firebaseConfig={apiKey:"` + s + `",authDomain:"demo.firebaseapp.com"};`)

@@ -189,7 +189,13 @@ pub fn export(store: &Store, request: &Request, id: &str) -> Response {
         "secrets-high" => text_lines(
             secrets(&scan)
                 .iter()
-                .filter(|secret| matches!(text(secret, "severity").as_str(), "high" | "critical"))
+                .filter(|secret| {
+                    matches!(text(secret, "severity").as_str(), "high" | "critical")
+                        && !matches!(
+                            text(secret, "policy_status").as_str(),
+                            "DEMOTED_PUBLIC" | "INVALID_CHECKSUM"
+                        )
+                })
                 .map(|secret| {
                     format!(
                         "{}\t{}\t{}\t{}",

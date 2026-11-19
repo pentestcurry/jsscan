@@ -1496,6 +1496,9 @@ fn bench_body(context: &str, secret: &str) -> String {
         "pem" => format!("{secret}\n{SELF_BENCH_PEM_BODY}"),
         "pemheader" => secret.to_string(),
         "pemplaceholder" => format!("{secret}\nXXXXXXXXXXXXXXXXXXXXXXXXXXXX"),
+        // An Azure storage connection string: the AccountKey label is the
+        // tell, so the wrapper supplies it and the secret column is the key.
+        "acctkey" => format!(r#"AccountKey="{secret}";"#),
         // A Firebase service-account blob: the secret column carries the
         // client_email and the context supplies the other three markers. The
         // -noid variant drops private_key_id, the field that makes it a credential.
@@ -5599,4 +5602,54 @@ fn test_access_token_domain_tagging() {
         hit.description.contains("used with internal.example.org"),
         "{hit:?}"
     );
+}
+
+#[test]
+fn azure_storage_account_key_shape() {
+    let key =
+        "9gU10Bl9n/oEjcB+oXZ9wiE833JrjaQXBhT3VUAccke67/I4wQr6xUpDzfV7xzHfQyz0D6wchQmSJHdhGIgN/A==";
+    assert_eq!(key.len(), 88);
+
+    let conn = format!(
+        r#"const cs = "DefaultEndpointsProtocol=https;AccountName=acct;AccountKey={key};EndpointSuffix=core.windows.net";"#
+    );
+    let hits = scan(&conn);
+    let hit = hits
+        .iter()
+        .find(|hit| hit.type_name == "azure_storage_account_key")
+        .expect("connection-string AccountKey reported");
+    assert_eq!(hit.severity, "critical");
+    assert_eq!(hit.value, key, "value must stay verbatim");
+
+    let json = format!(r#"{{"AccountKey": "{key}", "AccountName": "acct"}}"#);
+    assert!(scan(&json)
+        .iter()
+        .any(|hit| hit.type_name == "azure_storage_account_key"));
+
+    for body in [
+        "AccountKey=tooshort".to_string(),
+        // 88 chars but only four distinct byte values — a repeated table, not a key.
+        format!("AccountKey={}", "aB3x".repeat(21) + "aB=="),
+        // Right shape, no AccountKey label.
+        format!("blob.core.windows.net/{key}"),
+    ] {
+        assert!(
+            !scan(&body)
+                .iter()
+                .any(|hit| hit.type_name == "azure_storage_account_key"),
+            "near-miss reported: {body}"
+        );
+    }
+}
+
+#[test]
+fn firebase_web_key_is_low_severity() {
+    // A Firebase web API key is designed to ship in the bundle; it stays typed
+    // but low, with the restriction note — never signal-inflating medium/high.
+    let body = r#"const cfg = { firebaseConfig: { apiKey: "AIzaSyD4iE2xVvF9kQmN7pLrT3wYzA1bC5dF6gH", authDomain: "app.firebaseapp.com" } };"#;
+    let hit = scan(body)
+        .into_iter()
+        .find(|hit| hit.type_name == "firebase_web_api_key")
+        .expect("firebase web API key reported");
+    assert_eq!(hit.severity, "low");
 }

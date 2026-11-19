@@ -547,8 +547,12 @@ where
     {
         let mut rows = jsscan_store::load_hosts(store, scan_id).unwrap_or_default();
         rows.sort_by(|a, b| {
-            host_crawl_boost(&a.status, &a.tech_hints)
-                .cmp(&host_crawl_boost(&b.status, &b.tech_hints))
+            host_crawl_boost(&a.status, &a.tech_hints, a.content_length)
+                .cmp(&host_crawl_boost(
+                    &b.status,
+                    &b.tech_hints,
+                    b.content_length,
+                ))
                 .then_with(|| a.host.cmp(&b.host))
         });
         for host in rows {
@@ -561,7 +565,7 @@ where
             }
             crawl_seeds.push((
                 format!("https://{}/", host.host),
-                host_crawl_boost(&host.status, &host.tech_hints),
+                host_crawl_boost(&host.status, &host.tech_hints, host.content_length),
             ));
         }
     }

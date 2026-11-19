@@ -316,3 +316,66 @@ func TestSecretNoiseShapesStayQuiet(t *testing.T) {
 		}
 	}
 }
+
+// Azure Storage account keys are 88-char base64 and only ever appear as the
+// AccountKey field of a connection string or config blob. The label is the
+// tell; the shape alone is not enough, and a short or unlabelled blob stays
+// quiet.
+func TestAzureStorageAccountKey(t *testing.T) {
+	key := "9gU10Bl9n/oEjcB+oXZ9wiE833JrjaQXBhT3VUAccke67/I4wQr6xUpDzfV7xzHfQyz0D6wchQmSJHdhGIgN/A=="
+	if len(key) != 88 {
+		t.Fatalf("fixture is %d chars, want 88", len(key))
+	}
+
+	connString := `const cs = "DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=` + key + `;EndpointSuffix=core.windows.net";`
+	found := ExtractSecrets([]byte(connString), "https://example.com/app.js")
+	if !corpusHasType(found, "azure_storage_account_key") {
+		t.Fatalf("connection-string AccountKey not reported: %+v", found)
+	}
+	for _, s := range found {
+		if s.Type == "azure_storage_account_key" {
+			if s.Severity != "critical" {
+				t.Errorf("azure_storage_account_key severity = %q, want critical", s.Severity)
+			}
+			if s.Value != key {
+				t.Errorf("value altered: %q", s.Value)
+			}
+		}
+	}
+
+	jsonForm := `{"AccountKey": "` + key + `", "AccountName": "acct"}`
+	if !corpusHasType(ExtractSecrets([]byte(jsonForm), "https://example.com/app.js"), "azure_storage_account_key") {
+		t.Error("JSON AccountKey form not reported")
+	}
+
+	for _, body := range []string{
+		`AccountKey=tooshort`,
+		`AccountKey=` + strings.Repeat("aB3x", 21) + `aB==`, // 88 chars but only 4 distinct
+		`blob.core.windows.net/` + key,                    // right shape, no AccountKey label
+	} {
+		for _, s := range ExtractSecrets([]byte(body), "https://example.com/app.js") {
+			if s.Type == "azure_storage_account_key" {
+				t.Errorf("near-miss reported as account key: %q in %q", s.Value, body)
+			}
+		}
+	}
+}
+
+// Public-by-design client keys are low, not signal-inflating highs: a Firebase
+// web API key is designed to ship in the bundle; the note says what to check.
+func TestFirebaseWebKeyIsLowSeverity(t *testing.T) {
+	body := `const cfg = { firebaseConfig: { apiKey: "AIzaSyD4iE2xVvF9kQmN7pLrT3wYzA1bC5dF6gH", authDomain: "app.firebaseapp.com" } };`
+	found := ExtractSecrets([]byte(body), "https://example.com/app.js")
+	var hit *Secret
+	for i := range found {
+		if found[i].Type == "firebase_web_api_key" {
+			hit = &found[i]
+		}
+	}
+	if hit == nil {
+		t.Fatal("firebase web API key not reported")
+	}
+	if hit.Severity != "low" {
+		t.Errorf("firebase_web_api_key severity = %q, want low", hit.Severity)
+	}
+}

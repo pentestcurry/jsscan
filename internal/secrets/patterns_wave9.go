@@ -60,15 +60,15 @@ var wave9Patterns = []pattern{
 		// before or after the key. Without that context the key stays the
 		// generic google_api_key.
 		typeName:    "firebase_web_api_key",
-		severity:    "medium",
-		description: "Firebase web API key (often an intentional client-side key)",
+		severity:    "low",
+		description: "Firebase web API key (client key — check API restrictions)",
 		regex:       regexp.MustCompile(`(?i)firebase[^\n]{0,200}(AIza[0-9A-Za-z_\-]{35})(?:[^0-9A-Za-z_\-]|$)`),
 		validator:   validFirebaseWebAPIKey,
 	},
 	{
 		typeName:    "firebase_web_api_key",
-		severity:    "medium",
-		description: "Firebase web API key (often an intentional client-side key)",
+		severity:    "low",
+		description: "Firebase web API key (client key — check API restrictions)",
 		regex:       regexp.MustCompile(`(AIza[0-9A-Za-z_\-]{35})(?:[^0-9A-Za-z_\-]|$)[^\n]{0,200}(?:firebaseapp\.com|firebaseio\.com|firebasedatabase\.app|firebase)`),
 		validator:   validFirebaseWebAPIKey,
 	},
@@ -122,4 +122,36 @@ func tokenHasDigit(v string) bool {
 		}
 	}
 	return false
+}
+
+// azurePatterns: the Azure Storage account key. It is 64 random bytes as
+// 88-char base64 and only ever appears as the AccountKey field of a
+// connection string or config blob — the label is the tell, the shape alone
+// is not. No read-only verifier: a storage key proves itself only by touching
+// the account, which is a write-path decision, not a probe.
+var azurePatterns = []pattern{
+	{
+		typeName:    "azure_storage_account_key",
+		severity:    "critical",
+		description: "Azure Storage account key",
+		regex:       regexp.MustCompile(`(?i)accountkey["']?\s*[:=]\s*["']?([A-Za-z0-9+/]{86}==)`),
+		validator:   validAzureStorageAccountKey,
+	},
+}
+
+func validAzureStorageAccountKey(v string) bool {
+	if len(v) != 88 || !strings.HasSuffix(v, "==") {
+		return false
+	}
+	seen := make(map[byte]struct{}, 88)
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '+' || c == '/' || c == '=') {
+			return false
+		}
+		seen[c] = struct{}{}
+	}
+	// Sixty-four random bytes base64-encode to a near-full alphabet; a run of
+	// one character or a short repeated table is not a key.
+	return len(seen) >= 16
 }

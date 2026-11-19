@@ -2235,4 +2235,52 @@ mod tests {
             404
         );
     }
+    #[test]
+    fn secrets_signal_export_matches_the_rollup() {
+        // The export's signal filter is the rollup's signal_values predicate:
+        // typed, non-info, non-demoted. If they drift, the dashboard's "worth a
+        // look" count and the exported file disagree.
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let options: jsscan_core::model::Options =
+            serde_json::from_value(json!({"domain": "example.com"})).expect("options");
+        store.create_scan("sig1", &options).expect("create");
+        store
+            .db()
+            .execute(
+                "INSERT INTO scan_secrets
+                 (scan_id, type, value, source_url, severity, description, policy_status, occurrences)
+                 VALUES
+                 ('sig1','openai_api_key','sk-proj-signal001','https://a.test/app.js','critical','openai','UNCLASSIFIED',1),
+                 ('sig1','high_entropy_string','Qw3rTy9Pz2Lm5Nv8XkR7sJ4','https://a.test/app.js','low','noise','UNCLASSIFIED',1),
+                 ('sig1','credential_context_string','ctxguess0123456789abcdef','https://a.test/app.js','medium','ctx','UNCLASSIFIED',1),
+                 ('sig1','google_api_key','AIzaInfoOnly0000000000000000000','https://a.test/app.js','info','google','UNCLASSIFIED',1),
+                 ('sig1','stripe_publishable_key','pk_live_demoted000000000000','https://a.test/app.js','low','stripe','DEMOTED_PUBLIC',1),
+                 ('sig1','aws_access_key_id','AKIAINVALIDCHECKSUM000','https://a.test/app.js','high','aws','INVALID_CHECKSUM',1)",
+                [],
+            )
+            .expect("secrets");
+        let app = App::new(Some(store.clone()));
+
+        let rollup = jsscan_store::read_secrets::secret_rollup(&store, "sig1").expect("rollup");
+        assert_eq!(
+            rollup.signal_values, 1,
+            "only the typed critical row is signal"
+        );
+
+        let res = app.handle(&Request::new(
+            "GET",
+            "/api/scans/sig1/export?format=secrets-signal",
+        ));
+        assert_eq!(res.status, 200);
+        let body = String::from_utf8_lossy(&res.body);
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1 + rollup.signal_values as usize,
+            "header + signal rows only:
+{body}"
+        );
+        assert!(lines[1].contains("sk-proj-signal001"), "{body}");
+    }
 }

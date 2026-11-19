@@ -40,32 +40,42 @@ func TestStallPagesDefault(t *testing.T) {
 }
 
 // A JS-app host crawls ahead of its peers; a 401/403 host crawls last but is
-// still seeded — restricted is a priority, not an exclusion.
+// still seeded — restricted is a priority, not an exclusion. A host that
+// served a substantial body counts as content-rich; an empty answer is
+// deprioritised without being dropped.
 func TestHostCrawlBoostPrioritizesAppHosts(t *testing.T) {
-	if got := hostCrawlBoost("alive", []string{"nginx", "react"}); got != -10 {
-		t.Fatalf("app host boost = %d, want -10", got)
+	if got := hostCrawlBoost("alive", []string{"nginx", "react"}, 4096); got != -15 {
+		t.Fatalf("app host boost = %d, want -15", got)
 	}
-	if got := hostCrawlBoost("alive_restricted", nil); got != 15 {
+	if got := hostCrawlBoost("alive_restricted", nil, 200); got != 15 {
 		t.Fatalf("restricted boost = %d, want 15", got)
 	}
-	if got := hostCrawlBoost("alive_restricted", []string{"nextjs"}); got != 5 {
+	if got := hostCrawlBoost("alive_restricted", []string{"nextjs"}, 200); got != 5 {
 		t.Fatalf("restricted app host boost = %d, want 5", got)
 	}
-	if got := hostCrawlBoost("alive", []string{"nginx", "cloudflare"}); got != 0 {
+	if got := hostCrawlBoost("alive", []string{"nginx", "cloudflare"}, 4096); got != -5 {
+		t.Fatalf("content-rich host boost = %d, want -5", got)
+	}
+	if got := hostCrawlBoost("alive", []string{"nginx", "cloudflare"}, 0); got != 5 {
+		t.Fatalf("empty-body host boost = %d, want 5", got)
+	}
+	if got := hostCrawlBoost("alive", []string{"nginx", "cloudflare"}, 100); got != 0 {
 		t.Fatalf("plain host boost = %d, want 0", got)
 	}
 
 	hosts := []HostRow{
 		{Host: "auth.example.com", Status: "alive_restricted"},
-		{Host: "app.example.com", Status: "alive", TechHints: []string{"react"}},
-		{Host: "plain.example.com", Status: "alive"},
+		{Host: "app.example.com", Status: "alive", TechHints: []string{"react"}, ContentLength: 4096},
+		{Host: "empty.example.com", Status: "alive", ContentLength: 0},
+		{Host: "plain.example.com", Status: "alive", ContentLength: 100},
 	}
 	seeds := inScopeAliveSeeds(hosts, "example.com")
 	boost := map[string]int{}
 	for _, seed := range seeds {
 		boost[seed.Host] = seed.Boost
 	}
-	if boost["app.example.com"] != -10 || boost["auth.example.com"] != 15 || boost["plain.example.com"] != 0 {
+	if boost["app.example.com"] != -15 || boost["auth.example.com"] != 15 ||
+		boost["empty.example.com"] != 5 || boost["plain.example.com"] != 0 {
 		t.Fatalf("seed boosts = %v", boost)
 	}
 }

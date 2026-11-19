@@ -93,8 +93,8 @@ pub fn wave9_patterns() -> &'static [Pattern] {
                 )
                 .expect("detector regex"),
                 type_name: "firebase_web_api_key",
-                severity: "medium",
-                description: "Firebase web API key (often an intentional client-side key)",
+                severity: "low",
+                description: "Firebase web API key (client key — check API restrictions)",
                 validate: Some(valid_firebase_web_api_key),
                 exclude_context: None,
                 body_check: None,
@@ -107,14 +107,25 @@ pub fn wave9_patterns() -> &'static [Pattern] {
                 )
                 .expect("detector regex"),
                 type_name: "firebase_web_api_key",
-                severity: "medium",
-                description: "Firebase web API key (often an intentional client-side key)",
+                severity: "low",
+                description: "Firebase web API key (client key — check API restrictions)",
                 validate: Some(valid_firebase_web_api_key),
                 exclude_context: None,
                 body_check: None,
                 generic: false,
                 claimless: false,
             },
+            // Azure Storage account keys are 64 random bytes as 88-char
+            // base64 and only appear as the AccountKey field of a connection
+            // string or config blob — the label is the tell. No read-only
+            // verifier: proving a storage key means touching the account.
+            built(
+                r#"(?i)accountkey["']?\s*[:=]\s*["']?([A-Za-z0-9+/]{86}==)"#,
+                "azure_storage_account_key",
+                "critical",
+                "Azure Storage account key",
+                valid_azure_storage_account_key,
+            ),
         ]
     })
 }
@@ -154,6 +165,22 @@ fn valid_bitrise_token(value: &str) -> bool {
 
 fn valid_auth0_client_secret(value: &str) -> bool {
     (32..=128).contains(&value.len()) && token_charset_ok(value) && token_has_digit(value)
+}
+
+fn valid_azure_storage_account_key(value: &str) -> bool {
+    if value.len() != 88 || !value.ends_with("==") {
+        return false;
+    }
+    if !value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+    {
+        return false;
+    }
+    // Sixty-four random bytes base64-encode to a near-full alphabet; a run of
+    // one character or a short repeated table is not a key.
+    let distinct: std::collections::HashSet<u8> = value.bytes().collect();
+    distinct.len() >= 16
 }
 
 fn valid_firebase_web_api_key(value: &str) -> bool {

@@ -51,11 +51,17 @@ var jsAppTechHints = map[string]bool{
 	"nextjs": true, "nodejs": true, "webpack": true,
 }
 
+// contentRichBodyBytes is the probe body size at which an alive host counts as
+// having served a real document (HTML shell, app bundle entry, config) rather
+// than an empty stub. It mirrors Rust's CONTENT_RICH_BODY_BYTES.
+const contentRichBodyBytes = 512
+
 // hostCrawlBoost is the crawl queue bias one probed host earns. A host that
-// fingerprinted as a JS app goes ahead of equal-URL-type peers; a host that
-// answers every path with 401/403 goes last — it is still crawled (and still
-// recorded), it just stops competing for the same budget as open app hosts.
-func hostCrawlBoost(status string, hints []string) int {
+// fingerprinted as a JS app or answered with a substantial body goes ahead of
+// equal-URL-type peers; a host that answers every path with 401/403 or served
+// an empty body goes last — it is still crawled (and still recorded), it just
+// stops competing for the same budget as open app hosts.
+func hostCrawlBoost(status string, hints []string, contentLength int64) int {
 	boost := 0
 	if status == "alive_restricted" {
 		boost += 15
@@ -64,6 +70,13 @@ func hostCrawlBoost(status string, hints []string) int {
 		if jsAppTechHints[strings.ToLower(hint)] {
 			boost -= 10
 			break
+		}
+	}
+	if status == "alive" {
+		if contentLength >= contentRichBodyBytes {
+			boost -= 5
+		} else if contentLength == 0 {
+			boost += 5
 		}
 	}
 	return boost
@@ -89,7 +102,7 @@ func inScopeAliveSeeds(hosts []HostRow, domain string) []crawl.SeedHost {
 		} else if h.Code > 0 {
 			scheme = "http"
 		}
-		out = append(out, crawl.SeedHost{Host: h.Host, Scheme: scheme, Boost: hostCrawlBoost(h.Status, h.TechHints)})
+		out = append(out, crawl.SeedHost{Host: h.Host, Scheme: scheme, Boost: hostCrawlBoost(h.Status, h.TechHints, h.ContentLength)})
 	}
 	return out
 }

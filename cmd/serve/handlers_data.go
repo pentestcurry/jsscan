@@ -257,7 +257,8 @@ func (s *server) handleExport(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-secrets-high.txt"`, sc.Domain))
 		for _, sec := range sc.Secrets {
-			if sec.Severity == "high" || sec.Severity == "critical" {
+			if (sec.Severity == "high" || sec.Severity == "critical") &&
+				sec.Policy != "DEMOTED_PUBLIC" && sec.Policy != "INVALID_CHECKSUM" {
 				fmt.Fprintf(w, "%s\t%s\t%.2f\t%s\n", sec.Type, sec.Value, sec.Entropy, sec.SourceURL)
 			}
 		}
