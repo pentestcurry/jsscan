@@ -111,6 +111,12 @@ pub fn entropy_ok(value: &str, floor: f64) -> bool {
     if is_hex_only(value) && value.len() < 32 {
         return false;
     }
+    // An alphabet constant (base64/base32/Crockford tables, "abcdef…ABCDEF…")
+    // carries long sequential runs no random credential produces. This gate is
+    // generic-only: a typed detector's own validator decides its shape.
+    if has_sequential_run(value, 8) {
+        return false;
+    }
     // A known false-positive shape is never a high-entropy finding.
     if is_false_positive(value, true) {
         return false;
@@ -120,4 +126,32 @@ pub fn entropy_ok(value: &str, floor: f64) -> bool {
         return false;
     }
     entropy >= floor
+}
+
+/// Whether the value contains `n` or more consecutive characters stepping by
+/// one inside a single class (a-z, A-Z or 0-9), in either direction. Alphabet
+/// constants are built from exactly such runs; credential material is not.
+fn has_sequential_run(value: &str, n: usize) -> bool {
+    let runes: Vec<char> = value.chars().collect();
+    if runes.len() < n {
+        return false;
+    }
+    let mut run = 1usize;
+    for pair in runes.windows(2) {
+        let (prev, cur) = (pair[0], pair[1]);
+        let step = cur as i64 - prev as i64;
+        let same_class = matches!(
+            (prev, cur),
+            ('a'..='z', 'a'..='z') | ('A'..='Z', 'A'..='Z') | ('0'..='9', '0'..='9')
+        );
+        if same_class && (step == 1 || step == -1) {
+            run += 1;
+            if run >= n {
+                return true;
+            }
+        } else {
+            run = 1;
+        }
+    }
+    false
 }

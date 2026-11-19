@@ -217,7 +217,7 @@ pub fn is_webpack_context(ctx: &str) -> bool {
 #[allow(clippy::expect_used)]
 fn credential_webpack_context_re() -> &'static Regex {
     CREDENTIAL_WEBPACK_CONTEXT_RE.get_or_init(|| {
-        Regex::new(r"(?i)webpack|__webpack_require__|webpackChunkName|hot\.accept|module\.hot|process\.env\.NODE_ENV")
+        Regex::new(r"(?i)webpack|__webpack_require__|webpackChunkName|hot\.accept|module\.hot|process\.env\.NODE_ENV|import\.meta\.hot|@vite/client|vite/client|__vite__|createHotContext|webpackJsonp|__webpack_modules__|installedChunks|webpack-dev-server")
             .expect("webpack context re")
     })
 }

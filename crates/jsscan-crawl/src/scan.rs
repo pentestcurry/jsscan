@@ -36,7 +36,7 @@ mod tests {
         let body = br#"
             const cfg = {
               github: "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8",
-              openai: "sk-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH",
+              openai: "sk-proj-7fK2mQ9xLp4Rt8Yw3Za6Bc1De5Fg0Hi9Jk",
               placeholder: "api_key = 'YOUR_API_KEY'"
             };
         "#;

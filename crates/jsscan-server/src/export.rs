@@ -15,7 +15,7 @@ use serde_json::{json, Map, Value};
 
 use crate::{Request, Response};
 
-const FORMATS: &str = "format must be json, names, alive, alive-all, excluded, urls, urls-all, js, routes, takeovers, cnames, params, params-wordlist, skeletons, routes-verified, openapi, postman, evidence, secrets, secrets-high or secrets-values";
+const FORMATS: &str = "format must be json, names, alive, alive-all, excluded, urls, urls-all, js, routes, takeovers, cnames, params, params-wordlist, skeletons, routes-verified, openapi, postman, evidence, secrets, secrets-high, secrets-signal or secrets-values";
 
 #[allow(clippy::expect_used)]
 pub fn export(store: &Store, request: &Request, id: &str) -> Response {
@@ -202,6 +202,38 @@ pub fn export(store: &Store, request: &Request, id: &str) -> Response {
                 .collect(),
             &format!("{domain}-secrets-high.txt"),
         ),
+        "secrets-signal" => {
+            // The rollup's "worth a look" set, verbatim: typed findings only —
+            // no unnamed entropy, no loose context guesses, nothing demoted to
+            // info or a public/invalid policy verdict.
+            let mut out = vec!["type\tvalue\tseverity\tverified\tsource_url".to_string()];
+            for secret in secrets(&scan) {
+                let kind = text(secret, "type");
+                let policy = text(secret, "policy_status");
+                if matches!(
+                    kind.as_str(),
+                    "high_entropy_string" | "credential_context_string"
+                ) || text(secret, "severity") == "info"
+                    || matches!(policy.as_str(), "DEMOTED_PUBLIC" | "INVALID_CHECKSUM")
+                {
+                    continue;
+                }
+                let verified = match secret.get("verified").and_then(Value::as_bool) {
+                    Some(true) => "true".to_string(),
+                    Some(false) => "false".to_string(),
+                    None => String::new(),
+                };
+                out.push(format!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    kind,
+                    text(secret, "value"),
+                    text(secret, "severity"),
+                    verified,
+                    text(secret, "source_url")
+                ));
+            }
+            text_lines(out, &format!("{domain}-secrets-signal.tsv"))
+        }
         "secrets-values" => {
             let mut order: Vec<String> = Vec::new();
             let mut first: std::collections::HashMap<String, (Value, i64)> =

@@ -5,8 +5,9 @@
 
 use super::auth_stage::prepare_auth;
 use super::stages::{
-    allowed_by_robots, replay_auth, report_timing, rules_for, same_host, scan_and_store, seed_item,
-    store_candidate_url, store_url, store_url_as, timed_fetch, Sample,
+    allowed_by_robots, host_crawl_boost, replay_auth, report_timing, rules_for, same_host,
+    scan_and_store, seed_item_boost, store_candidate_url, store_url, store_url_as, timed_fetch,
+    Sample,
 };
 use super::*;
 
@@ -112,6 +113,11 @@ where
     let mut seeds: Vec<String> = seeds.to_vec();
     let seed_prefix_len = seeds.len();
     if options.enumerate && !options.domain.is_empty() {
+        // Go's runner marks each stage on the scan row; the supervisor's blanket
+        // "crawling" would otherwise sit there through enum and probe.
+        if let Err(error) = store.set_status(scan_id, Status::Enumerating, "") {
+            eprintln!("scan status not stored: {error}");
+        }
         type Parse =
             fn(&str, &str, &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result<Vec<String>, String>;
         let sources: [(&str, &str, Parse); 6] = [
@@ -450,7 +456,17 @@ where
         &format!("live-checking {} hosts", seeds.len()),
     );
     let mut live_probes: u64 = 0;
-    let live = {
+    // A resume that stopped during the crawl skips the probe: the seeds are the
+    // stored alive hosts, and re-checking them is minutes of requests for rows
+    // the store already has (Go's StageCrawling resume calls runCrawl directly).
+    if !options.skip_live {
+        if let Err(error) = store.set_status(scan_id, Status::Probing, "") {
+            eprintln!("scan status not stored: {error}");
+        }
+    }
+    let live = if options.skip_live {
+        crate::live::LiveOutcome::default()
+    } else {
         let mut probe = |url: &str| {
             live_probes += 1;
             fetch(url, &[])
@@ -459,6 +475,18 @@ where
             let pct: i64 = 50 + (done * 45).checked_div(total).unwrap_or(0) as i64;
             publisher.emit("probing", pct, &format!("checked {done}/{total} hosts"));
         };
+        // A probing resume keeps the rows the earlier pass already answered;
+        // the stage merges them back so the save does not wipe them (Go's
+        // resumeLive `kept`). Pending names are the only seeds.
+        let kept_hosts: Vec<jsscan_core::model::HostRow> = if options.probe_resume {
+            jsscan_store::load_hosts(store, scan_id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|host| !matches!(host.status.as_str(), "" | "not_checked"))
+                .collect()
+        } else {
+            Vec::new()
+        };
         crate::live::stage(
             store,
             scan_id,
@@ -466,6 +494,7 @@ where
             &seeds,
             resolve,
             &mut probe,
+            &kept_hosts,
             &cancel,
             Some(&progress),
             Some(&publisher),
@@ -489,28 +518,67 @@ where
             ..Default::default()
         });
     }
-    publisher.emit(
-        "probing",
-        95,
-        &format!(
-            "alive={} dead={} no_http={}",
-            live.counts.get("alive").copied().unwrap_or(0),
-            live.counts.get("dead").copied().unwrap_or(0),
-            live.counts.get("no_http").copied().unwrap_or(0)
-        ),
-    );
-    let crawl_seeds: Vec<String> = if live.alive.is_empty() {
-        seeds.to_vec()
+    if options.skip_live {
+        publisher.emit(
+            "probing",
+            95,
+            &format!("resuming crawl from {} stored alive host(s)", seeds.len()),
+        );
     } else {
-        live.alive
-            .iter()
-            .map(|host| format!("https://{host}/"))
-            .collect()
-    };
+        publisher.emit(
+            "probing",
+            95,
+            &format!(
+                "alive={} dead={} no_http={}",
+                live.counts.get("alive").copied().unwrap_or(0),
+                live.counts.get("dead").copied().unwrap_or(0),
+                live.counts.get("no_http").copied().unwrap_or(0)
+            ),
+        );
+    }
+    // Crawl seeds come from the stored host rows — the same set Go's
+    // inScopeAliveSeeds reads — so a resume that skipped the probe still sees
+    // every alive host, and restricted hosts seed too: deprioritised by the
+    // queue boost, never dropped. JS-app hosts sort first so their robots and
+    // pages enter the frontier ahead of the pack.
+    let domain_lc = options.domain.to_ascii_lowercase();
+    let domain_suffix = format!(".{domain_lc}");
+    let mut crawl_seeds: Vec<(String, i32)> = Vec::new();
+    {
+        let mut rows = jsscan_store::load_hosts(store, scan_id).unwrap_or_default();
+        rows.sort_by(|a, b| {
+            host_crawl_boost(&a.status, &a.tech_hints)
+                .cmp(&host_crawl_boost(&b.status, &b.tech_hints))
+                .then_with(|| a.host.cmp(&b.host))
+        });
+        for host in rows {
+            if !matches!(host.status.as_str(), "alive" | "alive_restricted") || host.out_of_scope {
+                continue;
+            }
+            let name = host.host.to_ascii_lowercase();
+            if name != domain_lc && !name.ends_with(&domain_suffix) {
+                continue;
+            }
+            crawl_seeds.push((
+                format!("https://{}/", host.host),
+                host_crawl_boost(&host.status, &host.tech_hints),
+            ));
+        }
+    }
+    if crawl_seeds.is_empty() {
+        // No stored rows — a crawl-only start on a scan that never probed, or a
+        // live stage that found nothing. Fall back to the seeds as given.
+        for seed in &seeds {
+            crawl_seeds.push((seed.clone(), 0));
+        }
+    }
 
     let mut frontier = Frontier::new();
-    for seed in &crawl_seeds {
-        frontier.push(seed_item(seed)?);
+    let mut host_boost: std::collections::HashMap<String, i32> = std::collections::HashMap::new();
+    for (seed, boost) in &crawl_seeds {
+        let item = seed_item_boost(seed, *boost)?;
+        host_boost.insert(item.host.to_ascii_lowercase(), *boost);
+        frontier.push(item);
     }
 
     let mut secrets = 0usize;
@@ -579,6 +647,9 @@ where
     let timing = std::env::var("JSSCAN_TIMING").is_ok();
     let samples: std::sync::Mutex<Vec<Sample>> = std::sync::Mutex::new(Vec::new());
     let crawl_identity = Arc::clone(&identity);
+    if let Err(error) = store.set_status(scan_id, Status::Crawling, "") {
+        eprintln!("scan status not stored: {error}");
+    }
     let outcome = jsscan_crawl::engine::run_with(
         &mut frontier,
         &BodyBudget::new(),
@@ -593,6 +664,7 @@ where
         &cancel,
         options.workers,
         options.stall_pages,
+        &host_boost,
         {
             // The identity is read per request: a token refresh may replace the bearer
             // mid-crawl, and the next page must carry the new one.

@@ -9,7 +9,7 @@ import (
 // secret before it ever reached the store, so the real value was unrecoverable from the
 // API, the JSONL stream and every export.
 func TestExtractSecretsKeepsFullValue(t *testing.T) {
-	const marker = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	const marker = "OhbVrpoi6gR1IfLBc7Wn3GMSJmXAPC5zUayEZwQk"
 	body := []byte(`x="sk-ant-api03-` + marker + `";`)
 
 	got := ExtractSecrets(body, "https://example.com/app.js")

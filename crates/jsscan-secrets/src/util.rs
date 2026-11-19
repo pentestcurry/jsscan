@@ -111,7 +111,28 @@ pub fn valid_password_value(value: &str) -> bool {
     if value.contains(". ") {
         return false;
     }
+    // A printf-style placeholder ("%filtered%", "%s%") or a JS call fragment
+    // (").concat(encodeURIComponent(e),") is template/source text, not a secret.
+    if password_template(value) || value.contains('(') || value.contains(')') {
+        return false;
+    }
     validate_not_placeholder(value)
+}
+
+/// Whether the value is entirely a `%name%` placeholder.
+fn password_template(value: &str) -> bool {
+    let inner = value
+        .strip_prefix('%')
+        .and_then(|rest| rest.strip_suffix('%'));
+    match inner {
+        Some(inner) => {
+            !inner.is_empty()
+                && inner.len() <= 32
+                && !inner.contains('%')
+                && !inner.contains(char::is_whitespace)
+        }
+        None => false,
+    }
 }
 
 /// At least two of lowercase / uppercase / digit appear.

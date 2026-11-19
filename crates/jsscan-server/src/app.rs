@@ -1669,6 +1669,146 @@ mod tests {
     }
 
     #[test]
+    fn resume_from_crawl_skips_enum_and_live_probe() {
+        // Go's Resume dispatches on the stopped stage: a crawl stop seeds from
+        // the stored alive hosts and goes straight to the crawl. Re-enumerating
+        // and re-probing 300 hosts every Resume burns minutes for no gain.
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let options: jsscan_core::model::Options = serde_json::from_value(json!({
+            "domain": "example.com",
+            "sources": ["crtsh"]
+        }))
+        .expect("options");
+        store.create_scan("rc1", &options).expect("create");
+        store
+            .db()
+            .execute(
+                "UPDATE scans SET status='stopped', stopped_stage='crawling' WHERE id='rc1'",
+                [],
+            )
+            .expect("stop");
+        store
+            .db()
+            .execute(
+                "INSERT INTO scan_hosts (scan_id, host, status) VALUES ('rc1','api.example.com','alive')",
+                [],
+            )
+            .expect("host");
+
+        let queue = std::sync::Arc::new(jsscan_runner::Queue::start(
+            store.clone(),
+            std::sync::Arc::new(|_url: &str, _headers: &[(String, String)]| {
+                Ok(jsscan_crawl::fetch::Fetched {
+                    status: 200,
+                    headers: jsscan_crawl::http1::Head {
+                        status: 200,
+                        headers: vec![],
+                    },
+                    body: Vec::new(),
+                    body_hash: "h".to_string(),
+                })
+            }),
+        ));
+        let app = App::with_queue(store.clone(), std::sync::Arc::clone(&queue));
+
+        let resume = app.handle(&Request::new("POST", "/api/scans/rc1/resume"));
+        assert_eq!(
+            resume.status,
+            202,
+            "{}",
+            String::from_utf8_lossy(&resume.body)
+        );
+
+        let jobs = queue.submitted();
+        let job = jobs
+            .iter()
+            .find(|job| job.scan_id == "rc1")
+            .expect("resume job queued");
+        assert!(
+            job.options.skip_live,
+            "crawl resume must skip the live probe"
+        );
+        assert!(!job.options.enumerate, "crawl resume must not re-enumerate");
+        assert_eq!(job.seeds, vec!["https://api.example.com/".to_string()]);
+    }
+
+    #[test]
+    fn resume_from_probing_finishes_probe_then_crawls() {
+        // Go's resumeLive: a probe stop re-checks only the names the earlier
+        // pass never answered, keeps the rows it did answer, then continues to
+        // the crawl — never a surprise re-enumeration.
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let options: jsscan_core::model::Options = serde_json::from_value(json!({
+            "domain": "example.com",
+            "sources": ["crtsh"]
+        }))
+        .expect("options");
+        store.create_scan("rp1", &options).expect("create");
+        store
+            .db()
+            .execute(
+                "UPDATE scans SET status='stopped', stopped_stage='probing' WHERE id='rp1'",
+                [],
+            )
+            .expect("stop");
+        // One host the earlier pass answered, one it never reached.
+        store
+            .db()
+            .execute(
+                "INSERT INTO scan_hosts (scan_id, host, status) VALUES ('rp1','api.example.com','alive'),('rp1','pending.example.com','not_checked')",
+                [],
+            )
+            .expect("hosts");
+
+        let queue = std::sync::Arc::new(jsscan_runner::Queue::start(
+            store.clone(),
+            std::sync::Arc::new(|_url: &str, _headers: &[(String, String)]| {
+                Ok(jsscan_crawl::fetch::Fetched {
+                    status: 200,
+                    headers: jsscan_crawl::http1::Head {
+                        status: 200,
+                        headers: vec![],
+                    },
+                    body: Vec::new(),
+                    body_hash: "h".to_string(),
+                })
+            }),
+        ));
+        let app = App::with_queue(store.clone(), std::sync::Arc::clone(&queue));
+
+        let resume = app.handle(&Request::new("POST", "/api/scans/rp1/resume"));
+        assert_eq!(
+            resume.status,
+            202,
+            "{}",
+            String::from_utf8_lossy(&resume.body)
+        );
+
+        let jobs = queue.submitted();
+        let job = jobs
+            .iter()
+            .find(|job| job.scan_id == "rp1")
+            .expect("resume job queued");
+        assert!(
+            !job.options.enumerate,
+            "probing resume must not re-enumerate"
+        );
+        assert!(
+            job.options.probe_resume,
+            "probing resume must merge kept host rows"
+        );
+        assert!(
+            !job.options.skip_live,
+            "probing resume must still run the live stage"
+        );
+        // Only the pending name seeds the probe — the answered host is kept,
+        // not re-fetched.
+        assert_eq!(job.seeds, vec!["https://pending.example.com/".to_string()]);
+    }
+
+    #[test]
     fn crawl_verify_secrets_toggle_is_persisted_before_the_job_is_queued() {
         // The verify stage reads its flag back from the stored row, so the
         // route must persist verify_secrets before queueing — a toggle that

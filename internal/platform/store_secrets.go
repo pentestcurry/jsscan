@@ -261,6 +261,13 @@ FROM scan_secrets WHERE scan_id=? ORDER BY severity DESC, type, domain_count`, i
 			v := verified.Int64 != 0
 			s.Verified = &v
 		}
+		// A value seen on five or more unrelated domains is a tracking token or
+		// shared config, not a per-target secret — demote the display severity.
+		// The stored row keeps its verdict; this is read-time presentation.
+		if s.DomainCount >= 5 &&
+			(s.Type == "high_entropy_string" || s.Type == "credential_in_url") {
+			s.Severity = "info"
+		}
 		out = append(out, s)
 	}
 	return out, rows.Err()
@@ -417,7 +424,9 @@ GROUP BY type`, scanID)
 	// "public by design" nor "provably fake".
 	if err := s.readDB().QueryRowContext(ctx, `
 SELECT COUNT(DISTINCT value) FROM scan_secrets
-WHERE scan_id = ? AND type != 'high_entropy_string'
+WHERE scan_id = ?
+  AND type NOT IN ('high_entropy_string', 'credential_context_string')
+  AND severity != 'info'
   AND (policy_status IS NULL OR policy_status NOT IN ('DEMOTED_PUBLIC', 'INVALID_CHECKSUM'))`,
 		scanID).Scan(&rollup.SignalValues); err != nil {
 		return nil, err

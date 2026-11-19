@@ -89,7 +89,7 @@ true,catalogue_intercom,kw:intercom,Qw3rTy9Pz2Lm5Nv8Qw3rTy9Pz2Lm5Nv8Qw3rTy9Pz2Lm
 true,catalogue_hubspot,kw:hubspot,3f1a9c72-5b8e-4d06-9a12-7c4e8b05d3f9
 true,catalogue_datadog,kw:datadog,qw3rty9pz2lm5nv8qw3rty9pz2lm5nv8qw3rty9p
 true,catalogue_teams_webhook,plain,https://acme.webhook.office.com/webhookb2/12345678-1234-1234-1234-123456789012@12345678-1234-1234-1234-123456789012/IncomingWebhook/12345678901234567890123456789012/12345678-1234-1234-1234-123456789012
-true,catalogue_age,plain,AGE-SECRET-KEY-1ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789
+true,catalogue_age,plain,AGE-SECRET-KEY-1OhbVrpoi6gR1IfLBc7Wn3GMSJmXAPC5zUayEZwQk
 true,catalogue_basic_auth,kw:basicauth,dXNlcjpwYXNzd29yZA==
 true,catalogue_npmrc,kw:npmrc,npm_abcdefghijklmnopqrstuvwxyz0123456789
 false,catalogue_linear_short,plain,lin_api_short

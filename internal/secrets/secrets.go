@@ -751,7 +751,7 @@ var corePatterns = []pattern{
 		typeName:    "credential_context_string",
 		severity:    "medium",
 		description: "Credential-named string (unverified)",
-		validator:   validContextValue,
+		validator:   validCredentialContextString,
 		claimless:   true,
 	},
 }
@@ -770,6 +770,12 @@ var falsePositivePatterns = []*regexp.Regexp{
 	// (var ReactPropTypesSecret = 'SECRET_DO_NOT_PASS_THIS_OR_YOU_WILL_BE_FIRED').
 	// Matched value-only, so a real secret next to it on the same line survives.
 	regexp.MustCompile(`^SECRET_DO_NOT_PASS(?:_THIS_OR_YOU_WILL_BE_FIRED)?$`),
+	// Subresource-integrity hashes: "sha256-<base64>" is a digest of a public
+	// asset, never a credential. SRI appears on every integrity= attribute.
+	regexp.MustCompile(`(?i)^sha(?:256|384|512)-[A-Za-z0-9+/=]+$`),
+	// Excel/Office binary record names (BrtBeginA, BrtRowHdr, …) that string
+	// tables in sheetJS-style parsers enumerate as data.
+	regexp.MustCompile(`^Brt[A-Z][A-Za-z0-9]*$`),
 }
 
 // Firebase service-account markers. A service-account JSON carries all four
@@ -811,7 +817,7 @@ func isFalsePositive(value string, allowUUID bool) bool {
 
 // validateHighEntropy keeps a generic quoted-string hit only when it looks like a
 // credential rather than an ordinary long string: enough Shannon entropy, more than
-// one character class, and none of the shapes that fill a minified bundle — paths,
+// one character class, and none of the shapes that fill a minified bundle â€” paths,
 // URLs, digit runs, a single repeated character, or short hex.
 func validateHighEntropy(value string) bool {
 	return entropyOk(value, entropyThreshold)
@@ -944,6 +950,12 @@ func entropyOk(value string, floor float64) bool {
 	if isHexOnly(value) && len(value) < 32 {
 		return false
 	}
+	// An alphabet constant (base64/base32/Crockford tables, "abcdef…ABCDEF…")
+	// carries long sequential runs no random credential produces. This gate is
+	// generic-only: a typed detector's own validator decides its shape.
+	if hasSequentialRun(value, 8) {
+		return false
+	}
 	entropy := calculateEntropy(value)
 	if containsCommonWord(value) && entropy < entropyWordEscape {
 		return false
@@ -955,6 +967,39 @@ func entropyOk(value string, floor float64) bool {
 // length 4+ appear anywhere inside the lowercased value, word-boundary position
 // regardless — sample strings name themselves ("sAmPLEvaluE"), random credential
 // material does not spell words.
+// hasSequentialRun reports whether the value contains n or more consecutive
+// characters stepping by one inside a single class (a-z, A-Z or 0-9), in
+// either direction. Alphabet constants are built from exactly such runs;
+// credential material is not.
+func hasSequentialRun(value string, n int) bool {
+	runes := []rune(value)
+	if len(runes) < n {
+		return false
+	}
+	run := 1
+	for i := 1; i < len(runes); i++ {
+		prev, cur := runes[i-1], runes[i]
+		step := cur - prev
+		if step != 1 && step != -1 {
+			run = 1
+			continue
+		}
+		// A step must stay inside one character class: 'z'->'A' or '9'->'A'
+		// wraps are alphabet boundaries, not sequence.
+		if (prev >= 'a' && prev <= 'z' && cur >= 'a' && cur <= 'z') ||
+			(prev >= 'A' && prev <= 'Z' && cur >= 'A' && cur <= 'Z') ||
+			(prev >= '0' && prev <= '9' && cur >= '0' && cur <= '9') {
+			run++
+			if run >= n {
+				return true
+			}
+		} else {
+			run = 1
+		}
+	}
+	return false
+}
+
 func containsCommonWord(value string) bool {
 	if len(value) < 4 {
 		return false
@@ -1470,8 +1515,16 @@ func validPasswordValue(value string) bool {
 	if strings.Contains(value, ". ") {
 		return false
 	}
+	// A printf-style placeholder ("%filtered%", "%s%") or a JS call fragment
+	// (").concat(encodeURIComponent(e),") is template/source text, not a secret.
+	if passwordTemplateRe.MatchString(value) || strings.ContainsAny(value, "()") {
+		return false
+	}
 	return validateNotPlaceholder(value)
 }
+
+// passwordTemplateRe matches a value that is entirely a %name% placeholder.
+var passwordTemplateRe = regexp.MustCompile(`^%[^%\s]{1,32}%$`)
 
 // validContextValue gates the credential-named-string detector: it should hold only
 // for literals that have not named themselves as sample/placeholder copy — words in
@@ -1496,6 +1549,10 @@ func validContextValue(value string) bool {
 	if isIdentifierShaped(value) || looksLikeIdentifier(value) {
 		return false
 	}
+	// A printf-style placeholder ("%filtered%") is template text, not a literal.
+	if passwordTemplateRe.MatchString(value) {
+		return false
+	}
 	// A long value is only a credential if it carries a credential alphabet:
 	// mixed character classes and real entropy. Without this, lifting the window
 	// would admit long prose and log lines that follow a keyword.
@@ -1503,6 +1560,18 @@ func validContextValue(value string) bool {
 		return false
 	}
 	return !(containsCommonWord(value) && calculateEntropy(value) < entropyWordEscape)
+}
+
+// validCredentialContextString is validContextValue plus the guess-class
+// exclusions: a UUID or a bare hex digest bound by a credential-shaped keyword
+// that no typed detector owns is an identifier or a hash (instrument keys,
+// aria/config blobs), not a key. UUIDs under apiKey stay — Segment, PostHog and
+// Algolia issue them — because the api_key detector claims those first.
+func validCredentialContextString(value string) bool {
+	if !validContextValue(value) {
+		return false
+	}
+	return !uuidValuePattern.MatchString(value) && !(isHexOnly(value) && len(value) >= 32)
 }
 
 // percentEncodedRe matches a single %-escaped octet.
@@ -1612,7 +1681,7 @@ var dangerouslyAllowBrowserRe = regexp.MustCompile(`dangerouslyAllowBrowser\s*:\
 
 var credentialPlaceholderRe = regexp.MustCompile(`(?i)your[-_ ]?secret|change[-_ ]?me|replace[-_ ]?with|placeholder|example|dummy|fake|test[-_ ]?secret|secret123|password123|abc123|xxxxx|00000|11111|aaaaa`)
 var credentialRepeatedCharRe = regexp.MustCompile(`(.){7,}`)
-var credentialWebpackContextRe = regexp.MustCompile(`(?i)webpack|__webpack_require__|webpackChunkName|hot\.accept|module\.hot|process\.env\.NODE_ENV`)
+var credentialWebpackContextRe = regexp.MustCompile(`(?i)webpack|__webpack_require__|webpackChunkName|hot\.accept|module\.hot|process\.env\.NODE_ENV|import\.meta\.hot|@vite/client|vite/client|__vite__|createHotContext|webpackJsonp|__webpack_modules__|installedChunks|webpack-dev-server`)
 var credentialSemverRe = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
 // credentialContextNote applies the credential_context_string sub-classifiers

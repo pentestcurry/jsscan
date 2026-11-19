@@ -69,6 +69,10 @@ struct Shared {
     frontier: Frontier,
     in_flight: usize,
     returned: Vec<FrontierItem>,
+    /// Per-host queue bias from the live stage's verdicts: JS-app hosts crawl
+    /// ahead, restricted hosts crawl last. Added to every URL the host
+    /// contributes — its pages and scripts alike.
+    host_boost: std::collections::HashMap<String, i32>,
 }
 
 /// One finished unit of work, sent back to the calling thread.
@@ -189,13 +193,18 @@ fn worker<F, L>(
                 for (url, priority, depth) in links(&item.url, &fetched) {
                     {
                         let mut guard = lock(&shared.0);
+                        let boost = guard
+                            .host_boost
+                            .get(&item.host.to_ascii_lowercase())
+                            .copied()
+                            .unwrap_or(0);
                         guard.frontier.push(FrontierItem {
                             url,
                             host: item.host.clone(),
                             scheme: item.scheme.clone(),
                             source: item.url.clone(),
                             depth,
-                            priority,
+                            priority: priority.saturating_add_signed(boost),
                         });
                     }
                     shared.1.notify_all();
@@ -261,6 +270,7 @@ pub fn run_with<F, L, B>(
     stop: &AtomicBool,
     workers: usize,
     stall_pages: u32,
+    host_boost: &std::collections::HashMap<String, i32>,
     fetch: F,
     links: L,
     mut on_body: B,
@@ -280,6 +290,7 @@ where
             frontier: std::mem::take(frontier),
             in_flight: 0,
             returned: Vec::new(),
+            host_boost: host_boost.clone(),
         }),
         Condvar::new(),
     );
@@ -390,6 +401,7 @@ where
         stop,
         workers,
         0,
+        &std::collections::HashMap::new(),
         fetch,
         links,
         |_, _| true,
@@ -431,6 +443,47 @@ mod tests {
             frontier.push(item(url));
         }
         frontier
+    }
+
+    #[test]
+    fn host_boost_reorders_a_hosts_children() {
+        // b.test seeds ahead on raw priority; the boost still lands a.test's
+        // discovered pages ahead of b.test's own children.
+        let mut a = item("https://a.test/");
+        a.priority = 20;
+        let mut b = item("https://b.test/");
+        b.priority = 15;
+        b.host = "b.test".to_string();
+        let mut frontier = Frontier::new();
+        frontier.push(a);
+        frontier.push(b);
+        let mut boost = std::collections::HashMap::new();
+        boost.insert("a.test".to_string(), -10);
+        let outcome = run_with(
+            &mut frontier,
+            &BodyBudget::new(),
+            &Cap::new(100),
+            &AtomicBool::new(false),
+            1,
+            0,
+            &boost,
+            |url| Ok(response(&format!("body for {url}"))),
+            |url, _| {
+                if url.ends_with('/') {
+                    vec![(format!("{url}child"), 20, 1)]
+                } else {
+                    Vec::new()
+                }
+            },
+            |_, _| true,
+        );
+        let order: Vec<&str> = outcome.visits.iter().map(|v| v.url.as_str()).collect();
+        let a_child = order.iter().position(|u| u.contains("a.test/child"));
+        let b_child = order.iter().position(|u| u.contains("b.test/child"));
+        assert!(
+            matches!((a_child, b_child), (Some(a), Some(b)) if a < b),
+            "boosted host's child must crawl first: {order:?}"
+        );
     }
 
     #[test]
@@ -580,6 +633,7 @@ mod tests {
             &stop,
             1,
             3,
+            &std::collections::HashMap::new(),
             |_url| {
                 if fetches.fetch_add(1, Ordering::Relaxed) >= 3 {
                     while !stop.load(Ordering::Relaxed) {
@@ -625,6 +679,7 @@ mod tests {
             &stop,
             1,
             3,
+            &std::collections::HashMap::new(),
             |_url| Ok(response("body")),
             |_, _| Vec::new(),
             move |_, _| {
@@ -650,6 +705,7 @@ mod tests {
             &stop,
             1,
             0,
+            &std::collections::HashMap::new(),
             |_url| Ok(response("body")),
             |_, _| Vec::new(),
             |_, _| false,

@@ -58,7 +58,16 @@ pub fn load_secrets(store: &Store, scan_id: &str) -> Result<Vec<SecretRow>> {
 
     let mut out = Vec::new();
     for row in rows {
-        out.push(row?);
+        let mut secret = row?;
+        // A value seen on five or more unrelated domains is a tracking token or
+        // shared config, not a per-target secret — demote the display severity.
+        // The stored row keeps its verdict; this is read-time presentation.
+        if secret.domain_count >= 5
+            && (secret.r#type == "high_entropy_string" || secret.r#type == "credential_in_url")
+        {
+            secret.severity = "info".to_string();
+        }
+        out.push(secret);
     }
     Ok(out)
 }
@@ -113,7 +122,9 @@ pub fn secret_rollup(store: &Store, scan_id: &str) -> Result<SecretValueRollup> 
 
     rollup.signal_values = conn.query_row(
         "SELECT COUNT(DISTINCT value) FROM scan_secrets
-         WHERE scan_id = ? AND type != 'high_entropy_string'
+         WHERE scan_id = ?
+           AND type NOT IN ('high_entropy_string', 'credential_context_string')
+           AND severity != 'info'
            AND (policy_status IS NULL OR policy_status NOT IN ('DEMOTED_PUBLIC', 'INVALID_CHECKSUM'))",
         [scan_id],
         |row| row.get(0),

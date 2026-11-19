@@ -261,6 +261,26 @@ func (s *server) handleExport(w http.ResponseWriter, r *http.Request) {
 				fmt.Fprintf(w, "%s\t%s\t%.2f\t%s\n", sec.Type, sec.Value, sec.Entropy, sec.SourceURL)
 			}
 		}
+	case "secrets-signal":
+		// The rollup's "worth a look" set, verbatim: typed findings only —
+		// no unnamed entropy, no loose context guesses, nothing demoted to
+		// info or a public/invalid policy verdict. This is the export that
+		// matches what the dashboard's signal count claims.
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-secrets-signal.tsv"`, sc.Domain))
+		fmt.Fprintln(w, "type\tvalue\tseverity\tverified\tsource_url")
+		for _, sec := range sc.Secrets {
+			if sec.Type == "high_entropy_string" || sec.Type == "credential_context_string" ||
+				sec.Severity == "info" ||
+				sec.Policy == "DEMOTED_PUBLIC" || sec.Policy == "INVALID_CHECKSUM" {
+				continue
+			}
+			verified := ""
+			if sec.Verified != nil {
+				verified = strconv.FormatBool(*sec.Verified)
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", sec.Type, sec.Value, sec.Severity, verified, sec.SourceURL)
+		}
 	case "secrets-values":
 		// One row per distinct value: a credential found in six bundles is one
 		// finding with six locations, not six findings. The value is verbatim.
@@ -292,7 +312,7 @@ func (s *server) handleExport(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\t%s\n", row.sec.Type, row.sec.Value, row.sec.Severity, verified, row.locations+1, row.sec.SourceURL)
 		}
 	default:
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("format must be json, names, alive, alive-all, excluded, urls, urls-all, js, routes, takeovers, cnames, params, params-wordlist, skeletons, routes-verified, openapi, postman, evidence, secrets, secrets-high or secrets-values"))
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("format must be json, names, alive, alive-all, excluded, urls, urls-all, js, routes, takeovers, cnames, params, params-wordlist, skeletons, routes-verified, openapi, postman, evidence, secrets, secrets-high, secrets-signal or secrets-values"))
 	}
 }
 

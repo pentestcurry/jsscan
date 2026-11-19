@@ -59,6 +59,15 @@ pub struct ScanOptions {
     /// Stop the crawl after this many consecutive pages that added no new
     /// secrets, routes or parameters. 0 disables the gate.
     pub stall_pages: u32,
+    /// Skip the live-probe stage and crawl the seeds as given. Set when a
+    /// resume continues a scan that already stopped during the crawl: the
+    /// stored alive hosts are the seeds, and re-probing them burns minutes
+    /// for no gain (Go's StageCrawling resume goes straight to runCrawl).
+    pub skip_live: bool,
+    /// Resume a scan that stopped mid-probe: the seeds are only the pending
+    /// names, and the live stage merges the already-answered host rows back
+    /// in before saving (Go's resumeLive keeps `kept` the same way).
+    pub probe_resume: bool,
 }
 
 /// The result of running one scan.
@@ -433,6 +442,8 @@ mod tests {
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
+            skip_live: false,
+            probe_resume: false,
         };
         let seeds = vec!["https://a.test/app.js".to_string()];
 
@@ -483,6 +494,8 @@ mod tests {
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
+            skip_live: false,
+            probe_resume: false,
         };
 
         let report = run_scan(
@@ -547,6 +560,8 @@ mod tests {
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
+            skip_live: false,
+            probe_resume: false,
         };
 
         let report = run_scan(
@@ -604,6 +619,8 @@ mod tests {
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
+            skip_live: false,
+            probe_resume: false,
         };
         let requested = std::sync::Mutex::new(Vec::new());
 
@@ -665,6 +682,8 @@ mod tests {
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
+            skip_live: false,
+            probe_resume: false,
         };
         let requested = std::sync::Mutex::new(Vec::new());
 
@@ -738,6 +757,8 @@ mod tests {
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
+            skip_live: false,
+            probe_resume: false,
         };
 
         let requested = std::sync::Mutex::new(Vec::new());
@@ -813,6 +834,8 @@ mod tests {
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
+            skip_live: false,
+            probe_resume: false,
         };
 
         let result = run_scan(
@@ -856,6 +879,8 @@ mod tests {
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
+            skip_live: false,
+            probe_resume: false,
         };
         let requested = std::sync::Mutex::new(Vec::new());
 
@@ -971,6 +996,8 @@ mod tests {
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
+            skip_live: false,
+            probe_resume: false,
         };
         let spec = br#"{"openapi":"3.0.0","info":{"title":"API","version":"1"},
             "paths":{"/v1/items":{"get":{"summary":"List"}}}}"#;
@@ -1083,6 +1110,8 @@ mod tests {
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
+            skip_live: false,
+            probe_resume: false,
         };
 
         let report = run_scan(
@@ -1155,6 +1184,8 @@ mod tests {
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
+            skip_live: false,
+            probe_resume: false,
         };
         let seeds = vec!["https://a.test/app.js".to_string()];
 
@@ -1201,6 +1232,8 @@ mod tests {
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
+            skip_live: false,
+            probe_resume: false,
         };
         let seeds = vec!["https://a.test/app.js".to_string()];
 
@@ -1252,6 +1285,8 @@ mod tests {
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
+            skip_live: false,
+            probe_resume: false,
         };
         let seeds = vec!["https://a.test/".to_string()];
 
@@ -1293,6 +1328,8 @@ mod tests {
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
+            skip_live: false,
+            probe_resume: false,
         };
         let seeds = vec!["https://a.test/".to_string()];
 
@@ -1343,6 +1380,8 @@ mod tests {
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
+            skip_live: false,
+            probe_resume: false,
         };
         let seeds = vec![
             "https://a.test/src/auth.js".to_string(),
@@ -1391,6 +1430,8 @@ mod tests {
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
+            skip_live: false,
+            probe_resume: false,
         };
         let seeds = vec!["https://a.test/app.js".to_string()];
         let map = br#"{
@@ -1455,6 +1496,8 @@ mod tests {
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
+            skip_live: false,
+            probe_resume: false,
         };
         let seeds = vec!["https://a.test/app.js".to_string()];
 
@@ -1500,6 +1543,8 @@ mod tests {
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
+            skip_live: false,
+            probe_resume: false,
         };
         let seeds = vec!["https://a.test/".to_string()];
 
@@ -1548,6 +1593,8 @@ mod tests {
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
+            skip_live: false,
+            probe_resume: false,
         };
         let report = run_scan(&store, "scan-quiet", &quiet, &seeds, |_url| {
             Ok(Fetched {
@@ -1573,6 +1620,8 @@ mod tests {
             archived_bundles: true,
             workers: 0,
             stall_pages: 0,
+            skip_live: false,
+            probe_resume: false,
         };
         let report = run_scan(&store, "scan-archive", &opted_in, &seeds, |url| {
             let (status, body): (u16, Vec<u8>) = if url.contains("cdx") {
@@ -1637,6 +1686,8 @@ mod tests {
                 archived_bundles: false,
                 workers: 0,
                 stall_pages: 0,
+                skip_live: false,
+                probe_resume: false,
             },
             &["https://a.test/".to_string()],
             move |_url, headers| {
@@ -1705,6 +1756,8 @@ mod tests {
                 archived_bundles: false,
                 workers: 0,
                 stall_pages: 0,
+                skip_live: false,
+                probe_resume: false,
             },
             &seeds,
             |url| {
@@ -1753,6 +1806,8 @@ mod tests {
                 archived_bundles: false,
                 workers: 0,
                 stall_pages: 0,
+                skip_live: false,
+                probe_resume: false,
             },
             &seeds,
             |url| {

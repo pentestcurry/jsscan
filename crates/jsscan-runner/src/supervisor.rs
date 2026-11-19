@@ -315,6 +315,8 @@ mod tests {
                 archived_bundles: false,
                 workers: 0,
                 stall_pages: 0,
+                skip_live: false,
+                probe_resume: false,
             },
             seeds: vec!["https://a.test/".to_string()],
         }));

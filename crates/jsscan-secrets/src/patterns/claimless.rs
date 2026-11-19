@@ -74,7 +74,7 @@ pub fn claimless_patterns() -> &'static [Pattern] {
                 "credential_context_string",
                 "medium",
                 "Credential-named string (unverified)",
-                Some(valid_context_value),
+                Some(valid_credential_context_string),
             ),
         ]
     })
@@ -84,6 +84,18 @@ pub fn claimless_patterns() -> &'static [Pattern] {
 /// digit run, not an identifier — and a long value must carry a credential
 /// alphabet (mixed classes and real entropy), or lifting the window to 200
 /// characters would admit prose and log lines that follow a keyword.
+/// The regex detector's gate: `valid_context_value` plus the guess-class
+/// exclusions — a UUID or a bare hex digest bound by a credential-shaped
+/// keyword that no typed detector owns is an identifier or a hash (instrument
+/// keys, aria/config blobs), not a key. UUIDs under apiKey stay — Segment,
+/// PostHog and Algolia issue them — because the api_key detector claims those
+/// first, and `context_label` keeps the permissive gate.
+pub(crate) fn valid_credential_context_string(value: &str) -> bool {
+    valid_context_value(value)
+        && !crate::filters::uuid_value(value)
+        && !(crate::util::is_hex_only(value) && value.len() >= 32)
+}
+
 pub(crate) fn valid_context_value(value: &str) -> bool {
     use crate::entropy::{calculate_entropy, contains_common_word, ENTROPY_WORD_ESCAPE};
     use crate::filters::looks_like_identifier;
@@ -98,11 +110,31 @@ pub(crate) fn valid_context_value(value: &str) -> bool {
     if is_identifier_shaped(value) || looks_like_identifier(value) {
         return false;
     }
+    // A printf-style placeholder ("%filtered%") is template text, not a literal.
+    if percent_placeholder(value) {
+        return false;
+    }
     let entropy = calculate_entropy(value);
     if value.len() > 40 && (entropy < 3.5 || !has_mixed_character_classes(value)) {
         return false;
     }
     !(contains_common_word(value) && entropy < ENTROPY_WORD_ESCAPE)
+}
+
+/// Whether the value is entirely a `%name%` placeholder.
+fn percent_placeholder(value: &str) -> bool {
+    let inner = value
+        .strip_prefix('%')
+        .and_then(|rest| rest.strip_suffix('%'));
+    match inner {
+        Some(inner) => {
+            !inner.is_empty()
+                && inner.len() <= 32
+                && !inner.contains('%')
+                && !inner.contains(char::is_whitespace)
+        }
+        None => false,
+    }
 }
 
 /// A single `%`-escaped octet. Credential literals are never percent-encoded;

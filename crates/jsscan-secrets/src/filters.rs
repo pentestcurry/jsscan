@@ -331,6 +331,11 @@ pub fn false_positive_patterns() -> &'static [Regex] {
             // ships. Matched value-only, so a real secret beside it survives.
             Regex::new(r"^SECRET_DO_NOT_PASS(?:_THIS_OR_YOU_WILL_BE_FIRED)?$")
                 .expect("false positive regex"),
+            // Subresource-integrity hashes: "sha256-<base64>" is a digest of a
+            // public asset, never a credential.
+            Regex::new(r"(?i)^sha(?:256|384|512)-[A-Za-z0-9+/=]+$").expect("false positive regex"),
+            // Excel/Office binary record names (BrtBeginA, BrtRowHdr, …).
+            Regex::new(r"^Brt[A-Z][A-Za-z0-9]*$").expect("false positive regex"),
         ]
     })
 }
@@ -353,7 +358,13 @@ pub fn is_false_positive(value: &str, allow_uuid: bool) -> bool {
     false_positive_patterns()
         .iter()
         .any(|pattern| pattern.is_match(value))
-        || (!allow_uuid && uuid_pattern().is_match(value))
+        || (!allow_uuid && uuid_value(value))
+}
+
+/// Whether the whole value is a UUID — the shape instrument keys and config
+/// blobs take near credential keywords.
+pub(crate) fn uuid_value(value: &str) -> bool {
+    uuid_pattern().is_match(value)
 }
 
 /// Keys issued to browsers on purpose. Format matching cannot tell them from a

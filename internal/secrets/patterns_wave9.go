@@ -61,14 +61,14 @@ var wave9Patterns = []pattern{
 		// generic google_api_key.
 		typeName:    "firebase_web_api_key",
 		severity:    "medium",
-		description: "Firebase web API key",
+		description: "Firebase web API key (often an intentional client-side key)",
 		regex:       regexp.MustCompile(`(?i)firebase[^\n]{0,200}(AIza[0-9A-Za-z_\-]{35})(?:[^0-9A-Za-z_\-]|$)`),
 		validator:   validFirebaseWebAPIKey,
 	},
 	{
 		typeName:    "firebase_web_api_key",
 		severity:    "medium",
-		description: "Firebase web API key",
+		description: "Firebase web API key (often an intentional client-side key)",
 		regex:       regexp.MustCompile(`(AIza[0-9A-Za-z_\-]{35})(?:[^0-9A-Za-z_\-]|$)[^\n]{0,200}(?:firebaseapp\.com|firebaseio\.com|firebasedatabase\.app|firebase)`),
 		validator:   validFirebaseWebAPIKey,
 	},

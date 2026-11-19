@@ -25,14 +25,14 @@
 
   // Secrets severity chips are multi-select: the default view is the
   // critical/high/medium set because ~98% of open-on-load rows are low-severity
-  // high_entropy_string noise. "all"/"live" are exclusive pseudo-entries and
-  // "reset" restores the default set.
+  // high_entropy_string noise. "all"/"live"/"noise" are exclusive pseudo-entries
+  // and "reset" restores the default set.
   const SECRET_SEV_DEFAULT = ["critical", "high", "medium"];
   const secretSeverityToggle = (current, value) => {
     const list = Array.isArray(current) ? current.slice() : [current];
     if (value === "reset") return SECRET_SEV_DEFAULT.slice();
-    if (value === "all" || value === "live") return [value];
-    if (list.length === 1 && (list[0] === "all" || list[0] === "live")) {
+    if (value === "all" || value === "live" || value === "noise") return [value];
+    if (list.length === 1 && (list[0] === "all" || list[0] === "live" || list[0] === "noise")) {
       return [value];
     }
     const i = list.indexOf(value);
@@ -2814,6 +2814,7 @@
             <label class="field" title="0 = never stop. Set to e.g. 50 to stop the crawl automatically when 50 consecutive pages yield no new secrets, routes or parameters.">Stop crawl after N empty pages
               <input type="number" name="stall_pages" value="10" min="1" max="500" />
             </label>
+            <p class="muted" style="margin:0.15rem 0 0.4rem">The URI crawl always runs unlimited — no request cap and 20 fetch workers (<code>JSSCAN_MAX_REQUESTS</code> overrides the cap on the Rust server). JS-app hosts crawl first; 401/403 hosts crawl last. The stall gate is the only crawl budget.</p>
             <details class="collapsible">
               <summary>Nuclei Scan (optional)</summary>
               <label class="field">Severities (comma-separated)
@@ -3667,6 +3668,37 @@
 
   function paintScan(scan) {
     state.currentScan = scan;
+    // Row tables (/secrets, /hosts, /params) are fetched once and cached for the
+    // visit. During a live crawl the shell's rollups keep rising; if the operator
+    // opened Secrets while only one finding existed, the cache stayed at that
+    // partial load forever while the summary claimed hundreds. Drop a stale
+    // cache so the open tab refetches on the next paint.
+    if (state.rowsCache.id === scan.id) {
+      const secretRows = scan.secret_rollup?.rows;
+      if (
+        state.rowsCache.secrets &&
+        typeof secretRows === "number" &&
+        state.rowsCache.secrets.length !== secretRows
+      ) {
+        state.rowsCache.secrets = null;
+      }
+      const hostTotal = scan.host_summary?.total;
+      if (
+        state.rowsCache.hosts &&
+        typeof hostTotal === "number" &&
+        state.rowsCache.hosts.length !== hostTotal
+      ) {
+        state.rowsCache.hosts = null;
+      }
+      const badgeParams = state.rowsCache.badges?.params;
+      if (
+        state.rowsCache.params &&
+        typeof badgeParams === "number" &&
+        state.rowsCache.params.length !== badgeParams
+      ) {
+        state.rowsCache.params = null;
+      }
+    }
     // The Parameters badge needs a separate read (see loadBadges); fire it once
     // per scan visit, and the repaint fills the number in.
     loadBadges(scan);
@@ -3769,6 +3801,7 @@
               <option value="routes-verified">Verified routes</option>
               <option value="secrets">All secrets (plain text, unmasked)</option>
               <option value="secrets-high">High-severity secrets</option>
+              <option value="secrets-signal">Signal secrets (typed, non-noise)</option>
             </select>
           </label>
           ${canRescan ? `<button type="button" class="danger" id="delete-btn" title="Delete scan and all its data">Delete</button>` : ""}
@@ -5268,11 +5301,13 @@
     const sevOrder = ["critical", "high", "medium", "low", "info"];
     const sevSel = Array.isArray(state.secretSeverity) ? state.secretSeverity : [state.secretSeverity || "all"];
     const sevSet = new Set(sevSel);
-    const sevChips = sevSel.filter((s) => s !== "all" && s !== "live");
+    const sevChips = sevSel.filter((s) => s !== "all" && s !== "live" && s !== "noise");
     const showAllSev = sevSet.has("all");
     const liveOnly = sevSet.has("live") && !showAllSev;
-    const isSevDefault = !showAllSev && !liveOnly && sevChips.length === SECRET_SEV_DEFAULT.length && SECRET_SEV_DEFAULT.every((s) => sevChips.includes(s));
+    const noiseOnly = sevSet.has("noise") && !showAllSev;
+    const isSevDefault = !showAllSev && !liveOnly && !noiseOnly && sevChips.length === SECRET_SEV_DEFAULT.length && SECRET_SEV_DEFAULT.every((s) => sevChips.includes(s));
     const liveCount = secrets.filter((s) => s.verified === true).length;
+    const noiseCount = secrets.filter((s) => s.type === "high_entropy_string").length;
     // One predicate, used by both views. The grouped-by-value view is the
     // default, and it used to render every distinct value regardless of the
     // selected severity — the chips repainted and the table never changed.
@@ -5280,6 +5315,7 @@
       if (showAllSev) return true;
       const sevOk = sevChips.length === 0 || sevChips.includes(s.severity);
       if (liveOnly) return sevOk && s.verified === true;
+      if (noiseOnly) return sevOk && s.type === "high_entropy_string";
       return sevOk;
     };
     const visible = secrets.filter(severityMatch);
@@ -5358,10 +5394,11 @@
       ${secrets.length ? `
         <div class="filters">
           ${sevOrder.filter((s) => counts[s]).map((s) =>
-            `<button type="button" data-ssev="${s}" class="${!showAllSev && !liveOnly && sevChips.includes(s) ? "active" : ""}">${s} <span class="badge count">${counts[s]}</span></button>`
+            `<button type="button" data-ssev="${s}" class="${!showAllSev && !liveOnly && !noiseOnly && sevChips.includes(s) ? "active" : ""}">${s} <span class="badge count">${counts[s]}</span></button>`
           ).join("")}
           <button type="button" data-ssev="all" class="${showAllSev ? "active" : ""}">All <span class="badge count">${secrets.length}</span></button>
           ${liveCount ? `<button type="button" data-ssev="live" class="${liveOnly ? "active" : ""}" title="Only credentials the opt-in active verification confirmed live">live (verified) <span class="badge count">${liveCount}</span></button>` : ""}
+          ${noiseCount ? `<button type="button" data-ssev="noise" class="${noiseOnly ? "active" : ""}" title="Only unnamed high-entropy strings — bundled constants and hashes, not typed credentials">noise <span class="badge count">${noiseCount}</span></button>` : ""}
           <button type="button" data-ssev="reset" class="${isSevDefault ? "active" : ""}" title="Back to the default critical/high/medium view">reset</button>
           <button type="button" data-sgroup="value" class="${groupByValue ? "active" : ""}" title="Group by the value instead of the row: one credential found in six bundles is one finding with six locations.">distinct values <span class="badge count">${distinct}</span></button>
         </div>
@@ -5371,10 +5408,11 @@
         <button type="button" class="secondary verify-secrets-now" data-scan="${esc(scan.id)}" title="Run the opt-in read-only live checks against this scan's stored credentials now (GitHub, Slack, Stripe, AWS pair, Google). Nothing is created, listed or deleted at the provider.">Verify Secrets Now</button>
         <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=secrets">Export all secrets (plain text)</a>
         <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=secrets-high">Export high-severity secrets</a>
+        <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=secrets-signal" title="Typed provider findings only — the same set the rollup counts as signal. No unnamed entropy strings, no context guesses, nothing demoted.">Export signal secrets</a>
         <a class="btn secondary" href="/api/scans/${esc(scan.id)}/export?format=secrets-values">Export distinct values</a>
       </div>
       ${!secrets.length ? `<p class="muted">No secrets found yet. Secrets are only extracted during a URI crawl — start one from the URI crawl page.</p>`
-        : !listed.length ? `<p class="muted">${liveOnly ? "No actively verified credentials in this scan — run a crawl with “verify secrets actively” enabled." : "No secrets with this severity."}</p>`
+        : !listed.length ? `<p class="muted">${liveOnly ? "No actively verified credentials in this scan — run a crawl with “verify secrets actively” enabled." : noiseOnly ? "No high-entropy noise rows in this scan." : "No secrets with this severity."}</p>`
         : `<div style="overflow:auto">
         <table>
           <thead><tr>

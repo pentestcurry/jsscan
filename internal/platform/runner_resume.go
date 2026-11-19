@@ -44,6 +44,31 @@ func (r *Runner) emitStopped(id string) {
 	}
 }
 
+// jsAppTechHints are the live probe's framework fingerprints: a host serving one
+// of these stacks is where the JavaScript worth crawling lives.
+var jsAppTechHints = map[string]bool{
+	"react": true, "vue": true, "angular": true,
+	"nextjs": true, "nodejs": true, "webpack": true,
+}
+
+// hostCrawlBoost is the crawl queue bias one probed host earns. A host that
+// fingerprinted as a JS app goes ahead of equal-URL-type peers; a host that
+// answers every path with 401/403 goes last — it is still crawled (and still
+// recorded), it just stops competing for the same budget as open app hosts.
+func hostCrawlBoost(status string, hints []string) int {
+	boost := 0
+	if status == "alive_restricted" {
+		boost += 15
+	}
+	for _, hint := range hints {
+		if jsAppTechHints[strings.ToLower(hint)] {
+			boost -= 10
+			break
+		}
+	}
+	return boost
+}
+
 func inScopeAliveSeeds(hosts []HostRow, domain string) []crawl.SeedHost {
 	var out []crawl.SeedHost
 	domain = strings.ToLower(strings.TrimSpace(domain))
@@ -64,7 +89,7 @@ func inScopeAliveSeeds(hosts []HostRow, domain string) []crawl.SeedHost {
 		} else if h.Code > 0 {
 			scheme = "http"
 		}
-		out = append(out, crawl.SeedHost{Host: h.Host, Scheme: scheme})
+		out = append(out, crawl.SeedHost{Host: h.Host, Scheme: scheme, Boost: hostCrawlBoost(h.Status, h.TechHints)})
 	}
 	return out
 }

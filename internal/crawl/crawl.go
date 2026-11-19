@@ -145,6 +145,11 @@ func seedKey(host, scheme string) string {
 type SeedHost struct {
 	Host   string `json:"host"`
 	Scheme string `json:"scheme,omitempty"` // "https" or "http"; empty => prefer https
+	// Boost adjusts every URL this host contributes in the priority queue:
+	// negative crawls it ahead of equal-URL-type peers (a host that fingerprinted
+	// as a JS app), positive pushes it back (a 401/403 host whose every fetch
+	// answers a login page). 0 is neutral.
+	Boost int `json:"boost,omitempty"`
 }
 
 // URLRecord is one discovered responding URL.
@@ -468,6 +473,23 @@ func Crawl(ctx context.Context, seeds []SeedHost, opts Options) (*Result, error)
 		}
 	}
 
+	// Per-host queue bias from the live stage's verdicts: JS-app hosts crawl
+	// ahead, restricted hosts crawl last. The boost rides every URL the host
+	// contributes — its robots, pages and scripts alike.
+	hostBoost := make(map[string]int, len(seeds))
+	for _, seed := range seeds {
+		host := strings.ToLower(strings.TrimSpace(seed.Host))
+		if host == "" {
+			continue
+		}
+		if u, err := url.Parse("http://" + host); err == nil {
+			host = u.Hostname()
+		}
+		if seed.Boost != 0 {
+			hostBoost[host] = seed.Boost
+		}
+	}
+
 	// Compile excluded patterns
 	var excludedPatterns []*regexp.Regexp
 	for _, pattern := range opts.ExcludedPatterns {
@@ -704,7 +726,7 @@ func Crawl(ctx context.Context, seeds []SeedHost, opts Options) (*Result, error)
 			host:     host,
 			scheme:   scheme,
 			depth:    depth,
-			priority: probePriorityFor(source, raw),
+			priority: probePriorityFor(source, raw) + hostBoost[host],
 			source:   source,
 		})
 		queued.Add(1)

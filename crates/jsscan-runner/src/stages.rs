@@ -117,7 +117,31 @@ pub(crate) fn same_host(left: &str, right: &str) -> bool {
     }
 }
 
-pub(crate) fn seed_item(seed: &str) -> anyhow_like::Result<FrontierItem> {
+/// The live probe's framework fingerprints: a host serving one of these stacks
+/// is where the JavaScript worth crawling lives. Mirrors Go's `jsAppTechHints`.
+const JS_APP_TECH_HINTS: [&str; 6] = ["react", "vue", "angular", "nextjs", "nodejs", "webpack"];
+
+/// The crawl queue bias one probed host earns — Go's `hostCrawlBoost`. A host
+/// that fingerprinted as a JS app goes ahead of equal-URL-type peers; a host
+/// that answers every path with 401/403 goes last. It is still crawled (and
+/// still recorded); it just stops competing for the same budget as open app
+/// hosts.
+pub(crate) fn host_crawl_boost(status: &str, hints: &[String]) -> i32 {
+    let mut boost = 0;
+    if status == "alive_restricted" {
+        boost += 15;
+    }
+    if hints
+        .iter()
+        .any(|hint| JS_APP_TECH_HINTS.contains(&hint.to_ascii_lowercase().as_str()))
+    {
+        boost -= 10;
+    }
+    boost
+}
+
+/// A seed whose every URL inherits the live stage's per-host queue bias.
+pub(crate) fn seed_item_boost(seed: &str, boost: i32) -> anyhow_like::Result<FrontierItem> {
     let url = url::Url::parse(seed).map_err(|error| error.to_string())?;
     Ok(FrontierItem {
         url: url.to_string(),
@@ -125,7 +149,7 @@ pub(crate) fn seed_item(seed: &str) -> anyhow_like::Result<FrontierItem> {
         scheme: url.scheme().to_string(),
         source: "seed".to_string(),
         depth: 0,
-        priority: 20,
+        priority: 20u32.saturating_add_signed(boost),
     })
 }
 
@@ -434,4 +458,20 @@ pub(crate) fn source_name_label(
         }
     }
     best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_crawl_boost;
+
+    #[test]
+    fn boost_prefers_js_apps_and_postpones_restricted_hosts() {
+        assert_eq!(
+            host_crawl_boost("alive", &["nginx".into(), "react".into()]),
+            -10
+        );
+        assert_eq!(host_crawl_boost("alive_restricted", &[]), 15);
+        assert_eq!(host_crawl_boost("alive_restricted", &["nextjs".into()]), 5);
+        assert_eq!(host_crawl_boost("alive", &["nginx".into()]), 0);
+    }
 }

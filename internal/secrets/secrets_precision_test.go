@@ -281,3 +281,38 @@ func TestSupabaseServiceRoleIsRetagged(t *testing.T) {
 		t.Error("an anon JWT was retagged as a service key")
 	}
 }
+
+// The Upstox scan's remaining noise classes: SRI hashes, charset constants and
+// Office record names are data, not credentials; template placeholders and JS
+// fragments are not passwords; UUIDs and bare hex digests near a credential
+// word are identifiers, not keys.
+func TestSecretNoiseShapesStayQuiet(t *testing.T) {
+	bodies := []string{
+		`<script integrity="sha384-oqVuAfXRKap7fdgcCY5uykM6+R9GqQ8K/uxy9rx7HNQlGYl1kPzQho1wx8JfbHKJ">`,
+		`var b64="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";`,
+		`var c32="0123456789ABCDEFGHJKMNPQRSTVWXYZ";`,
+		`password: "%filtered%"`,
+		`password = ").concat(encodeURIComponent(e),"`,
+		`passphrase: "3fa85f64-5717-4562-b3fc-2c963f66afa6"`,
+		`pwd: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"`,
+	}
+	for _, body := range bodies {
+		for _, s := range ExtractSecrets([]byte(body), "https://example.com/app.js") {
+			t.Errorf("noise shape reported as %s: %q (%s)", s.Type, s.Value, body)
+		}
+	}
+
+	// Genuine material of the same detectors still reports.
+	positives := []struct {
+		body string
+		typ  string
+	}{
+		{`password: "Tr0ub4dor&3xample"`, "password"},
+		{`passphrase: "aB3xK9mQ7pR2wT8zL4vN6sY5hJ2kF8d"`, "credential_context_string"},
+	}
+	for _, tc := range positives {
+		if !corpusHasType(ExtractSecrets([]byte(tc.body), "https://example.com/app.js"), tc.typ) {
+			t.Errorf("genuine %s material was not reported: %s", tc.typ, tc.body)
+		}
+	}
+}

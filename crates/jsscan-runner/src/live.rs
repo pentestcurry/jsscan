@@ -79,6 +79,7 @@ pub fn stage<F>(
     seeds: &[String],
     resolve: &(dyn Fn(&str) -> Vec<String> + Send + Sync),
     fetch: &mut F,
+    kept_hosts: &[HostRow],
     cancel: &AtomicBool,
     progress: Option<&(dyn Fn(usize, usize) + Send + Sync)>,
     publisher: Option<&hub::Publisher>,
@@ -213,7 +214,37 @@ where
         }
         outcome.hosts.push(row);
     }
-    counts.insert("total".to_string(), result.hosts.len() as i64);
+    // A probing resume re-checks only the pending names; the hosts an earlier
+    // pass already answered keep their rows (Go's resumeLive merges `kept` the
+    // same way). A fresh probe of the same name wins over the kept row.
+    if !kept_hosts.is_empty() {
+        let mut seen: std::collections::HashSet<String> = outcome
+            .hosts
+            .iter()
+            .map(|host| host.host.to_ascii_lowercase())
+            .collect();
+        for kept in kept_hosts {
+            if seen.insert(kept.host.to_ascii_lowercase()) {
+                outcome.hosts.push(kept.clone());
+            }
+        }
+        // Recount over the merged set: the per-status counters were built from
+        // this pass's probes alone.
+        let keys: Vec<String> = counts.keys().cloned().collect();
+        for key in keys {
+            if key != "total" {
+                *counts.get_mut(&key).expect("fixed key set") = 0;
+            }
+        }
+        for host in &outcome.hosts {
+            if let Some(count) = counts.get_mut(host.status.as_str()) {
+                *count += 1;
+            }
+        }
+        counts.insert("total".to_string(), outcome.hosts.len() as i64);
+    } else {
+        counts.insert("total".to_string(), result.hosts.len() as i64);
+    }
     outcome.counts = counts;
 
     // A cancelled pass has not checked the remaining hosts. Persisting those as
@@ -695,6 +726,7 @@ mod tests {
             &seeds.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
             resolve,
             fetch,
+            &[],
             &cancel,
             None,
             None,
@@ -728,6 +760,7 @@ mod tests {
             &["a.test".to_string()],
             &resolve,
             &mut fetch,
+            &[],
             &cancel,
             None,
             None,

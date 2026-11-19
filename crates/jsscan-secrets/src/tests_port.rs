@@ -516,7 +516,7 @@ fn test_provider_type_wins_over_bare_fallback() {
 
 #[test]
 fn test_extract_secrets_keeps_full_value() {
-    const MARKER: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    const MARKER: &str = "OhbVrpoi6gR1IfLBc7Wn3GMSJmXAPC5zUayEZwQk";
     let body = format!(r#"x="sk-ant-api03-{MARKER}";"#);
     let found = scan(&body);
     assert!(!found.is_empty(), "no secrets extracted");
@@ -1405,6 +1405,42 @@ fn test_provider_patterns_still_fire() {
             "{want} not reported from {body}: {found:?}"
         );
     }
+}
+
+#[test]
+fn secret_noise_shapes_stay_quiet() {
+    // SRI hashes, charset constants, template placeholders, JS fragments,
+    // UUIDs and bare hex digests near a credential word are data, not secrets.
+    let bodies = [
+        r#"<script integrity="sha384-oqVuAfXRKap7fdgcCY5uykM6+R9GqQ8K/uxy9rx7HNQlGYl1kPzQho1wx8JfbHKJ">"#,
+        r#"var b64="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";"#,
+        r#"var c32="0123456789ABCDEFGHJKMNPQRSTVWXYZ";"#,
+        r#"password: "%filtered%""#,
+        r#"password = ").concat(encodeURIComponent(e),""#,
+        r#"passphrase: "3fa85f64-5717-4562-b3fc-2c963f66afa6""#,
+        r#"pwd: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef""#,
+    ];
+    for body in bodies {
+        for hit in scan(body) {
+            assert!(
+                !matches!(
+                    hit.type_name,
+                    "high_entropy_string" | "password" | "credential_context_string"
+                ),
+                "noise shape reported as {}: {:?} ({body})",
+                hit.type_name,
+                hit.value
+            );
+        }
+    }
+
+    // Genuine material of the same detectors still reports.
+    let password = scan(r#"password: "Tr0ub4dor&3xample""#);
+    assert!(password.iter().any(|hit| hit.type_name == "password"));
+    let context = scan(r#"passphrase: "aB3xK9mQ7pR2wT8zL4vN6sY5hJ2kF8d""#);
+    assert!(context
+        .iter()
+        .any(|hit| hit.type_name == "credential_context_string"));
 }
 
 #[test]

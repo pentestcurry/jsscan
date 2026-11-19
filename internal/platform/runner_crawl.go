@@ -29,6 +29,7 @@ func (r *Runner) runCrawl(ctx context.Context, id string, seeds []crawl.SeedHost
 
 	crawlUnlimited, crawlIgnoreRobots, crawlExternalScripts, crawlAuthDiff := true, false, false, false
 	crawlStallPages := 0
+	scanUnlimited := false
 	var crawlExternalHosts []string
 	var crawlProbeWS, crawlConfirmSignals, crawlArchivedBundles bool
 	crawlDomain := ""
@@ -42,9 +43,10 @@ func (r *Runner) runCrawl(ctx context.Context, id string, seeds []crawl.SeedHost
 		crawlConfirmSignals = sc.Options.ConfirmSignals
 		crawlArchivedBundles = sc.Options.ArchivedBundles
 		crawlStallPages = sc.Options.StallPages
+		scanUnlimited = sc.Options.Unlimited
 		crawlDomain = sc.Domain
 	}
-	crawlStallPages = stallPagesOrDefault(crawlStallPages)
+	crawlStallPages = stallPagesOrDefault(crawlStallPages, scanUnlimited)
 
 	batchWriter := r.Store.NewBatchWriter(id, 500, 500*time.Millisecond)
 	defer func() {
@@ -471,11 +473,16 @@ func (r *Runner) runCrawl(ctx context.Context, id string, seeds []crawl.SeedHost
 	return false, nil
 }
 
-// stallPagesOrDefault maps the stored "never stall" (0) onto the pipeline
-// default. The stored row keeps the user's 0; only the crawl call is defaulted.
-func stallPagesOrDefault(v int) int {
-	if v == 0 {
-		return 10
+// stallPagesOrDefault mirrors the Rust queue's rule (routes_scans.rs): an
+// explicit value wins; an unlimited scan keeps 0 so the stall gate stays off;
+// everyone else gets the pipeline default so a plain crawl still terminates.
+// The stored row keeps the user's 0 — only the crawl call is defaulted.
+func stallPagesOrDefault(v int, unlimited bool) int {
+	if v != 0 {
+		return v
 	}
-	return v
+	if unlimited {
+		return 0
+	}
+	return 10
 }

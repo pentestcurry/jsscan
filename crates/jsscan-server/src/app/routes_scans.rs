@@ -715,25 +715,62 @@ impl App {
             }
         }
 
+        // Go's Resume dispatches on the stage the run stopped in: a crawl stop
+        // seeds from the stored alive hosts and goes straight to the crawl; a
+        // probe stop re-checks only the names the earlier pass never answered
+        // and then continues to the crawl (Go's resumeLive).
+        let resume_stage = if status == "resuming" {
+            scan.stopped_stage.as_str()
+        } else {
+            ""
+        };
+        let resume_from_crawl = resume_stage == "crawling";
+        let resume_from_probing = resume_stage == "probing";
+
         // Enumeration sources can still name hosts outside the scanned domain;
         // only names at or under it may seed the crawl.
         let domain_lc = scan.domain.to_ascii_lowercase();
         let domain_suffix = format!(".{domain_lc}");
-        let mut seeds: Vec<String> = jsscan_store::load_hosts(store, id)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|host| {
-                host.status == "alive" && !host.out_of_scope && {
-                    let h = host.host.to_ascii_lowercase();
-                    h == domain_lc || h.ends_with(&domain_suffix)
-                }
-            })
-            .map(|host| format!("https://{}/", host.host))
-            .collect();
+        let in_domain = |name: &str| {
+            let h = name.to_ascii_lowercase();
+            h == domain_lc || h.ends_with(&domain_suffix)
+        };
+        let mut seeds: Vec<String> = if resume_from_probing {
+            // Pending = host rows the probe never reached. A cancelled pass
+            // saves nothing, so an empty row set means every enumerated name
+            // is still pending — fall back to scan_names, like Go's resumeLive.
+            let pending: Vec<String> = jsscan_store::load_hosts(store, id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|host| {
+                    matches!(host.status.as_str(), "" | "not_checked") && in_domain(&host.host)
+                })
+                .map(|host| format!("https://{}/", host.host))
+                .collect();
+            if !pending.is_empty() {
+                pending
+            } else {
+                jsscan_store::load_names(store, id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|name| name.name)
+                    .filter(|name| in_domain(name))
+                    .map(|name| format!("https://{name}/"))
+                    .collect()
+            }
+        } else {
+            jsscan_store::load_hosts(store, id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|host| {
+                    host.status == "alive" && !host.out_of_scope && in_domain(&host.host)
+                })
+                .map(|host| format!("https://{}/", host.host))
+                .collect()
+        };
         if seeds.is_empty() {
             seeds.push(format!("https://{}/", scan.domain));
         }
-
         let job = Job {
             scan_id: id.to_string(),
             options: ScanOptions {
@@ -741,12 +778,21 @@ impl App {
                 max_requests: std::env::var("JSSCAN_MAX_REQUESTS")
                     .ok()
                     .and_then(|value| value.parse().ok())
-                    .unwrap_or(500),
+                    // Go's runner hardwires Unlimited for the URI crawl — the only
+                    // budgets are the stall gate and the body budget. The env var is
+                    // an explicit operator ceiling, not a default: an unset value
+                    // must not silently cap a long scan at 500 requests.
+                    .unwrap_or(u64::MAX),
                 // The UI no longer offers a picker: it sends every available
                 // source/tool, so a non-empty list means "enumerate". A crawl-only
                 // start goes straight to the crawl; re-running the enumerators
                 // there would make the URI page's Crawl button wait on eight tools.
-                enumerate: status != "crawling"
+                // A resume that stopped during the crawl continues from the
+                // stored alive hosts: no re-enumeration, no re-probe — the same
+                // split Go's runner makes between resumeLive and runCrawl.
+                enumerate: !resume_from_crawl
+                    && !resume_from_probing
+                    && status != "crawling"
                     && (!scan.options.sources.is_empty()
                         || !scan.options.tools.is_empty()
                         || std::env::var("JSSCAN_ENUM").is_ok()),
@@ -766,6 +812,8 @@ impl App {
                 } else {
                     jsscan_core::model::DEFAULT_STALL_PAGES
                 },
+                skip_live: resume_from_crawl || status == "crawling",
+                probe_resume: resume_from_probing,
             },
             seeds,
         };
@@ -1140,10 +1188,16 @@ impl App {
                             } else {
                                 jsscan_core::model::DEFAULT_STALL_PAGES
                             },
+                            skip_live: false,
+                            probe_resume: false,
                             max_requests: std::env::var("JSSCAN_MAX_REQUESTS")
                                 .ok()
                                 .and_then(|value| value.parse().ok())
-                                .unwrap_or(500),
+                                // Go's runner hardwires Unlimited for the URI crawl — the only
+                                // budgets are the stall gate and the body budget. The env var is
+                                // an explicit operator ceiling, not a default: an unset value
+                                // must not silently cap a long scan at 500 requests.
+                                .unwrap_or(u64::MAX),
                         },
                         seeds: vec![format!("https://{domain}/")],
                     })
