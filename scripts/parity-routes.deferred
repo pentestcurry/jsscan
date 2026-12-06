@@ -1,8 +1,0 @@
-# Routes the Rust server does not answer yet, with the wave that owns each.
-#
-# The gate stays exact: a deferred route is reported as `defer`, never as `ok`, and it
-# still has to answer 200 on the Go side. Removing a line here is how a wave proves it
-# closed the route; adding one is a decision that needs a wave number and a reason.
-#
-# pattern                                    owner
-/api/debug/goroutines                        n/a (Go runtime dump; no Rust equivalent)
