@@ -41,6 +41,10 @@ pub struct UrlPageArgs<'a> {
     /// Host paging only: "" (name order) | count_asc | count_desc. The row
     /// paged read has no sort arm — its ORDER BY is fixed to host, url.
     pub sort: &'a str,
+    /// Host paging only: most URLs returned per host. `0` means no cap. The
+    /// page then reports `host_totals` and `truncated_hosts`, so a cut host is
+    /// never rendered as a complete one.
+    pub max_urls_per_host: i64,
 }
 
 /// The WHERE clause over the alias `u`, plus its arguments.
@@ -171,6 +175,7 @@ pub fn get_url_page(store: &Store, args: &UrlPageArgs<'_>) -> Result<UrlPage> {
         total,
         total_urls: 0,
         group_by: "url".to_string(),
+        ..UrlPage::default()
     })
 }
 
@@ -244,24 +249,68 @@ pub fn get_url_page_by_host(store: &Store, args: &UrlPageArgs<'_>) -> Result<Url
         total: total_hosts,
         total_urls,
         group_by: "host".to_string(),
+        ..UrlPage::default()
     };
     if page_hosts.is_empty() {
         return Ok(page);
+    }
+
+    // Per-host totals: what the cap will cut, so the client can say
+    // "first N of M" instead of rendering a partial host as complete.
+    let cap = args.max_urls_per_host.max(0);
+    let mut host_totals: std::collections::BTreeMap<String, i64> =
+        std::collections::BTreeMap::new();
+    if cap > 0 {
+        let mut total_args = values.clone();
+        for host in &page_hosts {
+            total_args.push(Value::Text(host.clone()));
+        }
+        let totals_sql = format!(
+            "SELECT u.host, COUNT(*) FROM scan_urls u \
+             WHERE {where_clause} AND u.host IN ({}) GROUP BY u.host",
+            placeholders(page_hosts.len())
+        );
+        let mut stmt = conn.prepare(&totals_sql)?;
+        let rows = stmt.query_map(params_from_iter(total_args.iter()), |row| {
+            Ok((read_text(row, 0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (host, total) = row?;
+            host_totals.insert(host, total);
+        }
     }
 
     let mut row_args = values;
     for host in &page_hosts {
         row_args.push(Value::Text(host.clone()));
     }
-    row_args.push(Value::Integer(HOST_PAGE_ROW_CAP));
-    let page_sql = format!(
-        "SELECT u.host, u.url, u.status_code, u.content_type, u.title, u.kind, u.source,
-                u.discovered_from, u.found_in, u.method, u.candidate_type, u.unverified,
-                u.body_hash, u.parent_url, u.ws_status
-         FROM scan_urls u WHERE {where_clause} AND u.host IN ({})
-         ORDER BY u.host ASC, u.url ASC LIMIT ?",
-        placeholders(page_hosts.len())
-    );
+    let page_sql = if cap > 0 {
+        row_args.push(Value::Integer(cap));
+        row_args.push(Value::Integer(HOST_PAGE_ROW_CAP));
+        format!(
+            "SELECT host, url, status_code, content_type, title, kind, source,
+                    discovered_from, found_in, method, candidate_type, unverified,
+                    body_hash, parent_url, ws_status
+             FROM (
+                 SELECT u.host, u.url, u.status_code, u.content_type, u.title, u.kind, u.source,
+                        u.discovered_from, u.found_in, u.method, u.candidate_type, u.unverified,
+                        u.body_hash, u.parent_url, u.ws_status,
+                        ROW_NUMBER() OVER (PARTITION BY u.host ORDER BY u.url ASC) AS rn
+                 FROM scan_urls u WHERE {where_clause} AND u.host IN ({})
+             ) WHERE rn <= ? ORDER BY host ASC, url ASC LIMIT ?",
+            placeholders(page_hosts.len())
+        )
+    } else {
+        row_args.push(Value::Integer(HOST_PAGE_ROW_CAP));
+        format!(
+            "SELECT u.host, u.url, u.status_code, u.content_type, u.title, u.kind, u.source,
+                    u.discovered_from, u.found_in, u.method, u.candidate_type, u.unverified,
+                    u.body_hash, u.parent_url, u.ws_status
+             FROM scan_urls u WHERE {where_clause} AND u.host IN ({})
+             ORDER BY u.host ASC, u.url ASC LIMIT ?",
+            placeholders(page_hosts.len())
+        )
+    };
     let mut stmt = conn.prepare(&page_sql)?;
     let rows = stmt.query_map(params_from_iter(row_args.iter()), url_row)?;
     let mut items = Vec::new();
@@ -280,6 +329,14 @@ pub fn get_url_page_by_host(store: &Store, args: &UrlPageArgs<'_>) -> Result<Url
 
     items = apply_url_exclusions(items, args.url_excluded, args.host_excluded);
     items = mark_unscanned_urls(items, args.hosts);
+    if cap > 0 {
+        page.truncated_hosts = page_hosts
+            .iter()
+            .filter(|host| host_totals.get(*host).copied().unwrap_or(0) > cap)
+            .cloned()
+            .collect();
+        page.host_totals = host_totals;
+    }
     page.items = items;
     Ok(page)
 }

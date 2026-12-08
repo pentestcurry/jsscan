@@ -455,6 +455,13 @@ pub struct UrlPage {
     pub total_urls: i64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub group_by: String,
+    /// Per-host URL totals for the hosts on this page (host paging only).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub host_totals: std::collections::BTreeMap<String, i64>,
+    /// Hosts whose rows were cut by the per-host cap; the UI must say so
+    /// instead of rendering a partial host as if it were complete.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub truncated_hosts: Vec<String>,
 }
 
 /// The scan-open read: page-level data without the two big row tables.

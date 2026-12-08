@@ -133,6 +133,9 @@ impl App {
             filter: &filter,
             search: &search,
             sort: &sort,
+            // Bounds the worst case (a host with thousands of URLs); the page
+            // reports the totals so a cut host is visible. 0 disables it.
+            max_urls_per_host: query_i64(request, "per_host", 200),
         };
         let page = if query_text(request, "group").as_deref() == Some("url") {
             jsscan_store::get_url_page(store, &args)

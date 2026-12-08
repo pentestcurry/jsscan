@@ -307,6 +307,7 @@ pub fn urls(store: &Store, id: &str, args: &Value) -> Result<String> {
         filter: &filter,
         search: &search,
         sort: &sort,
+        max_urls_per_host: 0,
     };
     let page = jsscan_store::get_url_page(store, &page_args)?;
     let mut lines = vec![format!(

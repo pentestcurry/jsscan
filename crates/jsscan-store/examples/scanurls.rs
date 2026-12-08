@@ -37,6 +37,7 @@ fn main() -> Result<()> {
             filter: &filter,
             search: "",
             sort: "",
+            max_urls_per_host: 0,
         },
     )?;
 

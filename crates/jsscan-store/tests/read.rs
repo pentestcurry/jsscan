@@ -6,7 +6,10 @@
 #![allow(clippy::expect_used)]
 
 use jsscan_core::testtemp::TestDir;
-use jsscan_store::{count_route_endpoints, load_url_exclusions, summarize_urls, Store};
+use jsscan_store::{
+    count_route_endpoints, get_url_page_by_host, load_hosts, load_url_exclusions,
+    summarize_urls, Store, UrlPageArgs,
+};
 
 fn seed(store: &Store) {
     {
@@ -106,6 +109,54 @@ fn a_scan_with_no_urls_summarises_to_zero() {
     let store = Store::open(dir.db_path()).expect("open");
     let stats = summarize_urls(&store, "missing", &[]).expect("summary");
     assert_eq!(stats, Default::default());
+}
+
+#[test]
+fn a_host_page_caps_rows_per_host_and_reports_what_it_cut() {
+    let dir = TestDir::new();
+    let store = Store::open(dir.db_path()).expect("open");
+    seed(&store);
+    let hosts = load_hosts(&store, "s1").expect("hosts");
+
+    let args = |max_urls_per_host: i64| UrlPageArgs {
+        scan_id: "s1",
+        url_excluded: &[],
+        host_excluded: &[],
+        hosts: &hosts,
+        offset: 0,
+        limit: 10,
+        filter: "",
+        search: "",
+        sort: "",
+        max_urls_per_host,
+    };
+
+    let capped = get_url_page_by_host(&store, &args(1)).expect("page");
+    assert_eq!(capped.group_by, "host");
+    assert_eq!(capped.host_totals.get("h1.test"), Some(&2));
+    assert_eq!(
+        capped
+            .items
+            .iter()
+            .filter(|row| row.host == "h1.test")
+            .count(),
+        1,
+        "the cap holds per host"
+    );
+    assert!(capped.truncated_hosts.contains(&"h1.test".to_string()));
+    assert_eq!(capped.total_urls, 5, "the total still describes the scan");
+
+    let uncapped = get_url_page_by_host(&store, &args(0)).expect("page");
+    assert!(uncapped.host_totals.is_empty());
+    assert!(uncapped.truncated_hosts.is_empty());
+    assert_eq!(
+        uncapped
+            .items
+            .iter()
+            .filter(|row| row.host == "h1.test")
+            .count(),
+        2
+    );
 }
 
 #[test]
