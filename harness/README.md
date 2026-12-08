@@ -1,60 +1,59 @@
-# JS Scanner harness (Pi, M1 + M2 + gated scan start)
+# JS Scanner harness (direct Ollama loop, M1 + M2 + gated scan start)
 
-The agent harness runs **[Pi](https://github.com/badlogic/pi-mono)** (MIT) around
-this repo's dashboard, wired to the local REST API only — either as an
-interactive TUI or as a dashboard-supervised headless RPC session (see *Local
-runtime and auto-start* below). Architecture, from the approved plan:
+The agent harness is an **in-process loop in the Rust server**
+(`crates/jsscan-server/src/agent_loop.rs`) driving a local **Ollama** model
+over `/api/chat` with the nine `jsscan_*` tools attached. It replaced the Pi
+subprocess: Pi was only the agent loop and chat surface — the model was
+already Ollama underneath, and the safety logic (policy hash gate, scope,
+arming) was always ours. Architecture, from the approved plan:
 
 ```
 AI proposes  →  code enforces  →  human authorizes
 ```
 
-Pi itself ships **no built-in permission system** (see its docs), so the
-extension below IS the enforcement layer for this project. Everything it does
-is fail-closed: without a policy, nothing is callable; with a mutated policy,
-nothing is callable until the operator reloads it.
+Everything is fail-closed: without a loaded policy, nothing is callable;
+with a mutated policy file, nothing is callable until the operator reloads
+it in the Agent view. The Pi extension (`.pi/extensions/jsscan/`) and the
+RPC supervisor (`crates/jsscan-server/src/pi_supervisor.rs`) remain in the
+tree as the legacy path — `--pi-autostart` still spawns them — but the
+default launcher no longer starts Pi.
 
 ## What is installed where
 
 | Path | What |
 | --- | --- |
-| `.pi/extensions/jsscan/index.ts` | The extension (project extension — loads when Pi is started in this repo, after project trust): read-only tools, M2 scope gate, policy-area fence, gated scan start |
-| `.pi/extensions/jsscan/package.json` | Pins `typebox` 1.4.2 (extension deps live locally) |
-| `.pi/skills/jsscan-triage/SKILL.md` | The triage skill (auto-advertised; forced with `/skill:jsscan-triage`) |
+| `crates/jsscan-server/src/agent_loop.rs` | The loop: Ollama `/api/chat` client (raw socket, 300 s read timeout), tool dispatch, event reporting, heartbeat |
+| `crates/jsscan-harnesspolicy/src/gate.rs` | The gate: scope matching, policy freshness, scan-start locks (ported from the TS extension) |
+| `crates/jsscan-harnesspolicy/src/tools.rs` | The nine `jsscan_*` tools executed in-process against the store |
+| `crates/jsscan-server/src/app/routes_agent.rs` | HTTP surface: `POST /api/agent/chat`, `GET/POST /api/agent/policy`, `POST /api/agent/arm` |
+| `.pi/extensions/jsscan/index.ts` | Legacy Pi extension (still runnable with `--pi-autostart`; no longer the default) |
+| `.pi/skills/jsscan-triage/SKILL.md` | The triage skill — its text is now the loop's system prompt |
 | `harness/policy/jsscan.policy.example.md` | Policy template — copy to `harness/policy/jsscan.policy.md` (gitignored) per target |
 | `harness/README.md` | This file |
-| `.pi-runtime/` | Repo-local pinned Pi install (`@earendil-works/pi-coding-agent` 1.3.0); `node_modules/` is gitignored, `package.json`/`package-lock.json` are tracked |
+| `.pi-runtime/` | Repo-local pinned Pi install (legacy path only) |
 
 ## Local runtime and auto-start (no terminal)
 
-Pi is pinned inside the repo so the dashboard does not depend on a global install:
+There is no subprocess to keep alive. The loop runs in the server process on
+a worker thread per chat turn; the Agent view's chat panel
+(`POST /api/agent/chat`) drives it, and every tool call is recorded in the
+same `agent_events` log the Pi extension fed.
 
-```bash
-npm install --prefix .pi-runtime --ignore-scripts --no-fund --no-audit \
-  @earendil-works/pi-coding-agent@1.3.0
-```
+`_start_serve.sh` passes `--pi-auto-policy` (default on in the binary): the
+server loads the operator-owned policy file at startup. The Agent view's
+**Load policy** button reloads it — the gate-open moment `/jsscan-policy`
+used to be — and **Arm/Disarm** replaces `/jsscan-arm-start`. A GUI scan
+start's auto-draft (read-only, `allow_scan_start: false`) is picked up on
+the next load; the freshness gate still blocks on any post-load edit until
+the operator reloads.
 
-`_start_serve.sh` passes `--pi-autostart --pi-auto-policy`: the server keeps one
-**RPC-mode** session alive (`pi --mode rpc --no-session --approve`) whenever no Pi
-heartbeat is fresh. RPC is a long-lived subprocess driven by JSONL on stdin/stdout
-— no terminal and no TUI. The supervisor:
-
-- writes a bounded summary (record types and errors, never message content) to
-  `data/pi-agent.log`; the extension's heartbeat/events remain the live view;
-- does **not** spawn when an interactive Pi already heartbeats, so an operator
-  session is never duplicated;
-- prefers `.pi-runtime/node_modules/.bin/pi`, then `pi` on `PATH`;
-- closes stdin on shutdown and kills the process group (Linux also sets
-  `Pdeathsig`), so stopping the dashboard leaves no orphan session.
-
-`--pi-auto-policy` re-acks the operator-owned policy file when it appears or its
-sha256 changes, by sending `/jsscan-policy` over RPC. That is the only prompt the
-supervisor ever sends — no model call. Drop the flag to keep `/jsscan-policy` as
-the manual gate-open moment. The policy-area write fence is unchanged: the agent
-still cannot rewrite its own authorization. A policy hash change still blocks the
-gate until the supervisor's re-ack arrives, and an invalid file leaves it closed.
-Auto-policy depends on the extension heartbeat, so an explicit `JSSCAN_AGENT_LOG=0`
-disables it (and the supervisor's duplicate-session check) as well.
+Model battery verdict (2026-12-06, this machine): `qwen35-optimized:latest`
+(34.7B IQ2_M, 11.45 GB) **passes** native tool calling with faithful
+arguments on both `/api/chat` and `/v1/chat/completions` (57.8 s / 100.1 s
+cold). `llama3.2:3b` emits no tool calls at all. The other installed
+Qwen3.5-35B aliases share the same weights. Pick the model in the Agent
+view's Model card; the loop reads the selection per turn, so a switch needs
+no restart.
 
 ## Registered tools
 
@@ -78,13 +77,14 @@ facing surface is count-capped and filtered so a 171k-row scan never floods
 context. Exfiltration, not masking, is the boundary the policy enforces: no raw
 secrets to any cloud service, model, checker or paste site.
 
-Commands: `/jsscan-policy [path]` loads the policy (default
-`harness/policy/jsscan.policy.md`, override with `JSSCAN_POLICY`), which prints
-the parsed scope and rules — a supervised session sends this itself when
-`--pi-auto-policy` is on; `/jsscan-status` shows API health + policy hash +
-scan-start state; `/jsscan-arm-start [minutes]` arms the gated scan start for a
-window (default 10, max 30; `0` disarms) — per Pi session, human-only, the
-agent can never arm itself.
+Operator actions (Agent view): **Load policy** (`POST /api/agent/policy`)
+loads the policy (default `harness/policy/jsscan.policy.md`, override with
+`JSSCAN_POLICY`) and prints the parsed scope and rules; **Arm/Disarm**
+(`POST /api/agent/arm`) arms the gated scan start for a window (minutes,
+`0` disarms) — held in server memory, human-only, the agent can never arm
+itself. `GET /api/agent/policy` reports the loaded hash/domain and the
+Ollama host it can reach. Chat is `POST /api/agent/chat` with
+`{message, model?}` (model defaults to the stored selection).
 
 Policy drafting lives in the dashboard: a scan page's Authorization tab offers
 "Draft policy for <domain>" — it renders a reviewable boundary from the stored
@@ -92,21 +92,20 @@ authorisation record (estate-default `*.domain`, platform and policy-text
 out-of-scope entries for names inside the domain, the standard restrictions)
 into an editable textarea with per-entry provenance. Approving writes the file
 atomically (previous generation kept as `.prev`); the agent has no path to
-click it. `/jsscan-policy` then loads the file — with `--pi-auto-policy` the
-dashboard supervisor performs that re-ack automatically; with the flag off it
-stays the manual gate-open moment.
+click it. The Agent view's **Load policy** then loads the file; at startup
+`--pi-auto-policy` loads whatever is on disk.
 
 A **GUI scan start** also auto-drafts that file when the live stage fetches the
-authorisation record, even when Pi is not running. It is the scanner writing,
+authorisation record, even when the agent is idle. It is the scanner writing,
 not the agent: the draft is read-only (`allow_scan_start: false`), a file for
 the same domain is never overwritten, a different domain's file is kept as
 `.prev`, an unreadable file is never clobbered, and the scan warning records
 what happened. The live scan also adds the matching policy's `scope.out` to its
 exclusions; `scope.in` is never used to keep hosts the record did not cover.
-The draft still has to be loaded: the supervisor's `--pi-auto-policy` re-acks
-it automatically, and with the flag off a human runs `/jsscan-policy`. A new
-domain's draft changes the active file, so an already-loaded policy stays
-blocked until the re-ack.
+The draft still has to be loaded: startup auto-load covers the common case,
+and **Load policy** in the Agent view re-acks a new draft. A new domain's
+draft changes the active file, so an already-loaded policy stays blocked
+until that reload.
 
 ## The gate
 
@@ -114,31 +113,19 @@ On every `jsscan_*` tool call:
 
 1. policy must be loaded → else **block**;
 2. the policy file is re-read and re-hashed (sha256, 12-char prefix) →
-   a changed or unreadable file **blocks** until `/jsscan-policy` re-runs;
+   a changed or unreadable file **blocks** until the operator reloads it (Agent view → Load policy);
 3. per-scan tools must prove the scan's **domain is inside the policy scope**
    before the tool executes (see below) → out-of-scope or unknown ids block;
    `jsscan_vdp` carries its domain as the argument, so the same check runs
    directly on it — no scan id, no estate lookup;
 4. the policy text is data — the agent may quote it, it grants nothing else.
 
-On `bash`:
-
-- `rm -rf`, `sudo`, `chmod/chown …777` and any mutating HTTP to the scanner's
-  own API require human confirmation; **in non-interactive mode they are
-  blocked outright** (fail closed).
-- **The policy area is operator-owned.** Writes through the `write`/`edit`
-  built-ins into the active policy file or the repo's `harness/policy/` home,
-  and shell writes (redirection, heredoc, `tee`, in-place editors, `mv/cp/rm`)
-  targeting it, are blocked without UI and confirmed with UI. Found in the
-  first live session: the agent rewrote the policy with its own scope
-  decisions through plain `write` when the operator typed `$EDITOR` as a chat
-  message. Reads stay free; unrelated writes stay free.
-
-On everything else (Pi built-ins, other bash):
-
-- M1 does NOT gate these — if you need a hard boundary, run Pi inside a
-  container/node (Pi docs have three containerization patterns) and review its
-  docs. The extension's gate is a floor, not a sandbox.
+There is no `bash` tool to fence: the loop exposes exactly the nine
+`jsscan_*` tools, so the regex fences the Pi extension needed against a
+general coding agent (destructive-command confirmation, the policy-area
+write fence) have no surface here. The gate classifies each call at the
+decision site — a refusal is logged as a `block` event, an execution
+failure as `tool_err` — instead of guessing from error text afterwards.
 
 ## M2 scope enforcement (policy scope → tool access)
 
@@ -166,7 +153,7 @@ own-site probe only when nothing else is found) and stores it — public pages
 only, and nothing in the fetched text can widen access. The fetched policy is
 evidence to quote; acting on it still requires the operator-owned policy file.
 
-Only the operator may widen the policy file (and re-run `/jsscan-policy`); the
+Only the operator may widen the policy file (and reload it in the Agent view); the
 gate's block reason says exactly that.
 
 ## Gated scan start (the one write action)
@@ -176,9 +163,9 @@ checked by the gate **before** the tool runs:
 
 1. the loaded policy must set `allow_scan_start: true` (absent = false, so
    every policy written before this feature stays read-only);
-2. the operator must have armed a window in this Pi session with
-   `/jsscan-arm-start` — the agent has no path to arm, extend or re-arm it, and
-   nothing persists across sessions;
+2. the operator must have armed a window in the Agent view (`POST
+   /api/agent/arm`) — the agent has no path to arm, extend or re-arm it, and
+   nothing persists across server restarts;
 3. the `domain` argument must be inside the loaded policy scope (same semantics
    as every other tool).
 
@@ -232,27 +219,30 @@ Pi terminal to know what the harness is doing:
 ## Operator quickstart
 
 ```bash
-# 1. install pi (once)          # already done in this session
-curl -fsSL https://pi.dev/install.sh | sh
+# 1. build + run the dashboard (the agent loop is in-process; Ollama just
+#    needs to be reachable — loopback, WSL nameserver or gateway on :11434)
+cargo build --release -p jsscan-server
+bash _start_serve.sh            # 127.0.0.1:8080
 
-# 2. build + run the dashboard (also starts the supervised RPC session)
-bash _start_serve.sh            # 127.0.0.1:8080 + Pi supervisor
-
-# 3. copy + edit the policy for your target
+# 2. copy + edit the policy for your target
 cp harness/policy/jsscan.policy.example.md harness/policy/jsscan.policy.md
 $EDITOR harness/policy/jsscan.policy.md
 
-# 4. (optional) start the interactive TUI — the supervisor already runs headless
-cd /mnt/d/JS_SCANNER/JS_SCANNER && pi
-#   → grant project trust (first run)
-#   → /jsscan-policy      (load policy; gate opens read-only)
-#   → /jsscan-status      (health + hash + scan-start state)
-#   → /jsscan-arm-start 10   (optional: arm the gated scan start for 10 min)
-#   → /skill:jsscan-triage …
+# 3. in the dashboard: Agent view
+#   → Model card: pick an Ollama model that passes the battery (tool calls)
+#   → Load policy        (gate opens read-only; also auto-loaded at startup)
+#   → Arm 10 min         (optional: arms the gated scan start)
+#   → Ask the agent      (chat panel; Enter to send)
 ```
 
 ## Verified (M1 + M2)
 
+The loop's gate and tools are pinned by Rust tests
+(`crates/jsscan-harnesspolicy/src/gate.rs` +
+`tools.rs`, `crates/jsscan-server/src/agent_loop.rs`): scope matching in
+all four directions, every scan-start refusal path, freshness blocking on
+a mid-session edit, scans_list hiding out-of-scope rows, verbatim secrets,
+and a blocked call logging a `block` event. The legacy
 `node harness/tests/extension-smoke.mjs` (dashboard running, no model needed) loads the real
 extension through Pi's own jiti, then proves: gate fail-closed with no policy · `rm -rf` and
 mutating HTTP to the API blocked in non-interactive mode · plain bash allowed · **the
@@ -312,8 +302,9 @@ therefore runs on the operator's **Windows ollama v0.40.5** through WSL2's NAT:
   move); update `models.json`'s `baseUrl` with its printed host if Pi loses the model.
 - defaults: `defaultProvider=ollama`, `defaultModel=qwen3.5:4b-q4_K_M`
   (the **official** library tag, 3.1 GB, fits the operator's 4 GB VRAM). The switch is
-  in the dashboard's Agent page (**Model** card) — it writes these files and restarts
-  the supervised session, because a session holds its model from the moment it starts.
+  in the dashboard's Agent page (**Model** card) — it writes these files; the
+  direct loop reads the selection per turn, so no session restart is needed
+  (the legacy Pi supervisor still restarts its session when attached).
   The card also says whether the provider is local: ollama keeps everything on the
   machine, and OpenRouter or the Command Code Provider API would carry the tool results
   — the verbatim credentials — off it.
@@ -322,8 +313,8 @@ therefore runs on the operator's **Windows ollama v0.40.5** through WSL2's NAT:
   per-type set from the loopback API into a JSONL with empty labels (values
   verbatim — the file holds real credentials and stays on this machine); label
   each row true/false/skip; `summary` prints per-type precision with small-sample
-  flags and points noise rows at `triage record`. A supervised Pi session with the
-  triage skill can do the labelling.
+  flags and points noise rows at `triage record`. The direct loop (or a legacy
+  Pi session) with the triage skill can do the labelling.
 
   ```bash
   python3 harness/tools/field-precision.py sample --per-type 5 --out /tmp/fp.jsonl

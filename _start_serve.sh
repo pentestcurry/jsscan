@@ -3,7 +3,6 @@ set -euo pipefail
 # The store holds verbatim credentials: everything this launcher creates is
 # owner-only. On a DrvFS mount the mode is advisory; see the data/ trust boundary.
 umask 077
-export PATH="$HOME/go/bin:$PATH"
 cd "$(dirname "${BASH_SOURCE[0]}")"
 mkdir -p -m 700 ./data
 chmod 700 ./data 2>/dev/null || true
@@ -33,41 +32,41 @@ if [ "${JSSCAN_SNAPSHOT:-0}" = "1" ] && [ -f ./data/scans.db ] && command -v sql
     rm -f "${SNAP}" "${SNAP}.sha256"
   fi
 fi
-# JSSCAN_GO=1 starts the Go server instead of the Rust one. The Rust release
-# binary is not rebuilt here: after Rust changes run
-# `cargo build --release -p jsscan-server`, or this starts the previous build.
+# Rust-only since the Go cutover: a missing release binary is a hard error,
+# not a fallback. Build it with `cargo build --release -p jsscan-server`.
 RUST_BIN="./target/release/jsscan-server"
-USE_GO=0
-if [ "${JSSCAN_GO:-0}" = "1" ]; then
-  USE_GO=1
-elif [ ! -x "$RUST_BIN" ]; then
-  echo "WARN: $RUST_BIN is missing — starting the Go server (build: cargo build --release -p jsscan-server)" >&2
-  USE_GO=1
-fi
-if [ "$USE_GO" = "1" ]; then
-  go build -o /tmp/jsscan-serve ./cmd/serve
+if [ ! -x "$RUST_BIN" ]; then
+  echo "ERROR: $RUST_BIN is missing — build it first: cargo build --release -p jsscan-server" >&2
+  exit 1
 fi
 if [ ! -x ./bin/netprobe ]; then
   echo "WARN: ./bin/netprobe is missing — the Network VAPT tool will refuse to run (build: bash scripts/build-netprobe.sh)" >&2
 fi
 echo "JS Scanner dashboard → http://127.0.0.1:8080"
 # Data directory: /mnt/d (DrvFS/9p) is the slow path for WAL writes — measured
-# as the crawl's persistence bottleneck (§3.109). Set JSSCAN_DATA to a
-# WSL-native path (e.g. ~/jsscan-data) to put the store on ext4; migrate with
+# as the crawl's persistence bottleneck (§3.109). When the default ./data sits
+# on DrvFS and a WSL-native home exists, prefer ~/jsscan-data (ext4) so cold
+# reads stop taking minutes; migrate an existing store with
 # `sqlite3 old/scans.db ".backup 'new/scans.db'"` while the server is stopped.
-# Default stays ./data so existing setups are untouched.
+# Set JSSCAN_DATA explicitly (any path) to override either way.
+if [ -z "${JSSCAN_DATA:-}" ]; then
+  case "$(readlink -f ./data 2>/dev/null)" in
+    /mnt/*)
+      if [ -d "$HOME" ] && [ ! -e "$HOME/jsscan-data/scans.db" ] && [ -f ./data/scans.db ]; then
+        echo "notice: default store is on DrvFS (slow) — using ~/jsscan-data (ext4) for new reads/writes is recommended;" >&2
+        echo "        migrate with: sqlite3 ./data/scans.db \".backup '$HOME/jsscan-data/scans.db'\" (server stopped), then set JSSCAN_DATA=$HOME/jsscan-data" >&2
+        echo "        continuing on ./data for now (existing store untouched)." >&2
+      fi
+      ;;
+  esac
+fi
 DATA_DIR="${JSSCAN_DATA:-./data}"
 mkdir -p -m 700 "$DATA_DIR"
 chmod 700 "$DATA_DIR" 2>/dev/null || true
-# Pi supervisor: keeps one RPC-mode session alive (the Agent view) even though
-# no terminal is attached. --pi-auto-policy re-acks the operator-owned policy
-# file whenever it appears or changes; remove that flag to keep /jsscan-policy
-# as the manual gate-open moment.
-# The two servers take the store differently: Go takes the directory (--data),
-# Rust takes the database file as its positional argument.
-if [ "$USE_GO" = "1" ]; then
-  exec /tmp/jsscan-serve --addr 127.0.0.1:8080 --data "$DATA_DIR" \
-    --pi-autostart --pi-auto-policy
-fi
+# Agent runtime: in-process direct-Ollama loop (no Pi subprocess). The policy
+# file loads at startup; the Agent view reloads and arms it. Legacy Pi flags
+# remain accepted by the binary for old launch lines (--pi-autostart spawns
+# the old supervisor; not used here).
+# The Rust server takes the database file as its positional argument.
 exec "$RUST_BIN" "$DATA_DIR/scans.db" --addr 127.0.0.1:8080 \
-  --pi-autostart --pi-auto-policy
+  --pi-auto-policy

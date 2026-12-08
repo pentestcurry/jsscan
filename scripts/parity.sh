@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Phase gate runner for the Rust port — see docs/RUST_PORT.md.
+# Store/parity tool runner for the Rust tree — see docs/RUST_PORT.md.
 #
 #   ./scripts/parity.sh 0 data/scans.db /tmp/scans-copy.db --tables scan_secrets,scan_params
-#   ./scripts/parity.sh 2 --csv internal/secrets/testdata/bench_self.csv
-#   ./scripts/parity.sh 3 --dir internal/crawl/testdata
+#   ./scripts/parity.sh 2 --csv crates/jsscan-secrets/testdata/bench_self.csv
+#   ./scripts/parity.sh 3 --dir <extract-fixture-dir>
 #
 # Exit codes are the tool's: 0 identical, 1 differences, 2 could not run.
 set -euo pipefail

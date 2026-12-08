@@ -3,10 +3,10 @@
 #
 # Linux / WSL only. Run from anywhere; it finds the repo root itself.
 #
-#   bash _collect_logs.sh                  # build, vet, tests (default bundle)
+#   bash _collect_logs.sh                  # build, clippy, tests (default bundle)
 #   bash _collect_logs.sh /tmp/jsscan-logs # custom output directory
-#   JSCAN_TEST_DOMAIN=example.com bash _collect_logs.sh   # also run a live scan
-#   RUN_INTEGRATION=1 bash _collect_logs.sh               # also run integration-tagged tests
+#   JSCAN_TEST_DOMAIN=example.com bash _collect_logs.sh   # also run a live enumeration
+#   RUN_RELEASE=1 bash _collect_logs.sh                    # also run the release-profile suite
 #
 # Output: <repo>/logs/<UTC timestamp>/ with one log per step, a combined
 # all.log, and a summary. Paste all.log (or the directory path) back to the agent.
@@ -70,22 +70,16 @@ run_shell() {
 	return 0
 }
 
-HAVE_CC=0
-if command -v cc >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1; then
-	HAVE_CC=1
-fi
-
 # --- 0. Environment ---------------------------------------------------------
 {
 	printf '===== environment =====\n'
 	echo "## system"; uname -a
-	echo; echo "## go"; go version
-	echo "CGO_ENABLED(default)=$(go env CGO_ENABLED)"
-	echo "GOOS=$(go env GOOS) GOARCH=$(go env GOARCH)"
-	echo "GOVERSION=$(go env GOVERSION)"
-	echo "cc present: $HAVE_CC"
+	echo; echo "## rust"
+	rustc --version 2>&1 || true
+	cargo --version 2>&1 || true
+	rustup show active-toolchain 2>/dev/null || true
 	echo; echo "## external tools"
-	for t in nuclei subfinder assetfinder amass findomain; do
+	for t in nuclei subfinder assetfinder amass findomain sqlite3; do
 		if command -v "$t" >/dev/null 2>&1; then
 			printf '%-12s %s\n' "$t" "$(command -v "$t")"
 		else
@@ -100,46 +94,37 @@ fi
 cat "$OUT/00_environment.log" >> "$ALL"
 
 # --- 1. Build ---------------------------------------------------------------
-run build_default go build ./...
-run build_nocgo env CGO_ENABLED=0 go build ./...
-if [ "$HAVE_CC" -eq 1 ]; then
-	run build_cgo env CGO_ENABLED=1 go build ./...
-else
-	note "[skip] build_cgo: no C compiler on PATH"
-fi
+run build cargo build --workspace
+run build_release cargo build --workspace --release
+run netprobe_build cargo build --manifest-path netprobe/Cargo.toml
 
-# --- 2. Vet -----------------------------------------------------------------
-run vet go vet ./...
+# --- 2. Format and lints -----------------------------------------------------
+run fmt cargo fmt --all -- --check
+run clippy cargo clippy --workspace --all-targets -- -D warnings
+run netprobe_clippy cargo clippy --manifest-path netprobe/Cargo.toml --all-targets -- -D warnings
 
-# --- 3. Targeted new tests --------------------------------------------------
-run new_tests go test ./internal/crawl/ ./internal/secrets/ ./internal/auth/ ./internal/nuclei/ -count=1 -v \
-	-run 'TestCrawlScansDataFilesAndInlineScripts|TestVerifyRoutesRejectsSoft404|TestFalsePositiveScopedToValue|TestNewDetectorPatterns|TestHeaderPairsAndCookieHeader|TestApplyToClientAttachesCookies|TestScanSmart|TestSelectTemplates'
+# --- 3. Targeted tests (the crates a change usually touches) ----------------
+run targeted_tests cargo test -p jsscan-crawl -p jsscan-secrets -p jsscan-auth \
+	-p jsscan-nuclei -p jsscan-server -p jsscan-store -p jsscan-runner --lib
 
 # --- 4. Full test suite -----------------------------------------------------
-run test_nocgo env CGO_ENABLED=0 go test ./... -count=1 -v
-if [ "$HAVE_CC" -eq 1 ]; then
-	run test_cgo env CGO_ENABLED=1 go test ./... -count=1 -v
-	run test_race env CGO_ENABLED=1 go test -race ./... -count=1
+run test_workspace cargo test --workspace
+run netprobe_test cargo test --manifest-path netprobe/Cargo.toml
+if [ "${RUN_RELEASE:-0}" = "1" ]; then
+	run test_release cargo test --workspace --release
 else
-	note "[skip] test_cgo/test_race: no C compiler on PATH"
+	note "[skip] test_release: set RUN_RELEASE=1 to run the release-profile suite"
 fi
 
-# --- 5. Tagged suites -------------------------------------------------------
-run test_fuzztag go test -tags fuzz ./... -count=1
-if [ "${RUN_INTEGRATION:-0}" = "1" ]; then
-	run test_integration go test -tags integration ./... -count=1 -v
-else
-	note "[skip] test_integration: set RUN_INTEGRATION=1 to run"
-fi
-
-# --- 6. Optional live scan --------------------------------------------------
+# --- 5. Optional live enumeration -------------------------------------------
 if [ -n "${JSCAN_TEST_DOMAIN:-}" ]; then
-	run_shell scan "timeout 600 go run ./cmd/enum discover --domain '$JSCAN_TEST_DOMAIN'"
+	run_shell enum_discover \
+		"timeout 600 cargo run -q -p jsscan-cli --bin jsscan-enum -- discover '$JSCAN_TEST_DOMAIN'"
 else
-	note "[skip] scan: set JSCAN_TEST_DOMAIN=<domain> to include a live run"
+	note "[skip] enum_discover: set JSCAN_TEST_DOMAIN=<domain> to include a live run"
 fi
 
-# --- 7. Summary -------------------------------------------------------------
+# --- 6. Summary -------------------------------------------------------------
 {
 	echo "==================== SUMMARY ===================="
 	echo "directory : $OUT"

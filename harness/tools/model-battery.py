@@ -108,7 +108,9 @@ def find_ollama() -> str:
     raise SystemExit("no ollama answered — start it, or point --host at it")
 
 
-# ── the real tool schemas ───────────────────────────────────────────────────
+# ── two of the real tool schemas ────────────────────────────────────────────
+# The live harness exposes more (see jsscan-harnesspolicy); two representative
+# schemas are enough to measure whether a model can emit a faithful call.
 
 TOOLS = [
     {
@@ -395,7 +397,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--model", required=True, help="the ollama model id")
     ap.add_argument("--host", default="", help="the ollama host (default: discover it)")
-    ap.add_argument("--harness", default="http://127.0.0.1:8090", help="the harness API")
+    ap.add_argument("--harness", default="http://127.0.0.1:8080", help="the harness API")
     ap.add_argument("--scan", default="", help="the scan whose subjects to judge")
     ap.add_argument("--domain", default="", help="the domain for the triage prompt")
     ap.add_argument("--json", default="", help="write the result to a file")
