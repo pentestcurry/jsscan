@@ -72,19 +72,11 @@ def validate_pack(pack: str) -> None:
             rows.extend(build.jsdetect_rows(path))
         rows.extend(build.negative_rows(RESEARCH / "jsdetect" / "negative-results.md", "jsdetect"))
         build.validate_rows(rows, "jsdetect")
-        registry = set()
-        for path in (ROOT / "internal" / "secrets").glob("*.go"):
-            text = path.read_text(encoding="utf-8", errors="ignore")
-            for match in __import__("re").finditer(r'typeName:\s+"([a-z0-9_]+)"', text):
-                registry.add(match.group(1))
-        if registry:
-            packed = {r.get("type") for r in rows if r.get("kind") == "detector"}
-            unmigrated_path = RESEARCH / "jsdetect" / "unmigrated.json"
-            unmigrated = set()
-            if unmigrated_path.exists():
-                unmigrated = set(json.loads(unmigrated_path.read_text(encoding="utf-8")).get("types", []))
-            missing = registry - packed - unmigrated
-            check(not missing, f"jsdetect: registry types not recorded: {sorted(missing)[:10]}")
+        # Registry parity is owned by the Rust test `knowledge_port`
+        # (crates/jsscan-secrets): it reads the compiled catalog and
+        # unmigrated.json and fails when a registry type is in neither. The old
+        # Go-source scan here matched no files after the Go tree was deleted, so
+        # it was silently passing rather than checking anything.
 
 
 def main() -> int:

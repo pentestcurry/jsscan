@@ -66,7 +66,11 @@ enum Command {
         scan: String,
     },
     /// Counts of detector types, verifiable types and self-bench rows.
-    Registry,
+    Registry {
+        /// Print the detector type names, one per line, instead of counts.
+        #[arg(long)]
+        types: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -94,7 +98,19 @@ fn open_store(path: &Path) -> Result<Store, String> {
 
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Command::Registry => {
+        Command::Registry { types } => {
+            if types {
+                let mut names: Vec<&str> = jsscan_secrets::registry()
+                    .iter()
+                    .map(|pattern| pattern.type_name)
+                    .collect();
+                names.sort_unstable();
+                names.dedup();
+                for name in names {
+                    println!("{name}");
+                }
+                return Ok(());
+            }
             let stats = jsscan_secrets::registry_stats();
             let bench = std::fs::read_to_string(DEFAULT_BENCH)
                 .map(|text| {
@@ -392,9 +408,11 @@ mod tests {
     }
 
     #[test]
-    fn registry_is_a_bare_subcommand() {
+    fn registry_takes_an_optional_types_flag() {
         let cli = Cli::try_parse_from(["jsscan-triage", "registry"]).expect("parse");
-        assert!(matches!(cli.command, Command::Registry));
+        assert!(matches!(cli.command, Command::Registry { types: false }));
+        let cli = Cli::try_parse_from(["jsscan-triage", "registry", "--types"]).expect("parse");
+        assert!(matches!(cli.command, Command::Registry { types: true }));
     }
 
     #[test]

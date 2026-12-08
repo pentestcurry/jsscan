@@ -158,8 +158,11 @@ test; every batch updates this log and `docs/PROJECT-CHANGELOG.md`.
       netprobe, optional release suite and live enumeration).
 - [x] 6.4 Knowledge gate: regenerated `data/knowledge/manifest.json`; `--all --check`
       exits 0.
-- [ ] 6.5 jsdetect registry-parity check silently no-ops without the Go tree; point it at
-      `jsscan-secrets` or retire it explicitly.
+- [x] 6.5 jsdetect registry parity: the Go-source scan is removed from
+      `validate.py` (the Rust `knowledge_port` test owns it), `sync_registry.py`
+      now reads `jsscan-triage registry --types` (139 types), and the knowledge
+      build date is stable across rebuilds/checkouts instead of following
+      mtimes. `validate.py --all` and `build.py --all --check` are green.
 - [x] 6.6 One generated source for counts: `jsscan-triage registry` prints
       `detector_types=139 pattern_rows=148 verifiable=63 bench_rows=222` from the
       code; AGENTS, README, STATE-OF-PLAY and PROJECT_MAP cite it.
@@ -185,3 +188,4 @@ test; every batch updates this log and `docs/PROJECT-CHANGELOG.md`.
 | 2026-12-08 | Phase 0 committed on `improvement-2026-12-08` (5 commits) with a verified bundle backup; workspace gate exit 0. Phase 1: counts instrument (`jsscan-triage registry`), URL per-host cap + metadata, and the `user_version` fast path declined after measuring a 93 ms open. |
 | 2026-12-08 | Docs truth: `AGENTS.md` Rust-only banner and a full `README_UI.md` rewrite (Svelte tree, router, stores, endpoint map, SSE, checklist). Changelog §3.226. |
 | 2026-12-08 | Phase 2: source-map originals feed the label rule; Mistral and Cohere verifiers added (`VERIFIABLE` 65, secrets 221); field precision still needs operator labels. |
+| 2026-12-08 | Knowledge tooling: registry parity now reads the Rust registry (`jsscan-triage registry --types`), the dead Go scan left `validate.py`, and the build date no longer tracks mtimes, so `--check` is deterministic. |

@@ -459,6 +459,20 @@ def source_date() -> datetime:
     epoch = os.environ.get("SOURCE_DATE_EPOCH")
     if epoch and epoch.isdigit():
         return datetime.fromtimestamp(int(epoch), tz=timezone.utc)
+    # Rebuilding an existing artifact keeps its date. The version's hash suffix
+    # already names the content, while mtimes move on every edit and on every
+    # checkout (CI included) — which made `--check` fail the day after a commit.
+    # Set SOURCE_DATE_EPOCH to deliberately stamp a new date.
+    manifest = OUT / "manifest.json"
+    if manifest.is_file():
+        try:
+            existing = json.loads(manifest.read_text(encoding="utf-8")).get("built_at", "")
+            if existing:
+                return datetime.strptime(existing, "%Y-%m-%dT%H:%M:%SZ").replace(
+                    tzinfo=timezone.utc
+                )
+        except (ValueError, json.JSONDecodeError):
+            pass
     stamps = [
         p.stat().st_mtime
         for base in (RESEARCH,)

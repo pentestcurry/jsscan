@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -18,11 +19,18 @@ OUT = RESEARCH / "jsdetect" / "unmigrated.json"
 
 
 def registry() -> set[str]:
-    types = set()
-    for path in sorted((ROOT / "internal" / "secrets").glob("*.go")):
-        text = path.read_text(encoding="utf-8", errors="ignore")
-        types.update(re.findall(r'typeName:\s+"([a-z0-9_]+)"', text))
-    return types
+    """The Rust registry is the source now; the CLI prints one type per line."""
+    result = subprocess.run(
+        [
+            "cargo", "run", "-q", "-p", "jsscan-cli",
+            "--bin", "jsscan-triage", "--", "registry", "--types",
+        ],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return {line.strip() for line in result.stdout.splitlines() if line.strip()}
 
 
 def packed() -> set[str]:
@@ -47,7 +55,7 @@ def main() -> int:
     missing = sorted(reg - pack)
     payload = {
         "schema_version": 1,
-        "generated_from": "internal/secrets/*.go typeName declarations",
+        "generated_from": "the jsscan-secrets registry (jsscan-triage registry --types)",
         "note": "Each type needs a detector record or a stated reason before it leaves this list.",
         "types": missing,
         "reasons": {name: "detector record not yet authored" for name in missing},
