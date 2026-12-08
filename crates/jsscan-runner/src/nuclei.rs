@@ -14,6 +14,8 @@
 //!   template firing on fourteen paths of one host is one finding and fourteen matches.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::Duration;
 
 use jsscan_core::model::{HostRow, NucleiResultRow, NucleiSummary, UrlRow};
@@ -56,12 +58,17 @@ const API_PATH_PATTERNS: [&str; 21] = [
 ];
 
 /// Run the stage with the real engine.
-pub fn run_nuclei_pass(store: &Store, scan_id: &str) -> usize {
+///
+/// `cancelled` is the scan's own cancel token: the operator's Stop must reach
+/// the nuclei watchdog (which kills the process group), not just the next
+/// stage boundary. Before this was wired, Stop answered "stopping" and the
+/// template groups kept spawning.
+pub fn run_nuclei_pass(store: &Store, scan_id: &str, cancelled: Arc<AtomicBool>) -> usize {
     if !jsscan_nuclei::is_available() {
         eprintln!("nuclei binary not found — vulnerability scan skipped");
         return 0;
     }
-    run_nuclei_pass_with(store, scan_id, &mut |urls, options, control| {
+    run_nuclei_pass_with(store, scan_id, cancelled, &mut |urls, options, control| {
         jsscan_nuclei::scan(urls, options, control)
     })
 }
@@ -71,7 +78,12 @@ pub type EngineRunner<'a> =
     dyn FnMut(&[String], &Options, &RunControl) -> Result<ScanResult, String> + 'a;
 
 /// Run the stage with an injected engine.
-pub fn run_nuclei_pass_with(store: &Store, scan_id: &str, run: &mut EngineRunner<'_>) -> usize {
+pub fn run_nuclei_pass_with(
+    store: &Store,
+    scan_id: &str,
+    cancelled: Arc<AtomicBool>,
+    run: &mut EngineRunner<'_>,
+) -> usize {
     let hosts = jsscan_store::load_hosts(store, scan_id).unwrap_or_default();
     let urls = jsscan_store::load_urls(store, scan_id).unwrap_or_default();
     let unlimited = jsscan_store::read_scan::load_scan_row(store, scan_id)
@@ -102,7 +114,7 @@ pub fn run_nuclei_pass_with(store: &Store, scan_id: &str, run: &mut EngineRunner
     }
 
     let control = RunControl {
-        cancelled: Default::default(),
+        cancelled,
         timeout: Some(STAGE_TIMEOUT),
     };
 
@@ -399,7 +411,8 @@ mod tests {
         seed_url(&store, "https://a.test/app", "a.test", 200, "page", false);
 
         let seen_targets: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
-        let written = run_nuclei_pass_with(&store, "s1", &mut |urls, _options, _control| {
+        let written =
+            run_nuclei_pass_with(&store, "s1", Default::default(), &mut |urls, _options, _control| {
             seen_targets.borrow_mut().extend(urls.iter().cloned());
             Ok(ScanResult {
                 results: vec![
@@ -435,7 +448,7 @@ mod tests {
     fn a_scan_with_no_usable_urls_runs_nothing() {
         let (store, path) = temp_store("empty");
         let mut called = false;
-        let written = run_nuclei_pass_with(&store, "s1", &mut |_, _, _| {
+        let written = run_nuclei_pass_with(&store, "s1", Default::default(), &mut |_, _, _| {
             called = true;
             Ok(ScanResult::default())
         });

@@ -806,7 +806,15 @@ impl App {
         } else {
             ""
         };
-        let resume_from_crawl = resume_stage == "crawling";
+        // A resume after the crawl finished (during nuclei or a later pass) must
+        // not re-crawl: the frontier is empty by design and every URL is stored.
+        // The pipeline consumes the marker. Any other mode clears it, so a rescan
+        // is a full run and a historical marker cannot skip a crawl later.
+        let post_crawl_resume = resume_stage == "nuclei" || resume_stage == "post-crawl";
+        if !post_crawl_resume && !scan.stopped_stage.is_empty() {
+            let _ = store.set_stopped_stage(id, "");
+        }
+        let resume_from_crawl = resume_stage == "crawling" || post_crawl_resume;
         let resume_from_probing = resume_stage == "probing";
 
         // Enumeration sources can still name hosts outside the scanned domain;

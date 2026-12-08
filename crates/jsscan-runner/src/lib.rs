@@ -597,6 +597,47 @@ mod tests {
     }
 
     #[test]
+    fn a_post_crawl_resume_does_not_crawl_again() {
+        let (store, path) = temp_store("post-crawl-resume");
+        let options: Options =
+            serde_json::from_value(json!({"domain": "a.test"})).expect("options");
+        store.create_scan("scan-post", &options).expect("create");
+        store
+            .set_stopped_stage("scan-post", "post-crawl")
+            .expect("marker");
+
+        let scan_options = ScanOptions {
+            domain: "a.test".to_string(),
+            max_requests: 10,
+            enumerate: false,
+            live: true,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+            archived_bundles: false,
+            workers: 0,
+            stall_pages: 0,
+            skip_live: true,
+            collect_evidence: false,
+            probe_resume: false,
+            unlimited: false,
+        };
+
+        let report = run_scan(&store, "scan-post", &scan_options, &[], |_| {
+            panic!("a post-crawl resume must not fetch")
+        })
+        .expect("scan");
+        assert_eq!(report.pages, 0);
+
+        let scan = jsscan_store::read_scan::load_scan_row(&store, "scan-post")
+            .expect("row")
+            .expect("some");
+        assert_eq!(scan.stopped_stage, "", "the marker is consumed once");
+        assert_eq!(scan.status.to_lowercase(), "done");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn an_embedded_source_is_scanned_and_attributed_to_the_original_file() {
         let (store, path) = temp_store("sourcemap");
         let options = ScanOptions {

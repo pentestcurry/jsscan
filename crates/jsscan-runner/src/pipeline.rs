@@ -56,6 +56,19 @@ where
         Arc::new(std::sync::Mutex::new(options.auth_headers.clone()));
     let _refresh_guard = prepare_auth(store, scan_id, Arc::clone(&identity), Arc::clone(&post));
 
+    // A resume of a stop that happened after the crawl finished (nuclei or a
+    // later pass) must not re-crawl: the frontier is empty by design and every
+    // URL is already stored. The phase marker is consumed here so a later run of
+    // the same scan crawls normally.
+    let post_crawl_resume = jsscan_store::read_scan::load_scan_row(store, scan_id)
+        .ok()
+        .flatten()
+        .map(|scan| matches!(scan.stopped_stage.as_str(), "nuclei" | "post-crawl"))
+        .unwrap_or(false);
+    if post_crawl_resume {
+        let _ = store.set_stopped_stage(scan_id, "");
+    }
+
     // Progress is persisted at most once a second and fanned out to any subscriber. The
     // first frame is emitted before the crawl so a dashboard that connected while the row
     // was queued paints movement immediately.
@@ -89,30 +102,34 @@ where
         std::collections::HashMap::new();
     let mut robots_requests: u64 = 0;
 
-    for seed in seeds {
-        let Ok(parsed) = url::Url::parse(seed) else {
-            continue;
-        };
-        let Some(host) = parsed.host_str() else {
-            continue;
-        };
-        if rules_by_host.contains_key(host) {
-            continue;
-        }
-
-        robots_requests += 1;
-        let origin = format!("{}://{host}", parsed.scheme());
-        let identity_for_robots = identity
-            .lock()
-            .map(|headers| headers.clone())
-            .unwrap_or_default();
-        let rules = match fetch(&format!("{origin}/robots.txt"), &identity_for_robots) {
-            Ok(response) if response.status == 200 => {
-                jsscan_crawl::robots::parse_policy(&String::from_utf8_lossy(&response.body))
+    // A post-crawl resume fetches nothing in this stage, so it asks no host for
+    // robots either.
+    if !post_crawl_resume {
+        for seed in seeds {
+            let Ok(parsed) = url::Url::parse(seed) else {
+                continue;
+            };
+            let Some(host) = parsed.host_str() else {
+                continue;
+            };
+            if rules_by_host.contains_key(host) {
+                continue;
             }
-            _ => Vec::new(),
-        };
-        rules_by_host.insert(host.to_string(), rules);
+
+            robots_requests += 1;
+            let origin = format!("{}://{host}", parsed.scheme());
+            let identity_for_robots = identity
+                .lock()
+                .map(|headers| headers.clone())
+                .unwrap_or_default();
+            let rules = match fetch(&format!("{origin}/robots.txt"), &identity_for_robots) {
+                Ok(response) if response.status == 200 => {
+                    jsscan_crawl::robots::parse_policy(&String::from_utf8_lossy(&response.body))
+                }
+                _ => Vec::new(),
+            };
+            rules_by_host.insert(host.to_string(), rules);
+        }
     }
 
     // Enumeration is opt-in: it spends four API calls before the crawl starts, and a
@@ -683,13 +700,17 @@ where
         },
         ..Default::default()
     };
-    for (seed, boost, restricted) in &crawl_seeds {
-        let item = seed_item_boost(seed, *boost)?;
-        policy.boost.insert(item.host.to_ascii_lowercase(), *boost);
-        if *restricted {
-            policy.restricted.insert(item.host.to_ascii_lowercase());
+    // A post-crawl resume seeds nothing: the crawl is complete, and the passes
+    // after it read the stored rows.
+    if !post_crawl_resume {
+        for (seed, boost, restricted) in &crawl_seeds {
+            let item = seed_item_boost(seed, *boost)?;
+            policy.boost.insert(item.host.to_ascii_lowercase(), *boost);
+            if *restricted {
+                policy.restricted.insert(item.host.to_ascii_lowercase());
+            }
+            frontier.push(item);
         }
-        frontier.push(item);
     }
     // A resume continues the pending queue the stop captured, ahead of the seeds:
     // the seeds are re-entered anyway, and the frontier holds exactly the URLs the
@@ -702,7 +723,7 @@ where
         .flatten()
         .map(|scan| scan.status == "crawling" || !scan.stopped_stage.is_empty())
         .unwrap_or(false);
-    if stored_frontier {
+    if stored_frontier && !post_crawl_resume {
         if let Ok(items) = store.crawl_frontier(scan_id) {
             for mut item in items {
                 let host = item.host.to_ascii_lowercase();
@@ -1529,10 +1550,39 @@ where
         .map(|scan| scan.options.skip_nuclei)
         .unwrap_or(false);
     let nuclei_rows = if nuclei_stage_enabled() && !skip_nuclei {
-        nuclei::run_nuclei_pass(store, scan_id)
+        // The pass can run for the whole stage timeout and publishes nothing
+        // itself, so the dashboard used to keep showing the last crawl frame.
+        publisher.emit("nuclei", 5, "nuclei: scanning stored targets");
+        let rows = with_heartbeat(
+            &publisher,
+            "nuclei",
+            std::time::Duration::from_secs(15),
+            || nuclei::run_nuclei_pass(store, scan_id, Arc::clone(&cancel)),
+        );
+        publisher.emit("nuclei", 95, &format!("nuclei: {rows} finding(s)"));
+        rows
     } else {
         0
     };
+
+    // A stop during the post-crawl passes: the nuclei pass returned (its
+    // watchdog kills the group on cancel), the data is stored, and the scan
+    // ends stopped with a marker the resume understands instead of crawling again.
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Err(error) = jsscan_store::save_crawl_summary(store, scan_id, "mild") {
+            eprintln!("crawl summary not stored: {error}");
+        }
+        let _ = store.set_stopped_stage(scan_id, "post-crawl");
+        let message = "stopped — post-crawl passes kept their data";
+        if let Err(error) = store.set_status(scan_id, Status::Stopped, message) {
+            eprintln!("scan status not stored: {error}");
+        }
+        publisher.stopped(message);
+        return Ok(ScanReport {
+            scan_id: scan_id.to_string(),
+            ..Default::default()
+        });
+    }
 
     if let Err(error) = jsscan_store::save_crawl_summary(store, scan_id, "mild") {
         eprintln!("crawl summary not stored: {error}");
@@ -1659,6 +1709,18 @@ where
         }
     }
 
+    // The last boundary: a stop requested during verification or evidence must
+    // not be overwritten by a Done status.
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        let _ = store.set_stopped_stage(scan_id, "post-crawl");
+        let message = "stopped — post-crawl passes kept their data";
+        if let Err(error) = store.set_status(scan_id, Status::Stopped, message) {
+            eprintln!("scan status not stored: {error}");
+        }
+        publisher.stopped(message);
+        return Ok(report);
+    }
+
     publisher.emit(
         "crawling",
         95,
@@ -1673,6 +1735,38 @@ where
         .map_err(|error| error.to_string())?;
     publisher.done("");
     Ok(report)
+}
+
+/// Run `work` while emitting a heartbeat frame every `interval`.
+///
+/// A subprocess stage (nuclei) can be silent for minutes; without this the
+/// dashboard keeps showing the previous stage's message and looks frozen. The
+/// frame says the stage is still running, not that it found anything.
+fn with_heartbeat<T>(
+    publisher: &crate::hub::Publisher<'_>,
+    stage: &str,
+    interval: std::time::Duration,
+    work: impl FnOnce() -> T,
+) -> T {
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let stop_ref = &stop;
+        let step = std::time::Duration::from_millis(50).min(interval);
+        scope.spawn(move || {
+            let mut waited = std::time::Duration::ZERO;
+            while !stop_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(step);
+                waited += step;
+                if waited >= interval {
+                    waited = std::time::Duration::ZERO;
+                    publisher.emit(stage, 5, &format!("{stage}: running"));
+                }
+            }
+        });
+        let out = work();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        out
+    })
 }
 
 #[cfg(test)]
@@ -1746,5 +1840,28 @@ mod tests {
             ],
             "existing order is kept and only genuinely new entries are added"
         );
+    }
+
+    #[test]
+    fn a_silent_stage_emits_heartbeat_frames() {
+        let (store, id) = store_with_scan("heartbeat");
+        let hub = crate::hub::Hub::new();
+        let (receiver, _subscription) = hub.subscribe(&id);
+        let publisher = crate::hub::Publisher::new(&store, Some(&hub), &id);
+
+        let out = with_heartbeat(
+            &publisher,
+            "nuclei",
+            std::time::Duration::from_millis(20),
+            || {
+                std::thread::sleep(std::time::Duration::from_millis(90));
+                7
+            },
+        );
+
+        assert_eq!(out, 7, "the work's answer is returned unchanged");
+        let frames: Vec<_> = receiver.try_iter().collect();
+        assert!(frames.len() >= 2, "{} heartbeat frame(s)", frames.len());
+        assert!(frames.iter().all(|frame| frame.stage == "nuclei"));
     }
 }

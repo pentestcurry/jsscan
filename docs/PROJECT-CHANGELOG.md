@@ -6457,4 +6457,28 @@ Found by the ported stress rig, which now drives the Rust server and a Rust
 seed (`crates/jsscan-store/examples/stress_seed.rs`) instead of the deleted Go
 pair. The API suite is 119/119.
 
+### 3.228 Nuclei is visible and cancellable, and a post-crawl resume does not re-crawl (2026-12-08)
+
+**Nuclei progress.** The pass published nothing while it ran, so the dashboard
+kept showing the last crawl message at 5% for the whole stage. The pipeline now
+emits a start frame, a heartbeat every 15 s while the pass runs, and a finish
+frame with the finding count (`with_heartbeat`, pinned by
+`a_silent_stage_emits_heartbeat_frames`).
+
+**Nuclei cancellation.** `run_nuclei_pass` built its own `RunControl` with a
+fresh cancel flag, so the operator's Stop never reached the nuclei watchdog:
+the page said `stopping` and template groups kept spawning. The pass now takes
+the scan's own cancel token, so Stop kills the process group.
+
+**Post-crawl resume.** A stop during nuclei (or any later pass) was stored as
+`stopped_stage=crawling`, so Resume re-entered the crawl from the stored alive
+hosts and re-fetched everything, even though the crawl had completed and its
+frontier was deliberately cleared. The post-crawl passes now mark the row
+`post-crawl` (and the last boundary cannot be overwritten by `done`); the resume
+handler keeps that marker only for a resume and clears it for a rescan, and the
+pipeline consumes it: robots and seeds are not requested, the crawl loop runs
+empty, and the independent passes (nuclei, route verification, secret
+verification, auth diff, WS probe, evidence) run over the stored rows. Pin:
+`a_post_crawl_resume_does_not_crawl_again` (runner 113, server 199).
+
 
