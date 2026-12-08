@@ -107,7 +107,10 @@ test; every batch updates this log and `docs/PROJECT-CHANGELOG.md`.
 - [ ] 3.3 Commit and document the untracked `route_verify.rs`; pin GET/HEAD/OPTIONS and
       soft-404 behaviour.
 - [ ] 3.4 End-to-end fetch/TLS test with a local rustls fixture.
-- [ ] 3.5 Feed source-map `names[]` into AST labels.
+- [x] 3.5 Feed source-map `names[]` into the label pass: `apply_source_names`
+      promotes/demotes the two label-owned families using the nearest original
+      identifier in the context window. Pin:
+      `a_source_map_original_labels_a_hit_the_ast_left_unnamed`.
 
 ## Phase 4 — Detection yield and precision
 
@@ -126,7 +129,10 @@ test; every batch updates this log and `docs/PROJECT-CHANGELOG.md`.
 - [x] 4.3a Public-by-design deny shapes: Twilio Account SID, New Relic browser
       key, GA4 measurement id, Google OAuth client id (the secret stays detectable).
 - [ ] 4.3b Id-not-secret allowlist (gitleaks stopwords / `is_likely_id_string`).
-- [ ] 4.4 Verifier coverage for providers with read-only GETs and pinned failure bodies.
+- [x] 4.4 Verifier coverage: Mistral and Cohere added on their documented
+      `GET /v1/models` endpoints with unpinned 401 bodies, doc URLs and a pinned
+      probe test (`VERIFIABLE` 65). Further providers need pinned samples or
+      POST exchanges the read-only contract forbids.
 - [ ] 4.5 Bench discipline for every new detector (validator + bench row + positive and
       near-miss test); keep the 0.85/0.90 floors.
 - [ ] 4.6 Field precision with operator labels (`harness/tools/field-precision.py`).
@@ -178,3 +184,4 @@ test; every batch updates this log and `docs/PROJECT-CHANGELOG.md`.
 | 2026-12-08 | Binding-name pass wired end to end (jsparse labels → `scan_js_body` → `labelled_credential`) and agent tools now filter/page in SQL (store 67, harnesspolicy 27). |
 | 2026-12-08 | Phase 0 committed on `improvement-2026-12-08` (5 commits) with a verified bundle backup; workspace gate exit 0. Phase 1: counts instrument (`jsscan-triage registry`), URL per-host cap + metadata, and the `user_version` fast path declined after measuring a 93 ms open. |
 | 2026-12-08 | Docs truth: `AGENTS.md` Rust-only banner and a full `README_UI.md` rewrite (Svelte tree, router, stores, endpoint map, SSE, checklist). Changelog §3.226. |
+| 2026-12-08 | Phase 2: source-map originals feed the label rule; Mistral and Cohere verifiers added (`VERIFIABLE` 65, secrets 221); field precision still needs operator labels. |
