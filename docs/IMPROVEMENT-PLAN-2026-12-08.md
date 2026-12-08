@@ -192,6 +192,7 @@ test; every batch updates this log and `docs/PROJECT-CHANGELOG.md`.
 | 2026-12-08 | WebSocket probe completed: guarded upgrade with no frames, verdicts stored in `scan_urls.ws_status`, switch read from the scan row, 100 cap. Crawl realtime 4/4, runner 107. |
 | 2026-12-08 | Startup WAL checkpoint added (bounded, best-effort, logged when busy) and pinned by the leftover-WAL test; the WebSocket round's workspace gate passed exit 0. CLI argv tests added (5). |
 | 2026-12-08 | Ingest enrichment restored: `ast_sink_type` and the property-path symbol are written at both secret-row sites (runner 108). |
+| 2026-12-08 | Nuclei visibility and cancellation: the pass now shares the scan's cancel token (Stop kills the process group instead of skipping one template group) and emits start/heartbeat/finish frames, so a long nuclei run is visible on the dashboard. Found while watching the live upstox scan sit silently in nuclei. |
 | 2026-12-08 | Binding-name pass wired end to end (jsparse labels → `scan_js_body` → `labelled_credential`) and agent tools now filter/page in SQL (store 67, harnesspolicy 27). |
 | 2026-12-08 | Phase 0 committed on `improvement-2026-12-08` (5 commits) with a verified bundle backup; workspace gate exit 0. Phase 1: counts instrument (`jsscan-triage registry`), URL per-host cap + metadata, and the `user_version` fast path declined after measuring a 93 ms open. |
 | 2026-12-08 | Docs truth: `AGENTS.md` Rust-only banner and a full `README_UI.md` rewrite (Svelte tree, router, stores, endpoint map, SSE, checklist). Changelog §3.226. |
