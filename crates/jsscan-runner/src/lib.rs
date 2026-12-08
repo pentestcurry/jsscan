@@ -25,7 +25,6 @@ use jsscan_core::model::{Options, SecretRow, Status};
 use jsscan_crawl::budget::{BodyBudget, Cap};
 use jsscan_crawl::fetch::Fetched;
 use jsscan_crawl::frontier::{Frontier, FrontierItem};
-use jsscan_crawl::scan::scan_body;
 use jsscan_store::Store;
 use serde_json::json;
 
@@ -550,6 +549,48 @@ mod tests {
             scan.status.to_lowercase(),
             "done",
             "done only after the writes flushed"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_enum_only_scan_ends_done_not_crawling() {
+        let (store, path) = temp_store("enum-only");
+        let options = ScanOptions {
+            domain: "a.test".to_string(),
+            max_requests: 10,
+            enumerate: false,
+            live: false,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+            archived_bundles: false,
+            workers: 0,
+            stall_pages: 0,
+            skip_live: false,
+            collect_evidence: false,
+            probe_resume: false,
+            unlimited: false,
+        };
+
+        let report = run_scan(&store, "scan-enum-only", &options, &[], |_| {
+            panic!("an enum-only scan must not fetch")
+        })
+        .expect("scan");
+        assert_eq!(report.pages, 0);
+
+        let scan = jsscan_store::read_scan::load_scan_row(&store, "scan-enum-only")
+            .expect("row")
+            .expect("some");
+        assert_eq!(
+            scan.status.to_lowercase(),
+            "done",
+            "the early return must still write the terminal status"
+        );
+        assert!(
+            scan.warnings.iter().any(|warning| warning.contains("live check skipped")),
+            "{:?}",
+            scan.warnings
         );
 
         let _ = std::fs::remove_file(&path);

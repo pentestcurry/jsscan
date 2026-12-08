@@ -528,6 +528,12 @@ where
             "live check skipped — this scan enumerated names only; no host was probed and nothing was crawled";
         append_warnings(store, scan_id, &[warning.to_string()]);
         publisher.emit("done", 100, "enumeration complete (live check skipped)");
+        // The supervisor writes `crawling` before the job and leaves the
+        // terminal status to this function; without this the row stayed
+        // "crawling" forever and could not even be deleted.
+        if let Err(error) = store.set_status(scan_id, Status::Done, "") {
+            eprintln!("scan status not stored: {error}");
+        }
         publisher.done("");
         return Ok(ScanReport {
             scan_id: scan_id.to_string(),

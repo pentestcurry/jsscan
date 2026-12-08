@@ -6442,4 +6442,19 @@ fonts are embedded local assets, not a Google Fonts request.
 
 No behaviour changed.
 
+### 3.227 An enum-only scan ends done, not crawling (2026-12-08)
+
+`live=false` is the enum-only scan: names are stored and nothing is probed or
+crawled. The pipeline returned early after publishing its final frame but never
+wrote the terminal status. The supervisor writes `crawling` before the job and
+leaves the terminal state to the pipeline, so the row stayed `crawling` forever
+— the dashboard showed a run that never ended and the scan could not even be
+deleted, because a delete of a running scan is refused. The early return now
+writes `done` before it publishes the terminal frame. Pin:
+`an_enum_only_scan_ends_done_not_crawling`.
+
+Found by the ported stress rig, which now drives the Rust server and a Rust
+seed (`crates/jsscan-store/examples/stress_seed.rs`) instead of the deleted Go
+pair. The API suite is 119/119.
+
 
