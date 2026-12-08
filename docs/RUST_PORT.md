@@ -24,16 +24,17 @@ prerequisite, and it is not part of any phase.
 netprobe crate, Go vet/tests, RustSec and the knowledge build check). The local gates remain
 `scripts/parity.sh` plus the four cargo commands below.
 
-## Current status (2026-11-04)
+## Current status (2026-12-05)
 
-Measured on the tree, not against the plan. The wave log below is the history; this section is
-the state.
+**Cutover complete.** The Go tree is deleted; Rust is the only implementation. The UI lives in
+`crates/jsscan-server/ui/`, the bench corpus in `crates/jsscan-secrets/testdata/`, and the launcher
+(`_start_serve.sh`) is Rust-only. `scripts/smoke.sh` replaced the Go-oracle parity gates. See
+`docs/PROJECT-CHANGELOG.md` §3.0 for the cutover record.
 
 | Thing | Value |
 |---|---|
-| Go production lines | **44,977** (`cmd/` + `internal/`, tests excluded) |
-| Go test lines | 25,248 |
-| Rust lines | **62,860** across 25 crates (tests inline) |
+| Go production lines | **0** (tree deleted 2026-12-05) |
+| Rust lines | **~95k** across 26 crates (tests inline), 231 files |
 | Rust tests | **846** `#[test]`s |
 | API routes | **61 of 61 registered** (`POST /api/scans/{id}/replay` landed in wave 46). One route deferred on purpose (`/api/debug/goroutines`, a Go runtime dump) |
 | Route gate | 33/34 value-identical, 0 differing, 1 deferred (`/api/debug/goroutines`). `/export` measured in release: **Rust 3.3s, Go 7.4s** on the largest scan — the gate's `missing` line is its own short timeout |
@@ -61,22 +62,20 @@ the state.
 
 ### What remains
 
-Ordered by what a Rust-only deployment would miss first. Line counts are Go production lines.
+Post-cutover, the Go-side rows below are historical (the oracle is deleted). Open Rust items:
 
-| Area | Go lines | Missing |
-|---|---|---|
-| Crawl extras | ~250 | cross-host external-script pass; GraphQL introspection probe and its schema parameters |
-| Auth login | ~190 | form login, CSRF round-trip, token refresh (cookies and CSRF extraction are ported) |
-| CLIs | 929 | `cmd/enum` (436), `cmd/triage` (493) |
-| Enum extras | ~570 | fabrication rules and the remaining source registry wiring |
-| Pi model listing | ~160 | provider model listing and ollama discovery |
-| Store differential | ~3,550 | platform functions no gate exercises yet; every read/write the gates touch matches |
-| Cutover | — | launch scripts still point at the Go binary; the Go tree is still the oracle |
-
-Verification debt, separate from code: evidence verify/collect, render and the LAN start
-have **no value gate** (they need live targets), and SSE has never been compared. The live
-probe pipeline and the replay have run end to end (the example.com scan; the stress suite's
-replay flow) but still have no byte-level value gate against Go for a real target.
+| Area | Status |
+|---|---|
+| Crawl extras (external scripts, GraphQL introspection) | **ported** (waves after the 2026-11-04 table) |
+| Auth login + refresh | **ported** (`jsscan-auth`, wired in `prepare_auth`) |
+| CLIs (`cmd/enum`, `cmd/triage`) | **ported** (`crates/jsscan-cli/src/bin/`) |
+| Enum fabrication + registry | **ported** (`jsscan-enum::fabricate`, resolver passes now 8-concurrent) |
+| DNS bruteforce sources | **ported** (`jsscan-brute::collect`, pipeline-wired) |
+| `live=false` enum-only scans (D1) | **closed** at cutover |
+| Auth-diff write methods (D4) | **closed** at cutover (POST transport seam) |
+| Pi model listing | ported |
+| `/api/debug/goroutines` | **deliberately not adopted** (Go runtime dump, no Rust equivalent) |
+| Verification debt | evidence verify/collect, render, LAN start, and SSE have no value gate (need live targets) |
 
 ### Crate inventory
 

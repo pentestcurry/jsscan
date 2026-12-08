@@ -229,29 +229,31 @@ one transaction.
 
 ---
 
-## 9. Harness (Pi agent)
+## 9. Harness (direct Ollama loop; Pi legacy)
 
-- `harness/` holds the Pi extension (7 read-only GET tools + policy/scope gate) and the triage
-  skill; `.pi/extensions/jsscan/index.ts` is the entry point.
-- Every tool is GET-only against `127.0.0.1:8080`, fails closed without a loaded policy, and
-  re-hashes the policy on every call.
+- The agent is an in-process loop (`crates/jsscan-server/src/agent_loop.rs`) driving a
+  local Ollama model; the gate and the nine `jsscan_*` tools live in
+  `jsscan-harnesspolicy` (`gate.rs`, `tools.rs`) and run against the store directly.
+  The Pi extension (`.pi/extensions/jsscan/index.ts`) and RPC supervisor remain as the
+  legacy `--pi-autostart` path and are no longer the default.
+- Every tool is GET-only (plus the gated scan start), fails closed without a loaded
+  policy, and re-hashes the policy on every call. Chat is `POST /api/agent/chat`;
+  policy load/arm are `POST /api/agent/policy` / `POST /api/agent/arm`.
 - `jsscan_scan_start` is the only write action: three independent locks (policy
-  `allow_scan_start`, an operator-armed window, domain in scope).
-- `harness/tests/` holds the dashboard smoke, stress rig (`stress/`), and extension smoke;
-  `harness/tools/` holds field-precision and model-battery instruments.
+  `allow_scan_start`, an operator-armed window, domain in scope). Agent-started scans
+  skip nuclei until its stage budget is sane again.
+- `harness/tests/` holds the dashboard smoke, stress rig (`stress/`), and the legacy
+  extension smoke; `harness/tools/` holds field-precision and model-battery instruments.
 
 ---
 
 ## 10. Build / run / test
 
 ```bash
-# Go (oracle)
-bash _start_serve.sh                      # build + run dashboard + headless Pi on 127.0.0.1:8080
-CGO_ENABLED=0 go test ./...               # Windows-safe
-go test -race -tags integration ./...     # Linux integration suite
-
-# Rust
+# Rust (the server since the Go cutover; Go remains only as history)
+bash _start_serve.sh                      # build + run dashboard (in-process Ollama loop) on 127.0.0.1:8080
 cargo build --release -p jsscan-server
+cargo test -p jsscan-server -p jsscan-store -p jsscan-harnesspolicy
 JSSCAN_ADDR=127.0.0.1:8080 ./target/release/jsscan-server data/scans.db \
   --policy harness/policy/jsscan.policy.md
 cargo clippy --workspace --all-targets -- -D warnings

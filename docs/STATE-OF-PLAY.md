@@ -183,11 +183,21 @@ sessions), and Waves 4–7.
 
 ## 1. What is implemented
 
-23 internal packages, 3 commands (`cmd/enum`, `cmd/serve`, `cmd/triage`), plus the Pi
-harness extension. The pipeline is **enumerate → live probe → crawl (which ends with the
-nuclei pass) → done**, with three things that are *not* stages because they leave the
-crawl's rate limiter behind: the differential replay, evidence collection, and the render
-pass.
+Rust since the cutover (`crates/`, §0 above): the server binary is `jsscan-server`, the
+agent is the in-process direct-Ollama loop (`harness/README.md`), and the Go tree is
+history. The pipeline is **enumerate → live probe → crawl → done**, with the nuclei pass
+parked by default (off in the Launch form and for agent-started scans; when enabled it
+is hard-bounded to a 10-minute stage timeout even under unlimited), plus three things
+that are *not* stages because they leave the crawl's rate limiter behind: the
+differential replay, evidence collection, and the render pass.
+
+Coverage defaults measured on upstox.com (2026-12-06, changelog §3.222–§3.223):
+unlimited, third-party JS, archived bundles and verify-secrets start on; stall pages
+default 50 and seed-root visits never count toward the stall streak (bare API roots
+were tripping the gate before productive hosts were fetched — only 42 of 120 alive
+hosts produced URLs). Route verification still does not exist as a stage: all mined
+routes remain `unverified` candidates. Hosts whose roots are bare (401/404/530) are
+seeded but yield nothing; distinct-host URL coverage is the known remaining gap.
 
 ### 1.1 Enumeration — `internal/enum`, `brute`, `dns`
 
@@ -629,7 +639,7 @@ kinds of thing, and two of the entries were simply incorrect. This is the honest
 | The two-real-roles IDOR case | a second low-privilege identity in the panel's **Secondary / Low-Priv Auth** field. The scan now states when it is missing — it does not silently report "no BAC" |
 | Archive.org bodies inside a scan | a scope/egress decision. An archive URL is outside the scan's scope by construction, so this needs the operator to say archive.org is in scope — or to accept a separate, clearly-labelled client (`research/06:109`) |
 | A second passive-DNS source | a keyed provider; SecurityTrails' free tier closed ~2024, Censys allows 100 lookups/month (`research/04:297`) |
-| Per-detector *field* precision | human triage labels. The bench measures the corpus, not the field (`research/03:278`). The Pi harness could label a sample to make a first estimate — that needs an operator-run session, not a code change |
+| Per-detector *field* precision | human triage labels. The bench measures the corpus, not the field (`research/03:278`). The direct-Ollama harness could label a sample to make a first estimate — that needs an operator-loaded policy, not a code change |
 | Validating `openai_api_key`'s shape | one genuinely issued key. **The format itself is not blocked** — see E1: `sk-admin-` and `sk-svcacct-` are in the public catalogue and can be added now |
 
 ### 4c. A judgement call the operator can overrule

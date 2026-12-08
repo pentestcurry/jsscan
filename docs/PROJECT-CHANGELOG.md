@@ -46,6 +46,40 @@ The dashboard reads all of it over REST; SSE/JSONL stream the same data live.
 
 ## 3. Changes made (newest themes first)
 
+### 3.0 Rust-only cutover (2026-12-05)
+
+The Go tree is deleted. Rust is the only implementation: 26 crates, ~95k lines, both CLIs
+(`jsscan-enum`, `jsscan-triage` in `crates/jsscan-cli`), the dashboard (UI now embedded from
+`crates/jsscan-server/ui/`), and the store. What had to happen first:
+
+- **Uncoupling.** UI copied from `cmd/serve/ui/` to `crates/jsscan-server/ui/` (sha256-verified
+  identical) and the three `include_bytes!` paths repointed; the secrets bench corpus copied to
+  `crates/jsscan-secrets/testdata/bench_self.csv` and all three references updated; the launcher's
+  Go fallback (`USE_GO`/`go build ./cmd/serve`) removed — a missing Rust binary is now a hard error.
+- **D1 (`live=false`) closed.** `ScanOptions.live` (manual `Default` keeps `true`, matching the
+  wire default) plumbed from `Options.live` at both server construction sites; the pipeline ends
+  after enumeration with Go's warning + done frame, no probe, no crawl.
+- **D4 (auth-diff methods) closed.** The replay requester routes non-GET through the pipeline's
+  existing POST transport (content-type merged once), so write-route replays are requests actually
+  sent — the GET-only `None` guard is gone.
+- **D14 (DNS bruteforce) closed.** `jsscan-brute::collect` ports Go's `DNSBruteforceSource.Collect`
+  (wordlist combine or permutator, shuffle-cap 50k, 200-concurrent paced lookups, resolving names
+  only) with the resolver injected; the pipeline runs it when the scan's sources name
+  `dns-bruteforce`/`dns-bruteforce-perm`, through the guarded resolver.
+- **Optimization.** Enum resolve + fabrication passes now resolve 8-concurrent in fixed chunks
+  (was serial; Go's count) with identical counts/attribution; `Resolver` is now `Sync`.
+- **Deletion.** `internal/`, `cmd/`, `go.mod`, `go.sum`, the stress seeder, and the research labeler
+  removed (394 Go files, ~75.9k lines). The Go-oracle `scripts/parity-*.sh` family retired;
+  `scripts/smoke.sh` boots the Rust server on a store copy and asserts the read surface.
+  `scripts/parity.sh` (Rust tool runner) kept, paths updated.
+- **Deliberately not adopted:** `/api/debug/goroutines` (a Go runtime dump; no Rust equivalent —
+  still the one deferred route). D11 (sitemap `<LOC>` case) and D12 (DoH-first resolution) remain
+  recorded Rust-better divergences from the Go oracle.
+- **Verification:** full workspace tests green; release build green; smoke gate 7/7; dashboard
+  healthy live (Secrets/Parameters tabs render, no loading flash). One pre-existing in-flight edit
+  found along the way — the STS verifier's POST→GET conversion — got its stale test updated to the
+  new contract rather than reverted.
+
 ### 3.1 Live probing and DNS verdicts (`internal/live`)
 
 - **`dangling` status.** A name with no address but a CNAME whose target does not resolve is
@@ -6103,5 +6137,293 @@ The extraction pass promotes a named `high_entropy_string` to `labelled_credenti
 gained a `label` field. All seven Go tests pass unchanged; the secrets suite is 105 tests
 and the port stands at 64/128. The AST producer that supplies labels during a scan is not
 wired yet — only the tested entry point is in place.
+
+
+### 3.222 The Pi agent is replaced by a direct Ollama loop (2026-12-06)
+
+The harness no longer needs the Pi subprocess. Pi was only the agent loop and chat
+surface: the model was already Ollama underneath (`jsscan-pimodel`), and every safety
+rule — the policy hash gate, scope enforcement, the arming window — lived in our own
+extension. The loop now runs in-process in the Rust server
+(`crates/jsscan-server/src/agent_loop.rs`): a raw-socket `/api/chat` client with a
+300 s read timeout (the crawl Session's 5–20 s profile timeouts cannot serve a local
+model), `keep_alive` 30m so a 35B model is not reloaded between turns, a 12-turn cap,
+and history trimmed to the system prompt plus the last 40 messages. Each chat runs on
+a worker thread; the HTTP handler waits on a channel, never on the model.
+
+The gate and tools moved to `jsscan-harnesspolicy` (`gate.rs`, `tools.rs`) and execute
+against the store directly — no HTTP round-trip and no second policy parser (the TS
+extension and the Rust crate each parsed the policy file; now there is one). Tool
+digests keep the extension's caps and its verbatim-secret rule. The gate decision
+classifies the outcome at the decision site (`dispatch_inner` returns the blocked
+flag), so a refusal logs a `block` event and an execution failure a `tool_err` —
+never guessed from error text afterwards, which was the fragile part of the first
+draft.
+
+New HTTP surface: `POST /api/agent/chat` (`{message, model?}` → `{reply}`),
+`GET/POST /api/agent/policy` (status / load — the gate-open moment),
+`POST /api/agent/arm` (`{minutes}`, 0 disarms). The Agent view gains a chat panel,
+Load policy and Arm/Disarm controls; the heartbeat, event log, pill and model card
+are unchanged. A model switch needs no restart — the loop reads the
+`jsscan-pimodel` selection per turn (`restarted` is true only when a legacy Pi
+supervisor is attached). `--pi-auto-policy` now defaults on and loads the policy
+file at startup; `_start_serve.sh` no longer passes `--pi-autostart`. The Pi
+extension, supervisor and `.pi-runtime/` remain in the tree as the legacy path.
+
+Model battery on this machine (2026-12-06): `qwen35-optimized:latest` (34.7B IQ2_M,
+11.45 GB) passes native tool calling with faithful arguments on both `/api/chat`
+(100.1 s cold) and `/v1/chat/completions` (57.8 s); `llama3.2:3b` emits no tool calls
+at all. The other installed Qwen3.5-35B aliases share the same weights. Judgement
+accuracy was not re-measured (no `--scan` subjects passed); the known over-claiming
+behaviour of tool-calling local models stands, which is why verdicts stay proposals.
+
+Deliberately not adopted: a general coding-agent framework (LangGraph/OpenHands/
+Goose class) — it would swap one external runtime for another and still need
+fencing; MCP alone, which provides no loop; hosted providers, which break the
+"secrets never leave the machine" rule. The closed nine-tool surface removes the
+bash/policy-write fences the Pi extension needed regexes for.
+
+Verification: `cargo test -p jsscan-harnesspolicy` (27 passed, incl. scope in four
+directions, every scan-start refusal, freshness blocking, verbatim secrets) and
+`cargo test -p jsscan-server` (191 passed; one pre-existing load-sensitive queue
+test flakes under full-suite load and passes solo in 2.4 s). UI: vite build +
+sync-ui (41 chunks), svelte-check 0 errors across 173 files. Live loop smoke
+against the local Ollama is the remaining check before this is called done.
+
+
+### 3.223 GUI sweep fixes, coverage defaults, stall-gate seed exemption (2026-12-07)
+
+A full headed-browser sweep of every view found, and this batch fixes, the
+following. The Agent pill said "Pi: offline" forever because the loop only
+wrote a heartbeat on policy load/chat; the loop now ticks every 10 s while
+the process lives (`start_heartbeat`), the copy is Agent throughout, and
+`load_policy` records a heartbeat on failure too. The stored model selection
+held a test value (`no/such/model-xyz`); it is a real battery-passed model
+now. The live policy file was a stale `fixture.test` test draft shutting the
+gate against every real scan; it is replaced by a record-backed upstox draft
+(seven published out-of-scope hosts out, env-label categories in) and
+reloaded. Read-time scope derivation: `get_scan_shell_json`/`get_scan_shell`/
+`get_scan_full_json` and the URL page now union stored exclusions with
+`derived_exclusions` from the stored VDP record, so older scans display the
+published boundary (this estate: 161 hosts out, 56 alive in of 104) instead
+of marking every host "in". The shell always emits `evidence_count` (0
+included) so the Evidence badge can distinguish never-collected.
+
+Chunk caching: stable-named chunks/fonts were served
+`Cache-Control: private, max-age=31536000, immutable`, pinning yesterday's
+chunks next to today's no-store shell after a rebuild — the Agent page threw
+"Cannot read properties of undefined (reading 'length')" in a cached profile
+while a fresh profile rendered fine. Cacheable assets now serve
+`private, max-age=0, must-revalidate` with ETag revalidation (304 when
+unchanged), pinned by `assets_are_typed_gzipped_and_unknown_ones_are_404`.
+One hard refresh evicts a poisoned pre-fix entry.
+
+Coverage defaults, measured on upstox.com: Launch form now starts unlimited,
+fetch-third-party-scripts, archived bundles and verify-secrets **on**; stall
+pages default **50** (`DEFAULT_STALL_PAGES` 10 → 50 in core, form and
+fallback); nuclei starts **off** (form + agent-started scans set
+`skip_nuclei`). A default scan went 40 → 302 pages, 165 → 486 secrets,
+1,910 → 1,959 params. Nuclei is also hard-bounded: `STAGE_TIMEOUT` 15 → 10
+minutes and applied even under unlimited (an uncapped 1,166-target pass at
+rate-limit 50 froze a scan ~25 minutes with no progress frames; killed
+pass saved nothing, scan stopped cooperatively).
+
+Stall gate: seed-root visits no longer count toward the empty streak
+(`note_visit` skips `source == "seed"`, like config probes). Frontier order
+pops 55+ host roots first, most API-style 401/404/530 with no findings, so
+the gate tripped before productive hosts' children were fetched — only 42
+of 120 alive hosts produced a URL. A seed that produces findings still
+resets the streak. Regression test `seed_roots_do_not_trip_the_stall_gate`;
+the two existing stall tests now use discovered-page fixtures.
+
+Verified honestly, not changed: upstox serves no sourcemaps
+(`<bundle>.js.map` returns the SPA shell HTML — header/comment-only
+extraction stays correct, and a guessed fetch would waste requests);
+verify-secrets correctly verified 0 of 9 typed secrets on this estate (one
+publishable Firebase key, seven code fragments); route verification still
+does not exist as a stage (all mined routes remain `unverified` candidates);
+external/archived JS contributed zero rows this run (CDX 503, same-origin
+estate). Disk stayed healthy throughout (75G free on D:, DB 884MB) — no
+scan deletions were needed.
+
+Verification: `cargo test -p jsscan-crawl` stall tests 4/4 in WSL (incl. the
+new exemption test), `cargo test -p jsscan-server` 192 passed,
+`jsscan-store` 64 passed, svelte-check 0 errors / 173 files, vite build +
+sync-ui (41 chunks), WSL release rebuilds, and a headed-browser whole-flow
+re-check (all views render, zero console errors, chat send answers from
+tools with gate blocks logged).
+
+### 3.224 Resume is not a dead button; a subdomain target stops enumerating; the frontier survives a stop (2026-12-07)
+
+Three flow bugs found while a user pressed Resume on a stopped DSCI scan.
+
+**Resume showed no life.** `POST /api/scans/{id}/resume` queued the job
+(`submit_existing`) but never touched the scan row. With the single-worker
+queue, a resume submitted while another scan crawls waits its turn — and
+because the row still read `stopped`, the page kept showing stopped, the
+Resume button never changed and nothing advanced, so it looked broken when
+it was merely queued. `submit_existing` now writes `Status::Queued` and a
+"queued — waiting for the worker" progress frame (for resume and rescan)
+before the job is sent; the worker flips the row to its real stage when it
+starts. Verified live: while a uat-app crawl held the worker, a DSCI resume
+answered `queued — waiting for the worker` instead of `stopped`.
+
+**Subdomain targets enumerated anyway.** The dashboard promised "Subdomain
+detected — discovery will be skipped" and the Go runner did it, but the Rust
+create path only printed the hint: the UI sends every source, so `enumerate`
+stayed true and `uat-app.kavayahcybersecurity.in` spent eight tools
+rediscovering the one host already named. `create_scan` now clears
+sources/tools when `looks_like_subdomain` matches (same `MULTI_LABEL_SUFFIXES`
+table as the UI), so the scan seeds, probes and crawls the host directly. An
+apex target is unchanged. Pins: `subdomain_target_skips_enumeration_even_when_the_ui_sends_sources`,
+`apex_target_still_enumerates`, `resume_marks_the_scan_queued_so_the_button_shows_work`.
+
+**The crawl frontier was never persisted.** §3.70 saves the pending queue on
+stop and restores it on resume so a resume continues instead of restarting
+from the seeds. The Rust port kept the store column (`crawl_frontier_json`)
+but the runner never wrote it: `set_crawl_frontier` had no caller, so every
+resume re-fetched from the host seeds. The pipeline now stores
+`outcome.captured` when the cancel token is set, clears the frontier on a
+clean finish, and re-seeds the frontier from the stored items on a resume
+(scope-rechecked, deduped by `Frontier::push`). Pins:
+`a_stop_captures_the_pending_frontier_for_the_resume`,
+`a_clean_crawl_finish_clears_the_frontier`.
+
+Verification: `cargo test -p jsscan-server --lib` 195 passed (3 new),
+`jsscan-runner` 104 passed (2 new frontier tests), `jsscan-store` 65 passed,
+release rebuild, server restarted on the new binary, and a live re-check —
+fresh `uat-app` scan went straight to crawling (no enumeration) and a DSCI
+resume reported `queued` behind the busy worker.
+
+### 3.225 Hardening batch: no crash on replay, bounded bodies, honest counts, politeness restored (2026-12-08)
+
+Ten small correctness fixes, each with its pin, plus three crawl-quality items.
+
+**A route cannot abort the server.** `POST /api/scans/{id}/replay` matched
+`self.store.as_ref().expect("store checked")` although the dispatch had not
+checked it; with `panic = "abort"` that kills the dashboard instead of
+answering. The arm now matches the store like its sibling routes and answers
+404. Pin: `replay_without_a_store_answers_not_found_instead_of_panicking`.
+
+**A request body is bounded.** `serve::read_request` capped the head at
+64 KiB but allocated whatever `Content-Length` declared. It now refuses a
+body over 4 MiB with `413` before reading it. Pin:
+`an_oversized_body_is_refused_with_413`.
+
+**A chunk boundary is a character boundary.** The secret engine split a long
+line every 4,096 bytes and mapped an invalid UTF-8 piece to `""`, silently
+dropping up to 4 KiB when the split landed inside a multi-byte character.
+Pin: `chunks_split_on_character_boundaries_without_losing_bytes`.
+
+**An unknown dump mtime is stale.** `vdp::ensure_dumps` treated a file whose
+modification time could not be read as fresh forever; it now refreshes it.
+Pin: `an_unknown_dump_mtime_is_not_fresh`.
+
+**The live histogram names every status.** `alive_restricted` and
+`wildcard_clone` rows were counted in `total` but in no bucket, in the struct
+and in the persisted summary. Both are counted now.
+
+**An expired cookie is not sent.** `StoredCookie` carries an expiry parsed
+from `Max-Age` (which wins over `Expires`, per RFC 6265) or an RFC 1123 date,
+including the operator's configured cookies. Pins: `an_expired_cookie_is_not_sent`,
+`max_age_wins_over_expires_and_http_dates_parse`.
+
+**A context host is pinned before it is dialled.** Okta must be
+`https://<org>.okta.com`; Grafana's vendor host is never a stack host; a
+PostHog host must be an http(s) stack, not the vendor site. Pin:
+`a_context_host_outside_the_provider_is_not_probed`.
+
+**The archive pass keeps its budget.** `MAX_BYTES` was declared but never
+enforced, and the row pass fetched 40 bodies while the exported limit said 25.
+Both passes now use one 25-body / 8 MiB budget. Pin:
+`the_archive_body_pass_enforces_its_byte_budget`.
+
+**The manifest pin is two-way.** The UI test asserted embedded → manifest but
+not manifest → embedded, so a chunk listed by the build and missing from the
+binary would 404 silently.
+
+**The brute-force cap samples a random head.** The shuffle used a constant
+seed, so every run over the cap checked the same candidates. The seed is now
+the clock and process id, or `CollectOptions.seed` for a reproducible run.
+Pin: `a_seeded_cap_is_reproducible`.
+
+**`/api/tools` is cached.** PATH lookups and `nuclei -version` ran on every
+panel load (149–569 ms measured); the payload is reused for ten minutes,
+`?refresh=1` re-probes. Pin: `the_tools_report_is_cached_until_refreshed`.
+
+**The config probe's budget covers its own sets.** The base list (47) plus
+every fingerprint set (70) is 117, but the per-host cap was still 64, so a
+matched host silently lost the tail of its set — `/.git-credentials` and
+`CI/config.yml` among them. Cap is 128; the run cap stays 600. Pin:
+`a_host_matching_every_set_keeps_every_conditional_path`.
+
+**Crawl politeness is restored.** The Rust port had no per-host pacing at all.
+`jsscan-crawl::pacing::Pacer` ports the Go throttle: 100 ms default (recovered
+from the deleted tree), burst 1, FIFO waits, `429` penalty honouring
+delta-seconds `Retry-After` (capped at 10 s), a first `403`-after-`200` penalty
+that is also stored as one `waf` finding, and one edge-vendor halving per host.
+The floor is one request every five seconds and penalties still record when a
+sub-millisecond delay skips waiting.
+
+**WebSocket discovery is back.** The parser classifies `WebSocket`,
+`EventSource`, socket.io `io()` and bare `ws(s)://` literals, normalising
+http(s) arguments to ws(s); the runner stores them as `ws-discovery` route
+rows, unverified, and the route verifier already skips that source. The
+upgrade-only handshake probe (`ws_status`) remains unshipped.
+
+**The WAL is bounded.** `journal_size_limit = 64 MiB` is set beside the other WAL
+pragmas; a 214 MB WAL was measured on a store whose live data was 30 MB. Pin:
+`the_wal_has_a_size_limit`.
+
+**One agent turn at a time.** Overlapping chats shared one history vector and
+interleaved their messages; a turn lock now serialises them. Pin:
+`a_second_chat_turn_waits_for_the_first`.
+
+**More public-by-design values are gated.** Twilio Account SIDs, New Relic
+browser keys, GA4 measurement ids and Google OAuth client ids are suppressed at
+the sink (their actual secrets stay detectable), extending the existing
+Stripe/Mapbox/PostHog/Clerk/Sentry/Supabase rules.
+
+**Platform headers actually match.** Go looked up the exact names
+`X-Goog-`, `X-Akamai-`, `X-Vercel-` and `X-Kong-`, which no server sends, so
+Google Cloud, Akamai, Vercel and Kong hints never fired. They are prefix checks
+now — an intentional post-cutover divergence, since there is no Go oracle left
+to preserve a bug against.
+
+**The WebSocket probe.** `jsscan-crawl::realtime` opens one guarded upgrade per
+`ws-discovery` row (no frames ever sent), maps the answer to
+`connected`/`auth_required`/`refused`/`tls_error`, and the runner writes it to
+`scan_urls.ws_status` when the stored `probe_websockets` switch is on, capped at
+100 endpoints. The switch is read back from the scan row, so a mid-scan toggle
+wins. The real dial path cannot be unit-tested (netguard refuses loopback), so
+the verdict mapping and URL construction are pinned and the dial is the
+operator's live run.
+
+**A leftover WAL is folded back at open.** After a SIGTERM stop the newest
+commits live in the WAL. Recovery is mandatory and stays; the open now also runs
+a bounded `wal_checkpoint(TRUNCATE)` (250 ms wait, `busy` logged rather than
+forced) before the reader pool exists, so the next process does not carry a
+224 MB WAL. The sidecars are still never deleted. The leftover-WAL recovery test
+asserts the truncation.
+
+**The ingest enrichment is back.** The Rust runner wrote `BARE_LITERAL` for
+every secret: Go's `EnrichSecretRow` had no caller. `scan_and_store` and the
+wasm stage now classify the literal's syntactic role (`jsscan-astsink`), store
+it as `ast_sink_type`, and use the object-property path as the symbol path when
+no source-map original name is nearer. Pin:
+`the_ast_window_fills_the_sink_and_symbol_columns`.
+
+**Tooling.** CI no longer runs the deleted Go tree or the missing parity
+scripts; the knowledge job runs `build.py --all --check`; `rust.yml` pins 1.95.
+The knowledge manifest was regenerated (the gate was red on a stale
+`source_digest`). `_collect_logs.sh` was ported from Go to Rust commands, and
+`model-battery.py` now defaults to port 8080.
+
+Verification (scoped suites, all green): `jsscan-server` 199,
+`jsscan-crawl` 236, `jsscan-runner` 108, `jsscan-jsparse` 16,
+`jsscan-secrets` 219, `jsscan-store` 66, `jsscan-live` 29 (tech-hint 5/5),
+`jsscan-vdp` 28, `jsscan-evidence` 46, `jsscan-brute` 8, `jsscan-auth` 20.
+The post-batch `cargo test --workspace` gates were exit 0 for the earlier
+rounds; the final gate for the WebSocket probe is the operator's check.
 
 

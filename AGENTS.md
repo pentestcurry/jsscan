@@ -17,7 +17,7 @@ start scans yourself.
 | `internal/secrets` | Secret detectors (136 types) + entropy/confidence + read-only provider verifiers |
 | `internal/astsink`, `introspect`, `policy`, `correlate` | Offline triage stack (roadmap `docs/TRIAGE_PIPELINE.md`): AST call-site buckets, token decoders, two-tier verdicts, SQL correlate |
 | `docs/` | Roadmaps and research: `TRIAGE_PIPELINE.md`, `ENUM_STAGE_PLAN.md`, `JS_SECRET_RESEARCH.md` (what the scanner misses on hardcoded credentials, ranked) |
-| `harness/`, `.pi/` | Pi agent harness (M1+M2, `harness/README.md`): 7 read-only GET tools + policy/scope gate extension + triage skill; policy copies gitignored |
+| `harness/`, `.pi/` | Agent harness (M1+M2, `harness/README.md`): the in-process direct-Ollama loop (`crates/jsscan-server/src/agent_loop.rs`) + gate/tools in `jsscan-harnesspolicy` now drive the Agent view; the Pi extension under `.pi/` is the legacy path (`--pi-autostart`). Policy copies gitignored |
 | `.pi-runtime/` | Repo-local pinned Pi runtime (`@earendil-works/pi-coding-agent` 1.3.0, npm); `node_modules/` gitignored, manifest/lock tracked |
 | `internal/vdp` | Authorization lookup: security.txt, platform scope dumps + disclose.io, own-site policy probe → `Lookup` verdict `platform/own/none/unknown` |
 | `internal/nuclei` | Wrapper around the external `nuclei` binary |
@@ -32,7 +32,7 @@ Pipeline order: **enumerate → live probe → crawl (which ends with the nuclei
 ## Commands
 
 ```bash
-bash _start_serve.sh          # build + run dashboard + headless Pi supervisor on 127.0.0.1:8080
+bash _start_serve.sh          # build + run dashboard (in-process Ollama agent loop) on 127.0.0.1:8080
 bash _collect_logs.sh         # Linux log collector (build, vet, tests, optional live scan)
 CGO_ENABLED=0 go test ./...   # what works on Windows; cgo/tree-sitter OOMs there
 go test -race -tags integration ./...   # on Linux: integration tests are behind a build tag
@@ -1314,3 +1314,47 @@ Behaviours added in the write-path batch (changelog §3.109, 2026-10-26):
 - **`JSSCAN_DATA` overrides the store directory in `_start_serve.sh`** (default
   `./data`). ext4-native paths avoid the 9p WAL penalty; document `.backup` as
   the migration path, never a raw file copy of a live store.
+
+Behaviours added in the direct-Ollama-loop batch (changelog §3.222, 2026-12-06):
+
+- **The agent loop is in-process; Pi is legacy.** `crates/jsscan-server/src/agent_loop.rs`
+  drives Ollama `/api/chat` directly (raw socket, 300 s read timeout, `keep_alive`
+  30m) on a worker thread per chat turn. The gate and the nine tools live in
+  `jsscan-harnesspolicy` (`gate.rs`, `tools.rs`) and run against the store
+  directly — no HTTP round-trip, no second policy parser. `_start_serve.sh` no
+  longer passes `--pi-autostart`; the supervisor and `.pi/` extension remain for
+  the legacy path. Do not reintroduce a bash/file tool into the loop: the closed
+  nine-tool surface is what makes the Pi-era regex fences unnecessary.
+- **The gate classifies at the decision site.** `dispatch_inner` returns
+  `(Result, blocked)` from the `GateDecision` itself — a refusal logs a `block`
+  event, an execution failure a `tool_err`. Never classify from error text.
+- **`POST /api/agent/chat` never runs the model on the request thread.** The
+  handler spawns the loop and waits on a channel; a cold 35B load measured 100 s
+  in the battery. The crawl Session's 5–20 s profile timeouts cannot serve
+  Ollama — keep the raw-socket client.
+- **Arming and policy load are dashboard posts now** (`POST /api/agent/arm`,
+  `POST /api/agent/policy`), both loopback-guarded by the access guard and
+  unreachable from the model (no tool exposes them). `--pi-auto-policy` loads the
+  file at startup; a post-load edit still blocks until an explicit reload.
+- **A model switch needs no restart.** The loop reads the `jsscan-pimodel`
+  selection per turn; `agent_model_set`'s `restarted` is true only when a legacy
+  Pi supervisor is attached. Battery verdict 2026-12-06: `qwen35-optimized`
+  (34.7B IQ2_M) passes tool calling on both endpoints; `llama3.2:3b` emits none.
+
+Behaviours added in the resume/seed flow batch (changelog §3.224, 2026-12-07):
+
+- **A queued resume must say it is queued.** `submit_existing` writes
+  `Status::Queued` + a "queued — waiting for the worker" frame before submitting
+  the job. The queue has one worker, so a resume can wait behind another scan for
+  a long time; leaving the row `stopped` made the Resume button look dead. Do not
+  remove that status write — it is the only feedback the single-worker queue
+  gives.
+- **A subdomain target never enumerates.** `create_scan` clears sources/tools when
+  `looks_like_subdomain(domain)` (mirrors the dashboard's `MULTI_LABEL_SUFFIXES`).
+  The UI sends every source, so without this an `app.example.in` start spends the
+  eight tools rediscovering the host already named. Apex targets are unchanged.
+- **The crawl frontier is written on stop and read on resume.** The pipeline
+  stores `outcome.captured` to `crawl_frontier_json` when the cancel token is set
+  and clears it on a clean finish; a resume re-seeds the frontier from the stored
+  items (scope-rechecked, deduped). §3.70's behaviour was stored but unwired in
+  the Rust port — do not let `set_crawl_frontier` fall back to callerless.

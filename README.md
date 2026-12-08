@@ -70,7 +70,7 @@ executed in dependency order. Everything in **Shipped** is tested and deployed; 
 | DOM flow canary | operator-flag fragment feed on `POST /render`; two tokens in the same DOM context, baseline collision check, `dom_flow` rows, no payloads | §3.103 |
 | Render DOM button | scan page control for the operator render action; confirms the browser traffic, reports hosts/rows/warnings; never part of a scan | §3.104 |
 | Body-cap warnings | a response cut at the 1 MiB / 8 MiB window or by the aggregate budget is named per URL (first 10) plus a count | §3.104 |
-| Archived bundles | CDX JS/JSON captures + replay bodies via a dedicated archive client; each body goes through the crawl's own analyzer (routes, params, secrets, findings), off by default (`archived_bundles`) | §3.100–§3.101 |
+| Archived bundles | CDX JS/JSON captures + replay bodies via a dedicated archive client; each body goes through the crawl's own analyzer (routes, params, secrets, findings), **on by default in the Launch form** (`archived_bundles`, uncheck for live-only) | §3.100–§3.101 |
 | GitHub code search | selectable `github-code` source: PAT from `JSSCAN_GITHUB_TOKEN`, no-op without it, names under the domain only | §3.97 |
 
 The live store was migrated in place: 216,975 parameter rows preserved, `endpoint` added to
@@ -182,10 +182,10 @@ JS_SCANNER/
 ├── data/              # SQLite database (scans.db) + exports (created on first run)
 ├── wordlists/         # Default subdomain wordlist (subdomains.txt)
 ├── scripts/           # Dataset fetchers (fetch_secretbench.sh)
-├── harness/           # Pi harness README + policy template (active policy is gitignored operator data)
-├── .pi/               # Pi extension + triage skill (read-only tools, scope gate, gated scan start)
-├── .pi-runtime/       # Repo-local pinned Pi runtime (npm; node_modules gitignored)
-└── _start_serve.sh    # WSL helper script to launch dashboard + Pi supervisor
+├── harness/           # Agent harness README + policy template (active policy is gitignored operator data)
+├── .pi/               # Legacy Pi extension + triage skill (read-only tools, scope gate, gated scan start)
+├── .pi-runtime/       # Repo-local pinned Pi runtime, legacy path only (npm; node_modules gitignored)
+└── _start_serve.sh    # WSL helper script to launch dashboard (in-process Ollama agent loop)
 ```
 
 ---
@@ -249,6 +249,9 @@ its deviations) is `docs/PLATFORM_MODULES_PLAN.md`.
 | POST | `/api/policy/approve` | Validate `{domain, text}` and atomically write `--policy` (previous generation kept as `.prev`). This is the operator's pen; the agent has no write path |
 | POST | `/api/agent/heartbeat` | Pi extension heartbeat: session id, policy hash/domain, scope, `manual_only`, `allow_scan_start`, armed-until, busy, cwd. Memory-only (30 s stale window), never persisted |
 | GET | `/api/agent/state` | The derived live state the header Agent pill and Agent page read: `connected`/`last_seen_sec_ago`, policy summary, server-computed armed countdown |
+| POST | `/api/agent/chat` | One agent turn against the in-process Ollama loop: `{message, model?}` (model defaults to the stored selection). Runs on a worker thread; answers `{reply}`. The nine `jsscan_*` tools run in-process behind the policy gate |
+| GET/POST | `/api/agent/policy` | GET: loaded policy hash/domain + reachable Ollama host. POST: load (or reload) the policy file — the gate-open moment |
+| POST | `/api/agent/arm` | Arm (`{minutes}`, 1–30) or disarm (`0`) the scan-start window. Operator-only; the agent can never call it |
 | POST | `/api/agent/events` | Pi extension event: `{session_id, kind, msg, data}`; `kind` is `[a-z0-9_-]`, message/data are log-line capped. Tool results are never posted |
 | GET | `/api/agent/events` | Bounded event log (`limit` up to 1000, default 250), newest first |
 | DELETE | `/api/agent/events` | Clear the whole log, or one session with `?session_id=` |
@@ -372,14 +375,14 @@ The verdict is stored in `scan_urls.ws_status`: `connected` (101 Switching Proto
 
 A `429` is treated as an instruction rather than a failure: the confirmer waits `Retry-After` (capped at 10 s) and retries once, then abandons that request. Findings persist in `scan_findings`, stream as `signal_found` JSONL events, and are served by `GET /api/scans/{id}/findings` (with the server-computed `rollup`) and `GET /api/scans/{id}/report`. The **Signals** view renders them in four sections — **Estate-wide** (the rollup: same finding on ≥ 3 hosts, one row with its blast radius), **Findings** (score ≥ 50), **Hygiene** (score < 50 baseline) and **Changes** (delta rows, kept out of the tiers) — all narrowed by the kind chips.
 
-### Agent activity (Pi harness)
+### Agent activity (direct Ollama loop)
 
-The Pi harness (`harness/README.md`) is an agent — an interactive TUI or a dashboard-supervised headless RPC session — wired to this dashboard's loopback API with seven read-only `jsscan_*` tools and one gated write action (`jsscan_scan_start`, three locks: policy `allow_scan_start`, an operator-armed window, in-scope domain). It reports its activity to the dashboard so the operator can see what it is doing without watching a Pi terminal:
+The agent is an **in-process loop** (`crates/jsscan-server/src/agent_loop.rs`) driving a local Ollama model over `/api/chat` — no Pi subprocess by default (the Pi extension + RPC supervisor remain as the legacy `--pi-autostart` path). It exposes exactly the nine `jsscan_*` tools (eight read-only GETs plus `jsscan_scan_start`, three locks: policy `allow_scan_start`, an operator-armed window, in-scope domain), executed in-process behind the `jsscan-harnesspolicy` gate. Every call is recorded in the event log below; chat from the Agent page's panel (`POST /api/agent/chat`). See `harness/README.md`.
 
-- **Header pill**: every page shows `Pi: active` / `working…` / `armed Nm` / `read-only` / `no policy` / `offline` / `no session`, refreshed from `GET /api/agent/state` every 15 s.
-- **Auto-start**: `_start_serve.sh` passes `--pi-autostart --pi-auto-policy`, so the server keeps one headless Pi session alive in RPC mode (`pi --mode rpc --no-session --approve`) whenever no heartbeat is fresh, and re-acks the operator-owned policy file when it appears or changes. An already-running interactive Pi is never duplicated. RPC summaries go to `data/pi-agent.log`; `--pi-auto-policy` is the only prompt the supervisor sends and can be dropped to keep `/jsscan-policy` manual.
+- **Header pill**: every page shows `Agent: active` (or `working…`) with `armed Nm` / `read-only` / `no policy` suffixes, or `Agent: offline` / `Agent: no session` when the loop has not reported — refreshed from `GET /api/agent/state` every 15 s. The loop records a heartbeat every 10 s while the server lives, so “active” means the in-process loop, not a Pi session.
+- **Startup**: `_start_serve.sh` passes `--pi-auto-policy` (on by default): the server loads the operator-owned policy file at startup. **Load policy** and **Arm/Disarm** in the Agent view replace `/jsscan-policy` and `/jsscan-arm-start`. A model switch needs no restart — the loop reads the selection per turn.
 - **Agent page** (`#/agent`): live heartbeat plus the recorded log — the operator's prompt, each tool call (name, argument summary, duration, ok/error), every gate block and its reason, policy loads/failures, arming and scan starts. Pause, kind filter and **Clear log** are client-side/delete actions.
-- **Boundaries**: heartbeat state is memory-only (three missed 10 s ticks = offline); events live in the bounded `agent_events` table (5,000 rows, pruned on insert); reporting is fire-and-forget and never gates a tool; **tool results are never posted**, so no secret value crosses the boundary; `JSSCAN_AGENT_LOG=0` disables reporting. The agent cannot arm its own scan-start window, write the policy file or widen scope; `/jsscan-policy` and the policy file stay operator-owned.
+- **Boundaries**: heartbeat state is memory-only (three missed 10 s ticks = offline); events live in the bounded `agent_events` table (5,000 rows, pruned on insert); reporting is fire-and-forget and never gates a tool; **tool results are never posted**, so no secret value crosses the boundary. The agent cannot arm its own scan-start window, write the policy file or widen scope; the policy file stays operator-owned and the Agent view's **Load policy** is its gate-open moment.
 
 ### Benchmarking (`internal/secrets`)
 
@@ -710,11 +713,11 @@ URL exclusions are applied at query time (not storage time), so clearing exclusi
 |-------|------|-------------|
 | `hosts_added` / `hosts_removed` | `[]HostRow` | New/lost hosts |
 | `hosts_changed` | `[]HostChange` | Status or TLS validity changed |
-| `urls_added` / `urls_removed` | `[]URLRow` | New/lost URLs |
-| `params_added` / `params_removed` | `[]ParamRow` | New/lost parameters |
-| `secrets_added` / `secrets_removed` | `[]SecretRow` | New/lost secrets |
+| `urls_added` / `urls_removed` | `null` (always, on this route) | Summary read does not load the URLs table; handler returns null, not rows |
+| `params_added` / `params_removed` | `null` (always, on this route) | Summary read does not load the params table; handler returns null, not rows |
+| `secrets_added` / `secrets_removed` | `null` (always, on this route) | Summary read does not load the secrets table; handler returns null, not rows |
 | `nuclei_added` / `nuclei_removed` | `[]NucleiResultRow` | New/lost findings |
-| `js_content_changed` | `[]JSContentChange` | JS body hash changes. The diff has hashes, not bodies, so `similarity` is 1.0 (identical bytes) or 0 (different, or one side has no hash — `change_type: "unknown"`); the old character-by-character comparison of two hex strings was meaningless |
+| `js_content_changed` | `null` (always, on this route) | Summary read does not load the JS content table; handler returns null, not rows |
 | `tech_hints_changed` | `[]TechHintChange` | Added/removed technology fingerprints |
 
 A summary helper (`GetDiffSummary`) returns counts; `FormatDiffSummary` produces a compact string like `+5H -2U +3S -1N`.
@@ -906,17 +909,17 @@ Then open **http://127.0.0.1:8080**
 
 ### Dashboard Features
 
-- **New Scan**: Enter domain + optional **VDP / policy link** → Advanced Options (auth-diff, verify-secrets, auto-crawl, **DNS brute-force (+ self-words)** toggles) → Auth (cookies/headers/form login/token refresh) + Live Probe Tuning (`dns_resolvers`, `probe_ports`, `deep`) + external-hosts allow-list + Scheduled Monitoring (interval + webhook) + Nuclei tuning → Start. A GUI start auto-drafts the read-only harness policy at live probing (Pi not required); the form says so.
+- **New Scan**: Enter domain + optional **VDP / policy link** → Advanced Options (auth-diff, verify-secrets, auto-crawl, **DNS brute-force (+ self-words)** toggles) → Auth (cookies/headers/form login/token refresh) + Live Probe Tuning (`dns_resolvers`, `probe_ports`, `deep`) + external-hosts allow-list + Scheduled Monitoring (interval + webhook) + Nuclei tuning → Start. Coverage defaults measured on upstox.com (2026-12-06): unlimited, fetch-third-party-scripts, archived bundles, and verify-secrets start **on**; stall pages default **50** (seed roots never count toward the stall streak); nuclei starts **off** until its stage budget is sane again. A GUI start auto-drafts the read-only harness policy at live probing; the form says so.
 - **Run history**: `#/history` rows carry live `progress` (stage/pct/message) — a running scan renders `running · crawling 42%` with the message in the tooltip and self-polls the list endpoint every 5 s, stopping on repaint/navigation or when the row goes terminal.
 - **URI crawl page** carries the crawl-time toggles (`Unlimited`, `Ignore robots`, `Third-party JS`, `Auth diff`, `Verify secrets`, `Probe WS`), the realtime handshake verdict badge next to the `ws-discovery` source, and `Clear crawl`.
 - **Subdomain-as-target**: Enter `www.example.com` to skip enumeration; host is live-probed and crawled directly.
 - **Tabs**: Hosts (with takeover/CNAME/tech hints), Parameters (query/body_json/graphql/path + Method/Endpoint/Skeleton columns + GraphQL endpoints), Secrets, TLS (certs, JA3/JA3S), Nuclei (severity filter, curl commands), Authorization (security.txt/platform/disclose.io record, verbatim policy pages, own-site probe, **Draft policy**), Evidence (OpenAPI + targeted Wayback with the explicit GET verifier). Signals has its own route (`#/scan/{id}/signals`).
-- **Authorization tab**: shows the stored record and provenance, supports `Check again` (`?refresh=1`), and drafts the harness policy for operator approval. The policy file is operator-owned; a GUI start's auto-draft is read-only and is loaded by `/jsscan-policy` — or automatically by the dashboard supervisor when `--pi-auto-policy` is on.
+- **Authorization tab**: shows the stored record and provenance, supports `Check again` (`?refresh=1`), and drafts the harness policy for operator approval. The policy file is operator-owned; a GUI start's auto-draft is read-only and is loaded by the Agent view's **Load policy** — or automatically at server startup when `--pi-auto-policy` is on (the default).
 - **URI Crawl**: one mode — **Crawl (unlimited)**; **Unlimited nuclei**, **Ignore robots**, **Third-party JS**, **Auth diff**, **Verify secrets** and **Probe WS** toggles; filters (in_scope, verified, unverified, route, js, config-probe, ws-discovery, etc.); verified/unverified badges; parent_url + body_hash columns; a `ws_status` handshake badge beside the `ws-discovery` source once the realtime probe has run.
 - **Auth diff**: dedicated `#/scan/{id}/authdiff` view (confirmed_idor → potential_bac → auth_walls) linked from the scan page; confirmed rows render red.
 - **DNS brute-force**: the Advanced Options checkbox adds the built-in wordlist plus the domain's own labels to enumeration.
 - **Signals**: dedicated `#/scan/{id}/signals` view in four sections — **Estate-wide** (the server rollup: one row per finding seen on ≥ 3 hosts, with its host count, URL count and host list), **Findings** (score ≥ 50), **Hygiene** (score < 50) and **Changes** (delta rows, each carrying the severity of the thing it reports) — all narrowed by kind filter chips, each row showing severity, host, the URL (for a confirmed finding, the exact GET that proved it), the verbatim evidence and the one-sentence detail. A **Markdown report** button links to `GET /api/scans/{id}/report`, which opens with the estate-wide patterns and closes with the condensed change list. The launch form carries **confirm signals (active)** alongside the other opt-ins.
-- **Agent view**: the header pill shows the Pi harness's live state (active/working/armed/offline), and `#/agent` opens the heartbeat summary plus a pausable, filterable log of prompts, tool calls, gate blocks, policy loads and scan starts. The session may be the dashboard-supervised headless RPC process (`--pi-autostart`) rather than an operator TUI; the view is identical. It is a local audit surface only — the agent cannot arm itself, write the policy or bypass the scope gate, and tool results (and therefore secret values) are never posted.
+- **Agent view**: the header pill shows the in-process loop's live state (active/working/armed/offline), and `#/agent` opens the heartbeat summary plus a pausable, filterable log of prompts, tool calls, gate blocks, policy loads and scan starts. Chat runs against the local Ollama model (`POST /api/agent/chat`). It is a local audit surface only — the agent cannot arm itself, write the policy or bypass the scope gate, and tool results (and therefore secret values) are never posted.
 - **Proxy replay**: scan-page button that sends verified routes + skeletons through a **loopback-only** proxy you choose (prompt + confirm), reporting `{sent, errors}` as a toast.
 - **Secrets tab**: values verbatim plus the Verified column — `live` / `dead` badges after an opt-in active verification run.
 - **Scheduled Monitoring** (scan form): re-scan interval + diff webhook URL fields.
@@ -934,16 +937,14 @@ Then open **http://127.0.0.1:8080**
 ```bash
 #!/bin/bash
 set -euo pipefail
-export PATH="$HOME/go/bin:$PATH"
-cd /mnt/d/JS_SCANNER/JS_SCANNER
+cd /mnt/d/Project_workspace/JS_SCANNER
 mkdir -p ./data
-go build -o /tmp/jsscan-serve ./cmd/serve
-echo "JS Scanner dashboard → http://127.0.0.1:8080"
-exec /tmp/jsscan-serve --addr 127.0.0.1:8080 --data ./data \
-  --pi-autostart --pi-auto-policy
+cargo build --release -p jsscan-server
+exec ./target/release/jsscan-server ./data/scans.db --addr 127.0.0.1:8080 \
+  --pi-auto-policy
 ```
 
-The last two flags keep one headless Pi RPC session alive and re-ack the operator-owned policy file; drop `--pi-auto-policy` to keep `/jsscan-policy` manual.
+`_start_serve.sh` is the maintained launcher. `--pi-auto-policy` (on by default) loads the operator-owned policy file at startup for the in-process Ollama loop; the legacy Pi supervisor is opt-in via `--pi-autostart`.
 
 ---
 
