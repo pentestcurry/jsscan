@@ -139,6 +139,8 @@ const MAPBOX_TOKENS_URL: &str = "https://api.mapbox.com/tokens/v2?access_token="
 const TELEGRAM_GET_ME_PREFIX: &str = "https://api.telegram.org/bot";
 const BUILDKITE_USER_URL: &str = "https://api.buildkite.com/v2/user";
 const BITRISE_ME_URL: &str = "https://api.bitrise.io/v0.1/me";
+const MISTRAL_MODELS_URL: &str = "https://api.mistral.ai/v1/models";
+const COHERE_MODELS_URL: &str = "https://api.cohere.com/v1/models";
 /// The Firestore REST root; the project id from context and the pinned
 /// database path are appended per check.
 const FIRESTORE_DOCUMENTS_BASE: &str = "https://firestore.googleapis.com/v1/projects";
@@ -219,7 +221,7 @@ pub const FAILURE_FIXTURES: [(&str, &str); 11] = [
 /// four rows (DeepSeek, Vercel and Netlify too). The port lists all four, because the
 /// list exists to say why a row cannot claim rejection and three of them would otherwise
 /// have no reason at all.
-pub const UNPINNED_FAILURE_BODIES: [(&str, &str); 7] = [
+pub const UNPINNED_FAILURE_BODIES: [(&str, &str); 9] = [
     (
         "posthog_api_key",
         "note 26 names a PostHog error body but does not pin its shape",
@@ -248,6 +250,14 @@ pub const UNPINNED_FAILURE_BODIES: [(&str, &str); 7] = [
         "bitrise_personal_access_token",
         "Bitrise's 401 body shape is not pinned in the research",
     ),
+    (
+        "mistral_api_key",
+        "the models endpoint is documented; its 401 body is not pinned",
+    ),
+    (
+        "cohere_api_key",
+        "the models endpoint is documented; its 401 body is not pinned",
+    ),
 ];
 
 /// Rows whose provider reference URL the research does not pin.
@@ -257,7 +267,7 @@ pub const UNPINNED_DOC_URLS: [(&str, &str); 1] = [(
 )];
 
 /// Every type the pass may probe: the table's types plus the special shapes.
-pub const VERIFIABLE: [&str; 63] = [
+pub const VERIFIABLE: [&str; 65] = [
     "github_token",
     "slack_token",
     "stripe_secret_key",
@@ -314,6 +324,8 @@ pub const VERIFIABLE: [&str; 63] = [
     "firebase_database_url",
     "buildkite_api_token",
     "bitrise_personal_access_token",
+    "mistral_api_key",
+    "cohere_api_key",
     "firebase_web_api_key",
     "auth0_client_secret",
     "dockerhub_access_token",
@@ -813,6 +825,16 @@ pub fn table() -> &'static [Check] {
             // Bitrise's 401 body is not pinned in the research.
             .failure_unpinned()
             .doc("https://devcenter.bitrise.io/en/apis/api-overview"),
+            Check::new(&["mistral_api_key"], Endpoint::Fixed(MISTRAL_MODELS_URL))
+            .bearer("Authorization")
+            // The 401 body is not pinned in the research.
+            .failure_unpinned()
+            .doc("https://docs.mistral.ai/api/"),
+            Check::new(&["cohere_api_key"], Endpoint::Fixed(COHERE_MODELS_URL))
+            .bearer("Authorization")
+            // The 401 body is not pinned in the research.
+            .failure_unpinned()
+            .doc("https://docs.cohere.com/reference/list-models"),
             Check::new(
                 &["firebase_web_api_key"],
                 Endpoint::FromContext(firestore_documents_endpoint),

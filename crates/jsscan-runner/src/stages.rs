@@ -378,6 +378,7 @@ pub fn scan_and_store(
     } else {
         jsscan_crawl::scan::scan_body(url, body)
     };
+    let hits = apply_source_names(hits, names);
     if hits.is_empty() {
         return 0;
     }
@@ -455,6 +456,46 @@ pub fn scan_and_store(
         append_warnings(store, scan_id, &[warning]);
     }
     written
+}
+
+/// Apply the source-map originals as labels to the hits the AST pass left
+/// unnamed. The label is the nearest original identifier in the context window
+/// (the same evidence [`source_name_label`] records), so a hit the map names a
+/// credential can be promoted, and a keyword claim the map contradicts demoted.
+fn apply_source_names(
+    mut hits: Vec<jsscan_secrets::Hit>,
+    names: &std::collections::HashSet<String>,
+) -> Vec<jsscan_secrets::Hit> {
+    if names.is_empty() {
+        return hits;
+    }
+    for hit in &mut hits {
+        if hit.type_name != jsscan_secrets::HIGH_ENTROPY_TYPE
+            && hit.type_name != "credential_context_string"
+        {
+            continue;
+        }
+        let label = source_name_label(&hit.context, &hit.value, names);
+        if label.is_empty() {
+            continue;
+        }
+        if hit.type_name == jsscan_secrets::HIGH_ENTROPY_TYPE {
+            if jsscan_secrets::context_label(&label, &hit.value) {
+                hit.type_name = jsscan_secrets::LABELLED_CREDENTIAL_TYPE;
+                hit.severity = "medium".to_string();
+                hit.description =
+                    "Credential-named value (a source-map original says so)".to_string();
+                hit.label = label;
+            }
+        } else if !jsscan_secrets::context_label(&label, &hit.value) {
+            hit.type_name = jsscan_secrets::HIGH_ENTROPY_TYPE;
+            hit.severity = "low".to_string();
+            hit.description =
+                "Unnamed high-entropy string (the source names it something else)".to_string();
+            hit.label = label;
+        }
+    }
+    hits
 }
 
 /// Whether the URL names a JavaScript document, where AST binding names exist.
@@ -570,6 +611,31 @@ mod tests {
             demoted >= 1,
             "expected >=1 DEMOTED_PUBLIC row, got statuses: {:?}",
             rows.iter().map(|row| row.policy_status.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_source_map_original_labels_a_hit_the_ast_left_unnamed() {
+        let dir = TestDir::new();
+        let store = store_with_scan(&dir);
+        let mut names = std::collections::HashSet::new();
+        names.insert("masterKey".to_string());
+        // The AST binds the value to `q` (not a credential word); only the
+        // source-map name in the context says what it really is.
+        let body = br#"const q = "Xq7bRt2mK9pLwZ4vN8cYdF3gH6j"; // masterKey"#;
+        let written = super::scan_and_store(
+            &store,
+            "s1",
+            "https://a.test/app.js",
+            body,
+            &names,
+        );
+        assert!(written >= 1);
+        let rows = jsscan_store::load_secrets(&store, "s1").expect("rows");
+        assert!(
+            rows.iter().any(|row| row.r#type == "labelled_credential"),
+            "{:?}",
+            rows.iter().map(|row| &row.r#type).collect::<Vec<_>>()
         );
     }
 

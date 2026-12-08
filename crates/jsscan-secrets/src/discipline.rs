@@ -513,15 +513,7 @@ pub const NO_VALIDATOR: [(&str, &str); 70] = [
 ];
 
 /// Types with no read-only verifier, and the reason.
-pub const NO_VERIFIER: [(&str, &str); 90] = [
-    (
-        "cohere_api_key",
-        "no read-only identity endpoint is pinned in research 17; the key is detected, not probed",
-    ),
-    (
-        "mistral_api_key",
-        "no read-only identity endpoint is pinned in research 17; the key is detected, not probed",
-    ),
+pub const NO_VERIFIER: [(&str, &str); 88] = [
     (
         "autodesk_client_id",
         "no read-only verifier — the client id is a public identifier, and the provider's only check is a POST that exchanges it for a token",

@@ -2602,6 +2602,25 @@ mod verify_ctx_port {
         assert_eq!(fake.requests.len(), 3, "the no-context row must not probe");
     }
 
+    #[test]
+    fn mistral_and_cohere_probe_their_models_endpoint() {
+        for (ty, url) in [
+            ("mistral_api_key", "https://api.mistral.ai/v1/models"),
+            ("cohere_api_key", "https://api.cohere.com/v1/models"),
+        ] {
+            let mut fake = vfake(move |request: &ProbeRequest| {
+                if request.url == url && header(request, "authorization") == "Bearer key" {
+                    ok(200)
+                } else {
+                    body(401, "{}")
+                }
+            });
+            let out = verdicts(&[cand(ty, "key")], &mut fake);
+            assert!(out[0].verified, "{ty}: {:?}", out[0]);
+            assert_eq!(fake.requests[0].url, url);
+        }
+    }
+
     // verify_netlify_test.go
     #[test]
     fn test_netlify_detector() {
@@ -3705,9 +3724,11 @@ mod verify_e1_ai_port {
     }
 
     #[test]
-    fn test_e1_no_verify_types() {
+    fn test_e1_ai_verify_types() {
+        // Research 17 did not pin an identity endpoint for these two; their
+        // documented models endpoints now back a read-only verifier.
         for ty in ["cohere_api_key", "mistral_api_key"] {
-            assert!(!is_verifiable(ty), "{ty} should not be marked verifiable");
+            assert!(is_verifiable(ty), "{ty} has a documented models endpoint");
         }
     }
 
