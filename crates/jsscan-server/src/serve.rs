@@ -19,6 +19,10 @@ use crate::App;
 
 /// Largest request head accepted.
 const MAX_HEAD: usize = 64 * 1024;
+/// Largest request body accepted. The dashboard is loopback-only, but a body is
+/// still attacker-shaped input on a tool that is pointed at targets: an unbounded
+/// `Content-Length` would allocate whatever the client says.
+const MAX_BODY: usize = 4 * 1024 * 1024;
 /// How long the accept loop sleeps when nothing is pending.
 const IDLE: Duration = Duration::from_millis(5);
 
@@ -96,6 +100,13 @@ fn serve_connection(mut stream: TcpStream, app: &App) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let (head, body) = match read_request(&mut stream) {
         Ok(head) => head,
+        Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
+            let _ = stream.write_all(&api::to_bytes(&api::Response::json(
+                413,
+                serde_json::json!({ "error": "request body too large" }),
+            )));
+            return Ok(());
+        }
         Err(_) => {
             let _ = stream.write_all(&api::to_bytes(&api::Response::json(
                 400,
@@ -220,6 +231,12 @@ fn read_request(stream: &mut TcpStream) -> io::Result<(String, Vec<u8>)> {
             let mut body = buffer[end..].to_vec();
 
             let want = content_length(&head).unwrap_or(0);
+            if want > MAX_BODY {
+                return Err(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    "request body over the cap",
+                ));
+            }
             while body.len() < want {
                 let read = stream.read(&mut chunk)?;
                 if read == 0 {
@@ -329,6 +346,27 @@ mod tests {
         let (address, stop, handle) = start();
         let response = request(address, "GET /api/nothing HTTP/1.1");
         assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+
+        stop.store(true, Ordering::Relaxed);
+        handle.join().expect("join");
+    }
+
+    #[test]
+    fn an_oversized_body_is_refused_with_413() {
+        let (address, stop, handle) = start();
+        let mut stream = TcpStream::connect(address).expect("connect");
+        stream
+            .write_all(
+                format!(
+                    "POST /api/scans HTTP/1.1\r\nhost: localhost\r\ncontent-length: {}\r\n\r\n",
+                    MAX_BODY + 1
+                )
+                .as_bytes(),
+            )
+            .expect("write");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("read");
+        assert!(response.starts_with("HTTP/1.1 413"), "{response}");
 
         stop.store(true, Ordering::Relaxed);
         handle.join().expect("join");

@@ -214,6 +214,128 @@ pub fn is_webpack_context(ctx: &str) -> bool {
     credential_webpack_context_re().is_match(ctx)
 }
 
+#[cfg(test)]
+mod phase1_tests {
+    use super::*;
+
+    #[test]
+    fn session_context_entropy_is_demoted_to_info() {
+        let body = b"<meta name=\"discourse-track-view-session-id\" content=\"7InMwSbjgDrPNUYGkeINSKtWetBjssGM\">";
+        let hits = extract(body, "https://community.example.com/");
+        let hit = hits
+            .iter()
+            .find(|h| h.type_name == "high_entropy_string")
+            .expect("entropy hit present");
+        assert_eq!(hit.severity, "info", "session context must demote: {hit:?}");
+    }
+
+    #[test]
+    fn credential_named_entropy_keeps_medium() {
+        let body = b"const apiSecret = 'xK9mQ2wZ8vN3bR6tY1uJ5sD0fG7h';";
+        let hits = extract(body, "https://example.com/app.js");
+        let hit = hits
+            .iter()
+            .find(|h| h.value == "xK9mQ2wZ8vN3bR6tY1uJ5sD0fG7h")
+            .expect("labelled hit present");
+        assert_ne!(hit.severity, "info", "named credential must not demote: {hit:?}");
+    }
+
+    #[test]
+    fn code_fragment_typed_hits_are_rejected() {
+        let body = b"var x = localStorage.getItem('k'); var y = J.accessToken.indexOf(t);";
+        let hits = extract(body, "https://example.com/app.js");
+        for hit in &hits {
+            assert!(
+                !hit.value.contains("getItem") && !hit.value.contains("indexOf"),
+                "code fragment leaked as a secret: {hit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn string_array_secret_is_recovered_by_extract() {
+        let body = b"var _0xa=['sk_live_','9f8a7b6c5d4e3f2a1b0c9d8e7f6']; const k=_0xa[0]+_0xa[1];";
+        let hits = extract(body, "https://example.com/obf.js");
+        assert!(
+            hits.iter()
+                .any(|h| h.value == "sk_live_9f8a7b6c5d4e3f2a1b0c9d8e7f6"),
+            "array-assembled secret not recovered: {hits:?}"
+        );
+    }
+}
+
+/// Whether the context names the framework session-tracking use: a
+/// `discourse-track-view-session-id` meta, a script `nonce=`, or an explicit
+/// session-id attribute. Measured: 471 of 477 entropy hits on upstox.com.
+pub fn is_session_context(ctx: &str) -> bool {
+    session_context_re().is_match(ctx)
+}
+
+#[allow(clippy::expect_used)]
+fn session_context_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(discourse-track-view-session-id|track-view-session|name=["']nonce["']|\bnonce\s*=|session[- ]?id["']?\s*[:=])"#,
+        )
+        .expect("session context re")
+    })
+}
+
+/// Whether a typed hit's value is a code fragment rather than a secret
+/// value: dotted member access (`J.accessToken.indexOf`), a call-shaped
+/// identifier (`acquireTokenByRefreshToken` alone is borderline — dotted or
+/// parenthesised is decisive), or `storage.getItem`-style accessor names.
+/// Real tokens never contain `.` followed by a letter-run that reads as a
+/// JS identifier chain, nor parentheses.
+pub fn is_code_fragment(hit: &Hit) -> bool {
+    let value = hit.value.as_str();
+    if hit.generic {
+        return false;
+    }
+    // Call-shaped: an identifier immediately followed by '(' (`getItem(`,
+    // `acquireToken(`). Parentheses inside a password value are data.
+    if let Some(open) = value.find('(') {
+        let callee = &value[..open];
+        if !callee.is_empty()
+            && callee
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.')
+        {
+            return true;
+        }
+    }
+    let Some(dot) = value.find('.') else {
+        return false;
+    };
+    let (head, tail) = value.split_at(dot);
+    let tail = &tail[1..];
+    // A dotted chain of identifier parts (`a.b.c`) with no digits-led or
+    // base64-hostile characters reads as code, not as a credential value.
+    let identifier_chain = !head.is_empty()
+        && head.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+        && !tail.is_empty()
+        && tail
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.');
+    if !identifier_chain {
+        return false;
+    }
+    // JWTs and URLs contain dots but fail the identifier-chain shape (base64
+    // segments start with e/y and contain '-'/'_'; URLs contain ':'). PEM
+    // bodies contain newlines. What remains is `obj.prop.prop` code.
+    let looks_like_code_word = |part: &str| -> bool {
+        let lower = part.to_lowercase();
+        lower.contains("token")
+            || lower.contains("storage")
+            || lower.contains("indexof")
+            || lower.contains("getitem")
+            || lower.contains("acquire")
+            || lower.contains("refresh")
+    };
+    value.split('.').any(looks_like_code_word)
+}
+
 #[allow(clippy::expect_used)]
 fn credential_webpack_context_re() -> &'static Regex {
     CREDENTIAL_WEBPACK_CONTEXT_RE.get_or_init(|| {
@@ -786,14 +908,25 @@ pub fn extract_typed(body: &[u8], source_url: &str) -> Vec<Hit> {
 }
 
 /// Split a line into chunks the engine will scan.
+///
+/// The split is on character boundaries: slicing the byte string at a fixed offset
+/// could land inside a multi-byte UTF-8 character, and `from_utf8` would then map
+/// the whole piece to `""` — silently dropping up to 4 KiB of a line.
 fn chunks(line: &str) -> Vec<&str> {
     if line.len() <= MAX_CHUNK {
         return vec![line];
     }
-    line.as_bytes()
-        .chunks(MAX_CHUNK)
-        .map(|piece| std::str::from_utf8(piece).unwrap_or(""))
-        .collect()
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < line.len() {
+        let mut end = (start + MAX_CHUNK).min(line.len());
+        while end > start && !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.push(&line[start..end]);
+        start = end;
+    }
+    out
 }
 
 /// Extract findings from one body.
@@ -819,7 +952,9 @@ pub fn extract(body: &[u8], source_url: &str) -> Vec<Hit> {
             }
             // A blob that decodes to text is unwrapped once: config shipped as
             // base64 and unpacked with atob() is scanned as the text it really is.
-            // One level only — a blob inside a blob stays out.
+            // A second level is unwrapped when the first decode is itself a
+            // long base64 blob (double-encoded config): depth is capped at
+            // two by construction, and every level draws on the same budget.
             for blob in base64_blob_pattern().find_iter(chunk) {
                 if decoded_budget == 0 {
                     break;
@@ -834,6 +969,23 @@ pub fn extract(body: &[u8], source_url: &str) -> Vec<Hit> {
                         "",
                         true,
                     );
+                    if decoded_budget > 0 {
+                        if let Some(inner_blob_match) = base64_blob_pattern().find(&plain) {
+                            if let Some(inner) =
+                                decode_base64_text(inner_blob_match.as_str())
+                            {
+                                decoded_budget -= 1;
+                                state.scan_chunk(
+                                    &inner,
+                                    index + 1,
+                                    "base64-decoded-2",
+                                    ENTROPY_THRESHOLD,
+                                    "",
+                                    true,
+                                );
+                            }
+                        }
+                    }
                 }
             }
             // Recovered text is derived, never raw: typed detectors only (the
@@ -868,6 +1020,23 @@ pub fn extract(body: &[u8], source_url: &str) -> Vec<Hit> {
                     .to_string();
         }
     }
+    // Context-join demotion (measured on upstox.com: 471 of 477 entropy hits
+    // were Discourse session ids / nonces): an unnamed entropy string in a
+    // session-tracking context is framework noise, not a candidate. The hit
+    // is kept (values stay verbatim) but demoted below genuine candidates.
+    for hit in state.hits.iter_mut() {
+        if hit.type_name == "high_entropy_string" && is_session_context(&hit.context) {
+            hit.severity = "info".to_string();
+            hit.description =
+                "High-entropy string in session-tracking context — likely a session id or nonce"
+                    .to_string();
+        }
+    }
+    // Identifier-fragment rejection: keyword detectors fire on code fragments
+    // (`localStorage.getItem`, `J.accessToken.indexOf`) that name a token
+    // flow but carry no token. A typed hit whose value is a dotted/call-shaped
+    // code fragment is not a secret value.
+    state.hits.retain(|hit| !is_code_fragment(hit));
     cap_generic_hits(state.hits)
 }
 
@@ -1133,5 +1302,18 @@ mod tests {
         assert_eq!(state.hits[0].type_name, "supabase_service_role_jwt");
         assert_eq!(state.hits[0].severity, "medium");
         assert!(state.hits[0].description.ends_with("(base64-decoded)"));
+    }
+
+    #[test]
+    fn chunks_split_on_character_boundaries_without_losing_bytes() {
+        // The multi-byte character straddles the 4096-byte boundary.
+        let line = format!("{}é{}", "a".repeat(MAX_CHUNK - 1), "b".repeat(MAX_CHUNK));
+        let parts = chunks(&line);
+        assert_eq!(parts.concat(), line, "no byte may be dropped");
+        assert!(
+            parts.iter().all(|part| !part.is_empty()),
+            "an empty piece is a dropped piece"
+        );
+        assert!(parts.iter().all(|part| part.len() <= MAX_CHUNK));
     }
 }

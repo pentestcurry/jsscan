@@ -36,6 +36,11 @@ pub struct App {
     net_guard: crate::netvapt_module::RunGuard,
     /// The optional Pi RPC supervisor; a model switch restarts its session.
     pi: std::sync::Mutex<Option<std::sync::Arc<crate::pi_supervisor::PiSupervisor>>>,
+    /// The direct-Ollama agent runtime (the Pi replacement). Present on the
+    /// production server; absent in routing-only tests.
+    agent_runtime: Option<std::sync::Arc<crate::agent_loop::AgentRuntime>>,
+    /// The last `/api/tools` payload and when it was built.
+    tools_cache: std::sync::Mutex<Option<(std::time::Instant, Value)>>,
 }
 
 impl App {
@@ -50,6 +55,8 @@ impl App {
             agent: crate::agent::shared(),
             net_guard: crate::netvapt_module::RunGuard::default(),
             pi: std::sync::Mutex::new(None),
+            agent_runtime: None,
+            tools_cache: std::sync::Mutex::new(None),
         }
     }
 
@@ -65,6 +72,8 @@ impl App {
             agent: crate::agent::shared(),
             net_guard: crate::netvapt_module::RunGuard::default(),
             pi: std::sync::Mutex::new(None),
+            agent_runtime: None,
+            tools_cache: std::sync::Mutex::new(None),
         }
     }
 
@@ -77,6 +86,21 @@ impl App {
     /// The shared heartbeat state, for a supervisor built outside the app.
     pub fn agent_state(&self) -> crate::agent::SharedAgentState {
         self.agent.clone()
+    }
+
+    /// Attach the direct-Ollama agent runtime (chat, policy load/arm).
+    pub fn with_agent_runtime(
+        mut self,
+        runtime: std::sync::Arc<crate::agent_loop::AgentRuntime>,
+    ) -> Self {
+        self.agent_runtime = Some(runtime);
+        self
+    }
+
+    pub fn agent_runtime(
+        &self,
+    ) -> Option<std::sync::Arc<crate::agent_loop::AgentRuntime>> {
+        self.agent_runtime.clone()
     }
 
     /// The policy file path this app writes and re-acks.
@@ -116,27 +140,7 @@ impl App {
     /// certificates verified (public infrastructure, not a target), five
     /// same-host redirects, the attributable VDP agent.
     fn vdp_fetch(&self) -> impl jsscan_vdp::live::Fetch {
-        struct SessionFetch;
-        impl jsscan_vdp::live::Fetch for SessionFetch {
-            fn get(&self, url: &str) -> Result<jsscan_vdp::live::FetchReply, String> {
-                let mut session = jsscan_crawl::Session::new();
-                let profile = jsscan_net::client::profile(jsscan_net::client::Stage::Evidence, 1);
-                let fetched = session
-                    .fetch(url, &profile, jsscan_vdp::live::USER_AGENT)
-                    .map_err(|error| error.to_string())?;
-                let content_type = fetched
-                    .headers
-                    .header("content-type")
-                    .unwrap_or_default()
-                    .to_string();
-                Ok(jsscan_vdp::live::FetchReply {
-                    status: fetched.status,
-                    content_type,
-                    body: fetched.body,
-                })
-            }
-        }
-        SessionFetch
+        vdp_session_fetch()
     }
 
     pub(crate) fn store_ref(&self) -> Option<&Store> {
@@ -167,7 +171,7 @@ impl App {
             if method != "GET" {
                 return method_not_allowed(&["GET"]);
             }
-            return ui::asset(asset_path);
+            return ui::asset(asset_path, &request.headers);
         }
 
         let Some((route, params, methods)) = match_route(ROUTES, &request.path) else {
@@ -179,7 +183,19 @@ impl App {
 
         match route {
             "/" | "/scan/{}" | "/history" => ui::index(),
-            "/api/health" => Response::json(200, json!({ "status": "ok" })),
+            "/api/health" => {
+                // `status` stays exactly "ok" (Go parity, and the desktop
+                // launcher's probe). The store fields make a degraded
+                // deployment visible: no reader pool means every read queues
+                // behind the writer.
+                let mut body = json!({ "status": "ok" });
+                if let Some(store) = &self.store {
+                    body["reader_pool"] = json!(store.has_reader_pool());
+                    body["journal_mode"] = json!(store.journal_mode());
+                    body["store_redirected"] = json!(store.final_path().is_some());
+                }
+                Response::json(200, body)
+            }
             "/api/build" => Response::json(200, json!({ "build": ui::build_stamp() })),
             "/api/modules" => self.module_list(),
             "/api/m/netvapt/catalog" => Response::json(200, crate::knowledge::health()),
@@ -340,7 +356,7 @@ impl App {
                     crate::netvapt_module::get_run(self.store.as_ref(), &params[0])
                 }
             }
-            "/api/tools" => crate::tools::handler(self.store.as_ref()),
+            "/api/tools" => self.tools(request),
             "/api/policy/proposal" => self.policy_proposal(request),
             "/api/policy/approve" => self.policy_approve(request),
             "/api/scans" => {
@@ -360,8 +376,8 @@ impl App {
             }
             "/api/scans/{}/urls" => self.urls(request, &params[0]),
             "/api/scans/{}/params" => self.params(request, &params[0]),
-            "/api/scans/{}/secrets" => self.secrets(&params[0]),
-            "/api/scans/{}/hosts" => self.hosts(&params[0]),
+            "/api/scans/{}/secrets" => self.secrets(request, &params[0]),
+            "/api/scans/{}/hosts" => self.hosts(request, &params[0]),
             "/api/scans/{}/names" => self.names(request, &params[0]),
             "/api/scans/{}/nuclei" => self.nuclei(&params[0]),
             "/api/scans/{}/authdiff" => self.authdiff(&params[0]),
@@ -399,16 +415,15 @@ impl App {
             "/api/scans/{}/cancel" | "/api/scans/{}/stop" => self.cancel_scan(&params[0]),
             "/api/scans/{}/resume" => self.submit_existing(&params[0], "resuming", None, None),
             "/api/scans/{}/rescan" => self.submit_existing(&params[0], "rescanning", None, None),
-            "/api/scans/{}/replay" => {
-                let body: serde_json::Value =
-                    serde_json::from_slice(&request.body).unwrap_or(serde_json::Value::Null);
-                let outcome = crate::replay::run(
-                    self.store.as_ref().expect("store checked"),
-                    &params[0],
-                    &body,
-                );
-                Response::json(outcome.status, outcome.body)
-            }
+            "/api/scans/{}/replay" => match &self.store {
+                Some(store) => {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&request.body).unwrap_or(serde_json::Value::Null);
+                    let outcome = crate::replay::run(store, &params[0], &body);
+                    Response::json(outcome.status, outcome.body)
+                }
+                None => scan_not_found(),
+            },
             "/api/scans/{}/crawl" => {
                 if method == "DELETE" {
                     self.clear_crawl(&params[0])
@@ -429,6 +444,7 @@ impl App {
             "/api/scans/{}/module-exports" => self.module_exports(request, &params[0]),
             "/api/scans/{}/source-names" => self.source_names(&params[0]),
             "/api/scans/{}/verify-secrets" => self.verify_secrets(request, &params[0]),
+            "/api/scans/{}/judge-secrets" => self.judge_secrets(request, &params[0]),
             "/api/vdp" => self.vdp_list(),
             "/api/vdp/{}" => self.vdp_get(request, &params[0]),
             "/api/agent/events" => match method.as_str() {
@@ -445,6 +461,15 @@ impl App {
                     self.agent_model_get(request)
                 }
             }
+            "/api/agent/chat" => self.agent_chat(request),
+            "/api/agent/policy" => {
+                if method == "POST" {
+                    self.agent_policy_load(request)
+                } else {
+                    self.agent_policy_status()
+                }
+            }
+            "/api/agent/arm" => self.agent_arm(request),
             _ => Response::text(404, "404 page not found\n"),
         }
     }
@@ -556,6 +581,27 @@ impl App {
             })
             .unwrap_or(0)
     }
+
+    /// `GET /api/tools`, reusing the last answer for [`crate::tools::CACHE_TTL`].
+    /// `?refresh=1` is the explicit re-probe.
+    fn tools(&self, request: &Request) -> Response {
+        let refresh = query_text(request, "refresh").as_deref() == Some("1");
+        let mut cache = match self.tools_cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !refresh {
+            if let Some((at, payload)) = cache.as_ref() {
+                if at.elapsed() < crate::tools::CACHE_TTL {
+                    return Response::json(200, payload.clone());
+                }
+            }
+        }
+        let response = crate::tools::handler(self.store.as_ref());
+        let payload = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+        *cache = Some((std::time::Instant::now(), payload));
+        response
+    }
 }
 
 /// A nullable numeric field: absent and null mean "leave it alone"; a wrong type is a
@@ -612,8 +658,34 @@ fn method_not_allowed(methods: &[&str]) -> Response {
     Response::text(405, "405 Method Not Allowed\n").with_header("allow", &methods.join(", "))
 }
 
+/// The VDP discovery fetch: the evidence stage's session rules in one place,
+/// shared by the HTTP handler and the agent loop's `jsscan_vdp` tool.
+pub(crate) fn vdp_session_fetch() -> impl jsscan_vdp::live::Fetch {
+    struct SessionFetch;
+    impl jsscan_vdp::live::Fetch for SessionFetch {
+        fn get(&self, url: &str) -> Result<jsscan_vdp::live::FetchReply, String> {
+            let mut session = jsscan_crawl::Session::new();
+            let profile = jsscan_net::client::profile(jsscan_net::client::Stage::Evidence, 1);
+            let fetched = session
+                .fetch(url, &profile, jsscan_vdp::live::USER_AGENT)
+                .map_err(|error| error.to_string())?;
+            let content_type = fetched
+                .headers
+                .header("content-type")
+                .unwrap_or_default()
+                .to_string();
+            Ok(jsscan_vdp::live::FetchReply {
+                status: fetched.status,
+                content_type,
+                body: fetched.body,
+            })
+        }
+    }
+    SessionFetch
+}
+
 /// `NormalizeDomain`: lowercase, strip scheme, path, port and a trailing dot.
-fn normalize_domain(text: &str) -> String {
+pub(crate) fn normalize_domain(text: &str) -> String {
     let mut domain = text.trim().to_lowercase();
     if let Some(index) = domain.find("://") {
         domain = domain[index + 3..].to_string();
@@ -630,8 +702,9 @@ fn normalize_domain(text: &str) -> String {
 }
 
 /// Monotonic-enough ids: the clock in nanoseconds. Two creates in the same nanosecond
-/// would collide, which is why the counter is nudged on each call.
-fn next_id() -> u128 {
+/// would collide, which is why the counter is nudged on each call. The agent
+/// loop's scan start draws from the same sequencer so ids never collide.
+pub(crate) fn next_id() -> u128 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = std::time::SystemTime::now()
@@ -674,6 +747,14 @@ mod tests {
             json!([]),
             "Go writes the slice directly, not an envelope"
         );
+    }
+
+    #[test]
+    fn replay_without_a_store_answers_not_found_instead_of_panicking() {
+        let app = App::new(None);
+        let request = Request::new("POST", "/api/scans/scan-1/replay").with_body(b"{}".to_vec());
+        let response = app.handle(&request);
+        assert_eq!(response.status, 404);
     }
 
     #[test]
@@ -908,8 +989,12 @@ mod tests {
         ));
         let app = App::with_queue(store.clone(), std::sync::Arc::clone(&queue));
 
-        let request =
-            Request::new("POST", "/api/scans").with_body(br#"{"domain":"a.test"}"#.to_vec());
+        // An explicit tool list keeps this test off the network: a bare POST now
+        // defaults to the recommended enumerators (real binaries), which is the
+        // production behaviour — but this test's point is create → run → stored,
+        // with enumeration of nothing. An unknown tool name runs nothing.
+        let request = Request::new("POST", "/api/scans")
+            .with_body(br#"{"domain":"a.test","tools":["__absent_tool__"]}"#.to_vec());
         let response = app.handle(&request);
         assert_eq!(
             response.status,
@@ -1669,6 +1754,133 @@ mod tests {
     }
 
     #[test]
+    fn resume_marks_the_scan_queued_so_the_button_shows_work() {
+        // The single-worker queue can hold a resume behind another scan for a long
+        // time. Leaving the row `stopped` made Resume look like a dead button: the
+        // page kept saying stopped and nothing advanced. A queued resume must say so.
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let options: jsscan_core::model::Options =
+            serde_json::from_value(json!({ "domain": "example.com" })).expect("options");
+        store.create_scan("rq1", &options).expect("create");
+        store
+            .db()
+            .execute(
+                "UPDATE scans SET status='stopped', stopped_stage='crawling' WHERE id='rq1'",
+                [],
+            )
+            .expect("stop");
+        store
+            .db()
+            .execute(
+                "INSERT INTO scan_hosts (scan_id, host, status) VALUES ('rq1','example.com','alive')",
+                [],
+            )
+            .expect("host");
+
+        // Hold the single worker on another scan so rq1's resume is genuinely
+        // waiting its turn — the exact situation a dead-looking Resume came from.
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let blocked = std::sync::Mutex::new(blocked);
+        let queue = std::sync::Arc::new(jsscan_runner::Queue::start(
+            store.clone(),
+            std::sync::Arc::new(move |_url: &str, _headers: &[(String, String)]| {
+                if let Ok(blocked) = blocked.lock() {
+                    let _ = blocked.recv();
+                }
+                Err(std::io::Error::other("no network in test"))
+            }),
+        ));
+        let busy_options: jsscan_core::model::Options =
+            serde_json::from_value(json!({ "domain": "busy.example" })).expect("options");
+        store.create_scan("busy", &busy_options).expect("create busy");
+        assert!(queue.submit(jsscan_runner::Job {
+            scan_id: "busy".to_string(),
+            options: jsscan_runner::ScanOptions {
+                domain: "busy.example".to_string(),
+                ..Default::default()
+            },
+            seeds: vec!["https://busy.example/".to_string()],
+        }));
+        for _ in 0..200 {
+            if queue.is_running("busy") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(queue.is_running("busy"), "the blocking job must hold the worker");
+
+        let app = App::with_queue(store.clone(), std::sync::Arc::clone(&queue));
+        let resume = app.handle(&Request::new("POST", "/api/scans/rq1/resume"));
+        assert_eq!(resume.status, 202);
+        let status: String = store
+            .db()
+            .query_row("SELECT status FROM scans WHERE id='rq1'", [], |row| row.get(0))
+            .expect("status");
+        assert_eq!(
+            status, "queued",
+            "a resume waiting behind another scan must read as queued, not stopped"
+        );
+        drop(release);
+        drop(app);
+        drop(queue);
+    }
+
+    #[test]
+    fn subdomain_target_skips_enumeration_even_when_the_ui_sends_sources() {
+        // The dashboard sends every source/tool and printed "subdomain detected —
+        // discovery skipped", but the Rust create path only printed the hint. A
+        // subdomain target must clear the lists so the pipeline seeds the host.
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let queue = std::sync::Arc::new(jsscan_runner::Queue::start(
+            store.clone(),
+            std::sync::Arc::new(|_url: &str, _headers: &[(String, String)]| {
+                Err(std::io::Error::other("no network in test"))
+            }),
+        ));
+        let app = App::with_queue(store.clone(), std::sync::Arc::clone(&queue));
+        let body = json!({
+            "domain": "uat-app.example.co.in",
+            "sources": ["ct", "certspotter"],
+            "tools": ["subfinder-json"],
+        })
+        .to_string();
+        let created = app.handle(&Request::new("POST", "/api/scans").with_body(body.into_bytes()));
+        assert_eq!(created.status, 202, "{}", String::from_utf8_lossy(&created.body));
+        let jobs = queue.submitted();
+        let job = jobs.last().expect("scan queued");
+        assert!(
+            !job.options.enumerate,
+            "a subdomain target must not enumerate"
+        );
+        assert_eq!(job.seeds, vec!["https://uat-app.example.co.in/".to_string()]);
+    }
+
+    #[test]
+    fn apex_target_still_enumerates() {
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let queue = std::sync::Arc::new(jsscan_runner::Queue::start(
+            store.clone(),
+            std::sync::Arc::new(|_url: &str, _headers: &[(String, String)]| {
+                Err(std::io::Error::other("no network in test"))
+            }),
+        ));
+        let app = App::with_queue(store.clone(), std::sync::Arc::clone(&queue));
+        let body = json!({
+            "domain": "example.co.in",
+            "sources": ["ct"],
+        })
+        .to_string();
+        let created = app.handle(&Request::new("POST", "/api/scans").with_body(body.into_bytes()));
+        assert_eq!(created.status, 202);
+        let jobs = queue.submitted();
+        let job = jobs.last().expect("scan queued");
+        assert!(job.options.enumerate, "an apex target must still enumerate");
+    }
+
+    #[test]
     fn resume_from_crawl_skips_enum_and_live_probe() {
         // Go's Resume dispatches on the stopped stage: a crawl stop seeds from
         // the stored alive hosts and goes straight to the crawl. Re-enumerating
@@ -2074,6 +2286,43 @@ mod tests {
             "a source that errored still ran"
         );
         assert_eq!(reliability["ct"]["failed"], 1);
+    }
+
+    #[test]
+    fn the_tools_report_is_cached_until_refreshed() {
+        let dir = jsscan_core::testtemp::TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let options: jsscan_core::model::Options =
+            serde_json::from_value(json!({"domain": "a.test"})).expect("options");
+        store.create_scan("t1", &options).expect("create");
+        store
+            .db()
+            .execute(
+                "UPDATE scans SET enum_json=?1 WHERE id='t1'",
+                [r#"{"source_counts":{"certspotter":3}}"#],
+            )
+            .expect("enum json");
+        let app = App::new(Some(store.clone()));
+
+        let first = app.handle(&Request::new("GET", "/api/tools"));
+        assert_eq!(first.status, 200);
+
+        // A store change behind the cache is invisible on the next read...
+        store
+            .db()
+            .execute(
+                "UPDATE scans SET enum_json=?1 WHERE id='t1'",
+                [r#"{"source_counts":{"ct":9}}"#],
+            )
+            .expect("enum json");
+        let cached = app.handle(&Request::new("GET", "/api/tools"));
+        assert_eq!(cached.body, first.body, "the second read is the cached answer");
+
+        // ...until the caller asks for a refresh.
+        let refreshed = app.handle(&Request::new("GET", "/api/tools?refresh=1"));
+        assert_ne!(refreshed.body, first.body);
+        let body: Value = serde_json::from_slice(&refreshed.body).expect("json");
+        assert_eq!(body["reliability"]["ct"]["runs"], 1);
     }
 
     #[test]

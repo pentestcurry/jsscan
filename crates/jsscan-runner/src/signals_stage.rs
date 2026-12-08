@@ -76,6 +76,61 @@ pub fn store_signals(
     written
 }
 
+/// Persist the pacer's first-403-after-200 reports as `waf` findings.
+pub fn store_blocked_hosts(
+    store: &Store,
+    scan_id: &str,
+    blocked: &[jsscan_crawl::pacing::BlockedHost],
+) -> usize {
+    if blocked.is_empty() {
+        return 0;
+    }
+    let mut found: Vec<Finding> = blocked
+        .iter()
+        .map(|block| Finding {
+            kind: "waf".to_string(),
+            severity: "info".to_string(),
+            score: 0,
+            host: block.host.clone(),
+            url: block.url.clone(),
+            param: String::new(),
+            evidence: format!(
+                "HTTP 403 after {} request(s) that had answered 200",
+                block.after_requests
+            ),
+            detail: "A host that had been answering stopped: the shape of a WAF or \
+                     rate limit engaging rather than a dead host."
+                .to_string(),
+        })
+        .collect();
+    jsscan_signals::score(&mut found);
+
+    let writer = jsscan_store::BatchWriter::new(store.clone(), scan_id, 0, Duration::ZERO);
+    let mut written = 0;
+    for finding in found {
+        let row = match serde_json::from_value::<jsscan_core::model::FindingRow>(json!({
+            "kind": finding.kind,
+            "severity": finding.severity,
+            "score": finding.score,
+            "host": finding.host,
+            "url": finding.url,
+            "param": finding.param,
+            "evidence": finding.evidence,
+            "detail": finding.detail,
+        })) {
+            Ok(row) => row,
+            Err(_) => continue,
+        };
+        if writer.add_finding(row).is_ok() {
+            written += 1;
+        }
+    }
+    if writer.flush().is_err() {
+        return 0;
+    }
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,5 +183,21 @@ mod tests {
         let second = store_signals(&store, "s1", "https://a.test/two", &headers, b"", seen);
         assert!(first > 0, "the first page reports the host's headers");
         assert_eq!(second, 0, "the second page of the same host adds nothing");
+    }
+
+    #[test]
+    fn a_blocked_host_becomes_one_waf_finding() {
+        let dir = TestDir::new();
+        let store = store_with_scan(&dir);
+        let blocked = [jsscan_crawl::pacing::BlockedHost {
+            host: "a.test".to_string(),
+            url: "https://a.test/x".to_string(),
+            after_requests: 3,
+        }];
+        assert_eq!(store_blocked_hosts(&store, "s1", &blocked), 1);
+        let rows = jsscan_store::load_findings(&store, "s1").expect("read");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, "waf");
+        assert!(rows[0].evidence.contains("3 request(s)"), "{:?}", rows[0].evidence);
     }
 }

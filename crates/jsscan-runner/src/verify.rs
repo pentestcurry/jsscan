@@ -619,8 +619,12 @@ mod tests {
         verify_scan_secrets(&store, "s1", &mut transport, &mut GuardDialer).expect("verify");
 
         let request = &transport.requests()[0];
-        assert_eq!(request.method, "POST");
-        assert_eq!(request.url, "https://sts.amazonaws.com/");
+        // GET with the action as a query string: a read-only probe is a read.
+        assert_eq!(request.method, "GET");
+        assert_eq!(
+            request.url,
+            "https://sts.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15"
+        );
         assert!(
             request
                 .headers
@@ -629,7 +633,10 @@ mod tests {
                     && value.contains("Credential=AKIAIOSFODNN7EXAMPLE/")),
             "the pair must be signed with the access key id: {request:?}"
         );
-        assert!(String::from_utf8_lossy(&request.body).contains("GetCallerIdentity"));
+        assert!(
+            request.body.is_empty(),
+            "the GET probe carries no body: {request:?}"
+        );
         assert_eq!(row(&store, "aws_access_key_id").verified, Some(true));
 
         let _ = std::fs::remove_file(&path);

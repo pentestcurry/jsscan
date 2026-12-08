@@ -20,6 +20,9 @@ use serde::{Deserialize, Serialize};
 
 use jsscan_vdp::{derive_host_scope, has_operator_policy, is_operator_source, Record};
 
+pub mod gate;
+pub mod tools;
+
 /// The machine block the harness parses. Keep in lockstep with the extension's
 /// `parsePolicy`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,7 +34,9 @@ pub struct Policy {
     pub restrictions: Vec<String>,
     pub manual_only: bool,
     /// Lets the harness start scans itself. Still gated by an operator-armed window and the
-    /// loaded scope; default false, and the operator flips it by hand.
+    /// loaded scope; default false, and the operator flips it by hand. Absent in older
+    /// policies, which stay read-only — the same reading the TS gate used.
+    #[serde(default)]
     pub allow_scan_start: bool,
 }
 

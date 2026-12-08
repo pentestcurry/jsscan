@@ -13,6 +13,13 @@
 //! **Not here yet:** the raw base64-blob pass (`base64BlobPattern` /
 //! `decodeBase64Text` in `secrets.go`). The four decoders below are the
 //! bundler-shaped ones; the base64 pass is a separate scan of `atob()`-style config.
+//!
+//! **Array/hex/template decoders (2026-12-07):** the obfuscator shapes a
+//! regex over literals cannot see — a rotated string array indexed through a
+//! decoder function (`_0x4f2a = ['sk_live_', …]`, `d(1)+d(0)`), a hex string
+//! fed to `Buffer.from(x,'hex')`, and template-literal assembly
+//! (`` `sk_${'live'}…' ``). Each recovers the joined string; the engine then
+//! scans it with the same typed detectors, capped and labelled.
 
 use std::sync::OnceLock;
 
@@ -83,6 +90,110 @@ fn percent_re() -> &'static Regex {
     })
 }
 
+#[allow(clippy::expect_used)]
+fn array_literal_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    // `(var|const|let) NAME = [ ... ]` and bare `NAME = [ ... ]` — the
+    // obfuscator string table. The body is read out whole and its literals
+    // extracted by position, because indexed access needs the order.
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?:\b(?:var|const|let)\s+|[\[{;,]\s*)([A-Za-z_$][\w$]*)\s*=\s*\[([^\[\]\n]{3,2000})\]",
+        )
+        .expect("array literal regex")
+    })
+}
+
+#[allow(clippy::expect_used)]
+fn decoder_fn_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    // `function d(i){ return ARR[i]; }` — the one-hop decoder the obfuscator
+    // wraps the table in.
+    RE.get_or_init(|| {
+        Regex::new(
+            r"function\s+([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{\s*return\s+([A-Za-z_$][\w$]*)\s*\[",
+        )
+        .expect("decoder fn regex")
+    })
+}
+
+#[allow(clippy::expect_used)]
+fn inline_decoder_fn_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    // `function d(i){ return ['a','b'][i]; }` — the table lives inside the
+    // decoder body; the function name itself is the table key.
+    RE.get_or_init(|| {
+        Regex::new(
+            r"function\s+([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{\s*return\s*\[([^\[\]\n]{3,2000})\]",
+        )
+        .expect("inline decoder fn regex")
+    })
+}
+
+#[allow(clippy::expect_used)]
+fn index_chain_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    // `ARR[0]+ARR[1]+'…'` or `d(0)+d(1)` — an assembly of two or more pieces.
+    // Matched whole; pieces are resolved left to right.
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?:[A-Za-z_$][\w$]*(?:\[\d+\]|\([^)\n]{0,20}\))\s*(?:\+\s*(?:"[^"\n]*"|'[^'\n]*'|[A-Za-z_$][\w$]*(?:\[\d+\]|\([^)\n]{0,20}\)))\s*)+)"#,
+        )
+        .expect("index chain regex")
+    })
+}
+
+#[allow(clippy::expect_used)]
+fn piece_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"([A-Za-z_$][\w$]*)\[(\d+)\]\s*|([A-Za-z_$][\w$]*)\((\d+)\)\s*|"([^"\\\n]*)"|'([^'\\\n]*)'"#,
+        )
+        .expect("piece regex")
+    })
+}
+
+#[allow(clippy::expect_used)]
+fn hex_decode_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    // `Buffer.from('736b…','hex')` / `Buffer.from("736b…", "hex")`.
+    RE.get_or_init(|| {
+        Regex::new(r#"Buffer\.from\(\s*["']([0-9a-fA-F]{16,})["']\s*,\s*["']hex["']\s*\)"#)
+            .expect("hex decode regex")
+    })
+}
+
+#[allow(clippy::expect_used)]
+fn hex_var_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    // `const h = '736b…'` — a variable holding a long hex literal, resolved
+    // only when the chunk also feeds it to Buffer.from(..., 'hex').
+    RE.get_or_init(|| {
+        Regex::new(r#"(?:\b(?:var|const|let)\s+)?([A-Za-z_$][\w$]*)\s*=\s*["']([0-9a-fA-F]{32,})["']"#)
+            .expect("hex var regex")
+    })
+}
+
+#[allow(clippy::expect_used)]
+fn template_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    // `` `prefix${'part'}${expr}` `` with at least one ${...} interpolation.
+    RE.get_or_init(|| {
+        Regex::new(r"`[^`\n]*\$\{[^`\n]*`").expect("template literal regex")
+    })
+}
+
+#[allow(clippy::expect_used)]
+fn template_expr_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    // A `${...}` body that is a plain string literal or number — the only
+    // interpolations a static fold may resolve.
+    RE.get_or_init(|| {
+        Regex::new(r#"^\s*(?:\"([^\"\\\n]*)\"|'([^'\\\n]*)'|(\d+))\s*$"#).expect("template expr regex")
+    })
+}
+
 /// Recover the strings a chunk hides, up to `budget` of them.
 pub fn decode_chunk(chunk: &str, line: usize, budget: usize) -> Vec<DecodedBlob> {
     let mut out = Vec::new();
@@ -138,7 +249,192 @@ pub fn decode_chunk(chunk: &str, line: usize, budget: usize) -> Vec<DecodedBlob>
         }
     }
 
+    // An obfuscator string table indexed by position, directly or through a
+    // one-hop decoder function. Every resolvable assembly is recovered whole;
+    // a chain piece that does not resolve drops the chain (a partial join is
+    // a different string than the bundle build at runtime).
+    let tables = collect_string_tables(chunk);
+    if !tables.is_empty() {
+        for chain in index_chain_re().find_iter(chunk) {
+            if let Some(joined) = resolve_index_chain(chain.as_str(), &tables) {
+                push(&mut out, joined, "decoded: array", line, budget);
+            }
+        }
+    }
+
+    // A hex-encoded value fed to Buffer.from(x,'hex') — literal inline, or a
+    // variable assigned the hex literal earlier in the same chunk.
+    for caps in hex_decode_re().captures_iter(chunk) {
+        if let Some(hex) = caps.get(1) {
+            if let Some(decoded) = hex_decode(hex.as_str()) {
+                if is_mostly_printable_text(&decoded) {
+                    push(&mut out, decoded, "decoded: hex", line, budget);
+                }
+            }
+        }
+    }
+    for caps in hex_var_re().captures_iter(chunk) {
+        let (Some(var), Some(hex)) = (caps.get(1), caps.get(2)) else {
+            continue;
+        };
+        if chunk.contains(&format!("Buffer.from({}", var.as_str())) {
+            if let Some(decoded) = hex_decode(hex.as_str()) {
+                if is_mostly_printable_text(&decoded) {
+                    push(&mut out, decoded, "decoded: hex", line, budget);
+                }
+            }
+        }
+    }
+
+    // A template literal assembled from literal interpolations.
+    for literal in template_re().find_iter(chunk) {
+        if let Some(folded) = fold_template(literal.as_str()) {
+            push(&mut out, folded, "decoded: template", line, budget);
+        }
+    }
+
     out
+}
+
+/// The string tables in a chunk: name → ordered elements, plus decoder
+/// function names mapped onto the table they index into.
+fn collect_string_tables(chunk: &str) -> std::collections::HashMap<String, Vec<String>> {
+    let mut tables: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for caps in array_literal_re().captures_iter(chunk) {
+        let (Some(name), Some(body)) = (caps.get(1), caps.get(2)) else {
+            continue;
+        };
+        let elements: Vec<String> = string_lit_re()
+            .captures_iter(body.as_str())
+            .filter_map(|lit| {
+                lit.get(1)
+                    .or_else(|| lit.get(2))
+                    .map(|group| group.as_str().to_string())
+            })
+            .collect();
+        if elements.len() >= 2 {
+            tables.insert(name.as_str().to_string(), elements);
+        }
+    }
+    for caps in decoder_fn_re().captures_iter(chunk) {
+        let (Some(fn_name), Some(arr_name)) = (caps.get(1), caps.get(2)) else {
+            continue;
+        };
+        if let Some(elements) = tables.get(arr_name.as_str()).cloned() {
+            tables.insert(fn_name.as_str().to_string(), elements);
+        }
+    }
+    for caps in inline_decoder_fn_re().captures_iter(chunk) {
+        let (Some(fn_name), Some(body)) = (caps.get(1), caps.get(2)) else {
+            continue;
+        };
+        let elements: Vec<String> = string_lit_re()
+            .captures_iter(body.as_str())
+            .filter_map(|lit| {
+                lit.get(1)
+                    .or_else(|| lit.get(2))
+                    .map(|group| group.as_str().to_string())
+            })
+            .collect();
+        if elements.len() >= 2 {
+            tables.insert(fn_name.as_str().to_string(), elements);
+        }
+    }
+    tables
+}
+
+/// Join an index chain (`ARR[0]+ARR[1]`, `d(0)+d(1)`, `ARR[0]+'x'`) into the
+/// string it builds. Returns None when any piece cannot be resolved or the
+/// chain holds fewer than two pieces.
+fn resolve_index_chain(
+    chain: &str,
+    tables: &std::collections::HashMap<String, Vec<String>>,
+) -> Option<String> {
+    let mut joined = String::new();
+    let mut pieces = 0usize;
+    for caps in piece_re().captures_iter(chain) {
+        if let Some(name) = caps.get(1) {
+            let index: usize = caps.get(2)?.as_str().parse().ok()?;
+            joined.push_str(tables.get(name.as_str())?.get(index)?);
+            pieces += 1;
+        } else if let Some(name) = caps.get(3) {
+            let index: usize = caps.get(4)?.as_str().parse().ok()?;
+            joined.push_str(tables.get(name.as_str())?.get(index)?);
+            pieces += 1;
+        } else if let Some(lit) = caps.get(5).or_else(|| caps.get(6)) {
+            joined.push_str(lit.as_str());
+            pieces += 1;
+        }
+    }
+    if pieces >= 2 && !joined.is_empty() {
+        Some(joined)
+    } else {
+        None
+    }
+}
+
+/// Decode an even-length hex string, or None when it is not valid hex text.
+fn hex_decode(hex: &str) -> Option<String> {
+    if hex.len() % 2 != 0 || hex.is_empty() {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    let raw = hex.as_bytes();
+    let mut i = 0;
+    while i < raw.len() {
+        let hi = char::from(raw[i]).to_digit(16)?;
+        let lo = char::from(raw[i + 1]).to_digit(16)?;
+        bytes.push((hi * 16 + lo) as u8);
+        i += 2;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Does the decoded text read as text (the b64 pass's 80% printable rule)?
+fn is_mostly_printable_text(text: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let printable = text
+        .chars()
+        .filter(|ch| matches!(ch, '\t' | '\n' | '\r') || (' '..='\x7e').contains(ch))
+        .count();
+    printable * 100 / text.len() >= 80
+}
+
+/// Fold `` `a${'b'}${42}c` `` to `ab42c`. Returns None when any interpolation
+/// is not a plain literal (a variable interpolation is runtime data).
+fn fold_template(literal: &str) -> Option<String> {
+    let inner = literal.strip_prefix('`')?.strip_suffix('`')?;
+    let mut out = String::new();
+    let mut rest = inner;
+    loop {
+        match rest.find("${") {
+            None => {
+                out.push_str(rest);
+                break;
+            }
+            Some(start) => {
+                out.push_str(&rest[..start]);
+                let after = &rest[start + 2..];
+                let end = after.find('}')?;
+                let expr = &after[..end];
+                let caps = template_expr_re().captures(expr)?;
+                let piece = caps
+                    .get(1)
+                    .or_else(|| caps.get(2))
+                    .map(|g| g.as_str().to_string())
+                    .or_else(|| caps.get(3).map(|g| g.as_str().to_string()))?;
+                out.push_str(&piece);
+                rest = &after[end + 1..];
+            }
+        }
+    }
+    if out.len() > MAX_DECODED_LENGTH {
+        return None;
+    }
+    Some(out)
 }
 
 fn push(out: &mut Vec<DecodedBlob>, text: String, label: &'static str, line: usize, budget: usize) {
@@ -146,6 +442,66 @@ fn push(out: &mut Vec<DecodedBlob>, text: String, label: &'static str, line: usi
         return;
     }
     out.push(DecodedBlob { text, label, line });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn texts(chunk: &str) -> Vec<String> {
+        decode_chunk(chunk, 1, 50).into_iter().map(|b| b.text).collect()
+    }
+
+    #[test]
+    fn string_array_direct_index_joins() {
+        let got = texts("var _0xa=['sk_live_','51H7xK2m']; const k=_0xa[0]+_0xa[1];");
+        assert!(got.iter().any(|t| t == "sk_live_51H7xK2m"), "{got:?}");
+    }
+
+    #[test]
+    fn decoder_fn_rotation_resolves() {
+        let got = texts(
+            "function d(i){return ['live','sk_','51H7','xK2m'][i];} const k=d(1)+d(0)+'_'+d(2)+d(3);",
+        );
+        assert!(got.iter().any(|t| t == "sk_live_51H7xK2m"), "{got:?}");
+    }
+
+    #[test]
+    fn hex_buffer_decodes() {
+        let got = texts(
+            "const h='736b5f6c6976655f396638613762366335643465336632613162'; const k=Buffer.from(h,'hex').toString();",
+        );
+        assert!(
+            got.iter().any(|t| t == "sk_live_9f8a7b6c5d4e3f2a1b"),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn template_literal_folds() {
+        let got = texts("const k = `sk_${'live'}${'_9f8a'}${'7b6c5d'}`;");
+        assert!(got.iter().any(|t| t == "sk_live_9f8a7b6c5d"), "{got:?}");
+    }
+
+    #[test]
+    fn unresolvable_chain_is_dropped_not_guessed() {
+        // Index 9 does not exist in a 2-element table: the chain must not
+        // produce a partial join.
+        let got = texts("var _0xa=['sk_live_','51H7']; const k=_0xa[0]+_0xa[9];");
+        assert!(!got.iter().any(|t| t.contains("sk_live_51H7")), "{got:?}");
+    }
+
+    #[test]
+    fn decode_escapes_multibyte_before_u_escape_does_not_panic() {
+        let got = decode_escapes("�\\u0041");
+        assert_eq!(got, "�A");
+    }
+
+    #[test]
+    fn non_literal_template_is_not_folded() {
+        let got = texts("const k = `sk_live_${userId}`;");
+        assert!(!got.iter().any(|t| t.starts_with("sk_live_")), "{got:?}");
+    }
 }
 
 /// Turn `105,102,114` into `ifr`.
@@ -187,19 +543,23 @@ fn decode_escapes(value: &str) -> String {
         if bytes[index] == b'\\' && index + 1 < bytes.len() {
             match bytes[index + 1] {
                 b'x' if index + 3 < bytes.len() => {
-                    if let Ok(byte) = u8::from_str_radix(&value[index + 2..index + 4], 16) {
-                        out.push(byte);
-                        index += 4;
-                        continue;
+                    if let Some(hex) = std::str::from_utf8(&bytes[index + 2..index + 4]).ok() {
+                        if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                            out.push(byte);
+                            index += 4;
+                            continue;
+                        }
                     }
                 }
                 b'u' if index + 5 < bytes.len() => {
-                    if let Ok(code) = u32::from_str_radix(&value[index + 2..index + 6], 16) {
+                    if let Some(hex) = std::str::from_utf8(&bytes[index + 2..index + 6]).ok() {
+                        if let Ok(code) = u32::from_str_radix(hex, 16) {
                         if let Some(ch) = char::from_u32(code) {
                             let mut buffer = [0u8; 4];
                             out.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
                             index += 6;
                             continue;
+                        }
                         }
                     }
                 }
@@ -253,7 +613,7 @@ fn percent_decode(value: &str) -> Option<String> {
             if index + 2 >= bytes.len() {
                 return None;
             }
-            let hex = &value[index + 1..index + 3];
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok()?;
             let byte = u8::from_str_radix(hex, 16).ok()?;
             out.push(byte);
             index += 3;

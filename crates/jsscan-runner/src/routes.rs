@@ -47,11 +47,19 @@ pub fn store_routes(
         if !seen.insert((candidate.url.clone(), candidate.kind)) {
             continue;
         }
+        // A websocket/EventSource/socket.io URL is not a fetchable route: an HTTP
+        // GET cannot confirm it. Keep the row (the endpoint is real intelligence)
+        // but mark its provenance, and the route verifier skips that source.
+        let source = if candidate.candidate_type == "ws" {
+            "ws-discovery"
+        } else {
+            "js"
+        };
         let row = match serde_json::from_value::<jsscan_core::model::UrlRow>(json!({
             "host": candidate.host,
             "url": candidate.url,
             "kind": candidate.kind,
-            "source": "js",
+            "source": source,
             "discovered_from": candidate.source,
             "method": candidate.method,
             "candidate_type": candidate.candidate_type,
@@ -100,6 +108,29 @@ mod tests {
         assert!(row.unverified);
         assert_eq!(row.source, "js");
         assert_eq!(row.discovered_from, "https://a.test/app.js");
+    }
+
+    #[test]
+    fn a_websocket_call_is_ws_discovery_and_stays_unverified() {
+        let dir = TestDir::new();
+        let store = store_with_scan(&dir);
+        let body = r#"new WebSocket("wss://a.test/socket");"#;
+        let written = store_routes(
+            &store,
+            "s1",
+            "https://a.test/app.js",
+            body,
+            &["a.test".to_string()],
+        );
+        assert_eq!(written, 1);
+        let rows = jsscan_store::read_urls::load_urls(&store, "s1").expect("read");
+        let row = rows
+            .iter()
+            .find(|row| row.url == "wss://a.test/socket")
+            .expect("ws row");
+        assert_eq!(row.source, "ws-discovery");
+        assert_eq!(row.kind, "route");
+        assert!(row.unverified, "an HTTP GET cannot confirm a websocket");
     }
 
     #[test]

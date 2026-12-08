@@ -96,7 +96,7 @@ impl App {
             Ok(rows) => rows,
             Err(error) => return internal(error),
         };
-        let host_excluded = match jsscan_store::load_exclusions(store, id) {
+        let mut host_excluded = match jsscan_store::load_exclusions(store, id) {
             Ok(rows) => rows,
             Err(error) => return internal(error),
         };
@@ -104,6 +104,24 @@ impl App {
             Ok(rows) => rows,
             Err(error) => return internal(error),
         };
+        // Same read-time derivation the shell applies, so the URI view and
+        // the Hosts tab can never disagree about scope.
+        {
+            let domain = jsscan_store::scan_domain(store, id)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let record = store
+                .get_vdp_record(&domain)
+                .ok()
+                .flatten()
+                .and_then(|stored| serde_json::from_slice(&stored.record_json).ok());
+            for host in jsscan_store::derived_exclusions(&domain, &hosts, record.as_ref()) {
+                if !host_excluded.contains(&host) {
+                    host_excluded.push(host);
+                }
+            }
+        }
 
         let args = UrlPageArgs {
             scan_id: id,
@@ -218,33 +236,91 @@ impl App {
     }
 
     /// `GET /api/scans/{id}/secrets` — rows verbatim, `total` the whole row count.
-    pub(super) fn secrets(&self, id: &str) -> Response {
+    ///
+    /// Paged by default (`limit`/`offset`, max 500) so a cold-cache read never
+    /// ships thousands of rows in one body; `?all=1` returns the whole set for
+    /// the Secrets tab. The envelope always carries `total`/`offset`/`limit`.
+    pub(super) fn secrets(&self, request: &Request, id: &str) -> Response {
         let Some(store) = &self.store else {
             return scan_not_found();
         };
         if !exists(store, id) {
             return scan_not_found();
         }
+        let mut limit = query_i64(request, "limit", 500);
+        if limit < 1 {
+            limit = 500;
+        }
+        if limit > 500 {
+            limit = 500;
+        }
+        let offset = query_i64(request, "offset", 0).max(0);
         match jsscan_store::load_secrets(store, id) {
             Ok(rows) => {
-                let total = rows.len();
-                Response::json(200, json!({ "secrets": rows, "total": total }))
+                let total = rows.len() as i64;
+                let (offset, page): (i64, Vec<_>) =
+                    if query_text(request, "all").as_deref() == Some("1") {
+                        (0, rows)
+                    } else {
+                        (
+                            offset,
+                            rows.into_iter()
+                                .skip(offset as usize)
+                                .take(limit as usize)
+                                .collect(),
+                        )
+                    };
+                let limit = if offset == 0 && page.len() as i64 == total {
+                    total
+                } else {
+                    limit
+                };
+                Response::json(
+                    200,
+                    json!({ "secrets": page, "total": total, "offset": offset, "limit": limit }),
+                )
             }
             Err(error) => internal(error),
         }
     }
 
     /// `GET /api/scans/{id}/hosts` — the rows the shell no longer carries.
-    pub(super) fn hosts(&self, id: &str) -> Response {
+    /// Paged like `/secrets` (`?all=1` for the full set).
+    pub(super) fn hosts(&self, request: &Request, id: &str) -> Response {
         let Some(store) = &self.store else {
             return scan_not_found();
         };
         if !exists(store, id) {
             return scan_not_found();
         }
+        let mut limit = query_i64(request, "limit", 500);
+        if limit < 1 {
+            limit = 500;
+        }
+        if limit > 500 {
+            limit = 500;
+        }
+        let offset = query_i64(request, "offset", 0).max(0);
         match jsscan_store::load_hosts(store, id) {
             Ok(rows) => {
-                let total = rows.len();
+                let total = rows.len() as i64;
+                let (offset, rows): (i64, Vec<_>) =
+                    if query_text(request, "all").as_deref() == Some("1") {
+                        (0, rows)
+                    } else {
+                        (
+                            offset,
+                            rows.into_iter()
+                                .skip(offset as usize)
+                                .take(limit as usize)
+                                .collect(),
+                        )
+                    };
+                let limit = if offset == 0 && rows.len() as i64 == total {
+                    total
+                } else {
+                    limit
+                };
                 let rows: Vec<Value> = rows
                     .into_iter()
                     .map(|host| {
@@ -255,7 +331,10 @@ impl App {
                         value
                     })
                     .collect();
-                Response::json(200, json!({ "hosts": rows, "total": total }))
+                Response::json(
+                    200,
+                    json!({ "hosts": rows, "total": total, "offset": offset, "limit": limit }),
+                )
             }
             Err(error) => internal(error),
         }
@@ -735,6 +814,28 @@ impl App {
             let h = name.to_ascii_lowercase();
             h == domain_lc || h.ends_with(&domain_suffix)
         };
+        // Tell the operator (and every polling page) that work is queued. The
+        // single-worker queue may sit behind another scan for a long time, so a
+        // resume that left the row `stopped` looked like a dead button: the page
+        // kept saying stopped, the button never changed, and the run appeared to
+        // do nothing when it was in fact waiting its turn. `queued` is the honest
+        // state — the queue worker flips it to the stage it is actually running.
+        if status == "resuming" || status == "rescanning" {
+            if let Err(error) = store.set_status(id, jsscan_core::model::Status::Queued, "") {
+                eprintln!("scan status not stored: {error}");
+            }
+            let _ = store.set_progress(
+                id,
+                &jsscan_core::model::Event {
+                    stage: "queued".into(),
+                    pct: 2,
+                    message: "queued — waiting for the worker".into(),
+                    done: false,
+                    error: String::new(),
+                },
+            );
+        }
+
         let mut seeds: Vec<String> = if resume_from_probing {
             // Pending = host rows the probe never reached. A cancelled pass
             // saves nothing, so an empty row set means every enumerated name
@@ -796,6 +897,9 @@ impl App {
                     && (!scan.options.sources.is_empty()
                         || !scan.options.tools.is_empty()
                         || std::env::var("JSSCAN_ENUM").is_ok()),
+                // A resumed enum-only scan stays enum-only; a crawl resume
+                // already probed, so the flag is inert there.
+                live: scan.options.live,
                 auth_headers: Vec::new(),
                 second_headers: Vec::new(),
                 // A resume of an opted-in scan keeps asking the archive.
@@ -813,7 +917,9 @@ impl App {
                     jsscan_core::model::DEFAULT_STALL_PAGES
                 },
                 skip_live: resume_from_crawl || status == "crawling",
+                collect_evidence: scan.options.collect_evidence,
                 probe_resume: resume_from_probing,
+                unlimited: scan.options.unlimited,
             },
             seeds,
         };
@@ -1162,6 +1268,30 @@ impl App {
         options.domain = domain.clone();
         // Go pins the jsdetect pack at create time; the export JSON carries it.
         options.knowledge_version = crate::knowledge::load().knowledge_version.clone();
+        // A subdomain target is a single host, not an estate. Enumerating
+        // `<label>.<apex>` spends the eight tools to rediscover the host the operator
+        // already named, and reaches into a parent zone they did not ask about. The
+        // UI promises this ("Subdomain detected — discovery will be skipped") and the
+        // Go runner did it; the Rust port only printed the hint, so a dashboard start
+        // of `uat-app.example.in` still enumerated. Clear the lists so the pipeline's
+        // own `enumerate` flag (derived from them) goes false and the seed is probed
+        // and crawled directly.
+        if looks_like_subdomain(&domain) {
+            options.sources.clear();
+            options.tools.clear();
+        } else if options.sources.is_empty() && options.tools.is_empty() {
+            // An API scan that omits sources/tools used to silently skip enumeration
+            // while every dashboard start sent the full set. Default an empty list to
+            // the recommended set so API and GUI starts behave the same.
+            options.sources = jsscan_enum::tools::RECOMMENDED_PASSIVE_SOURCES
+                .iter()
+                .map(|name| name.to_string())
+                .collect();
+            options.tools = jsscan_enum::tools::RECOMMENDED_TOOLS
+                .iter()
+                .map(|name| name.to_string())
+                .collect();
+        }
 
         match store.create_scan(&id, &options) {
             Ok(_) => {
@@ -1177,6 +1307,8 @@ impl App {
                             enumerate: !options.sources.is_empty()
                                 || !options.tools.is_empty()
                                 || std::env::var("JSSCAN_ENUM").is_ok(),
+                            // The wire flag, honoured: false is an enum-only scan.
+                            live: options.live,
                             auth_headers: Vec::new(),
                             second_headers: Vec::new(),
                             archived_bundles: options.archived_bundles,
@@ -1189,7 +1321,9 @@ impl App {
                                 jsscan_core::model::DEFAULT_STALL_PAGES
                             },
                             skip_live: false,
+                            collect_evidence: options.collect_evidence,
                             probe_resume: false,
+                            unlimited: options.unlimited,
                             max_requests: std::env::var("JSSCAN_MAX_REQUESTS")
                                 .ok()
                                 .and_then(|value| value.parse().ok())
@@ -1215,4 +1349,28 @@ impl App {
             Err(error) => internal(error),
         }
     }
+}
+
+/// Multi-label public suffixes where three labels are still a registrable apex
+/// (`foo.co.in` is an apex, not a subdomain of `co.in`). Mirrors the dashboard's
+/// `MULTI_LABEL_SUFFIXES` so the API and the UI agree on what "subdomain" means.
+const MULTI_LABEL_SUFFIXES: &[&str] = &[
+    "co.uk", "gov.uk", "ac.uk", "org.uk", "me.uk", "co.in", "co.jp", "com.au", "net.au",
+    "org.au", "co.nz", "co.za", "com.br", "com.mx", "com.ar", "com.tr", "co.kr", "or.kr",
+    "co.id", "com.sg", "com.hk", "co.th", "com.ph", "com.my",
+];
+
+/// Whether a target names a specific host under an apex instead of the apex itself.
+/// A subdomain target is seeded, probed and crawled directly — no enumeration.
+fn looks_like_subdomain(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    let labels: Vec<&str> = lower.split('.').collect();
+    if labels.len() <= 2 {
+        return false;
+    }
+    let suffix = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    if MULTI_LABEL_SUFFIXES.contains(&suffix.as_str()) {
+        return labels.len() > 3;
+    }
+    true
 }

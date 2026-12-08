@@ -34,8 +34,9 @@ pub enum Lookup {
     Unknown,
 }
 
-/// What a resolver must provide.
-pub trait Resolver {
+/// What a resolver must provide. `Sync` because the resolve and fabrication
+/// passes run lookups concurrently on shared references.
+pub trait Resolver: Sync {
     fn lookup_host(&self, name: &str) -> Lookup;
 }
 
@@ -45,6 +46,8 @@ pub struct ResolveOptions {
     pub max_lookups: usize,
     /// Kept for the resolver's own timeout; this module does not enforce it.
     pub lookup_timeout: Duration,
+    /// Lookups in flight at once (Go resolves 8-concurrent).
+    pub concurrency: usize,
 }
 
 impl Default for ResolveOptions {
@@ -52,9 +55,13 @@ impl Default for ResolveOptions {
         Self {
             max_lookups: 5000,
             lookup_timeout: Duration::from_secs(3),
+            concurrency: DEFAULT_CONCURRENCY,
         }
     }
 }
+
+/// Lookups in flight at once for the resolve and fabrication passes.
+pub const DEFAULT_CONCURRENCY: usize = 8;
 
 /// What the pass found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -91,27 +98,47 @@ pub fn resolve_names(
     report.looked_up = limit;
 
     // One flag per looked-up name: whether it resolved. Attribution below needs the
-    // per-name answer, not just the totals.
+    // per-name answer, not just the totals. Lookups run concurrently in fixed
+    // chunks (Go: 8): DNS latency dominates this pass, and a 5k-name estate spent
+    // a minute serially in timeouts alone. Chunking keeps result order identical
+    // to the serial pass, so every count and attribution is unchanged.
+    let concurrency = options.concurrency.max(1);
     let mut resolved: Vec<bool> = Vec::with_capacity(limit);
+    let mut counts = [0usize; 3]; // resolved, unresolved, unverified
 
-    for name in names.iter().take(limit) {
-        let found = match resolver.lookup_host(&name.name) {
-            // An empty answer is not a host, whatever the resolver claims.
-            Lookup::Found(addresses) if !addresses.is_empty() => {
-                report.resolved += 1;
-                true
+    for batch in names.iter().take(limit).collect::<Vec<_>>().chunks(concurrency) {
+        let mut lookups: Vec<Lookup> = Vec::with_capacity(batch.len());
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(batch.len());
+            for name in batch {
+                handles.push(scope.spawn(move || resolver.lookup_host(&name.name)));
             }
-            Lookup::Found(_) | Lookup::Absent => {
-                report.unresolved += 1;
-                false
+            for handle in handles {
+                lookups.push(handle.join().unwrap_or(Lookup::Unknown));
             }
-            Lookup::Unknown => {
-                report.unverified += 1;
-                false
-            }
-        };
-        resolved.push(found);
+        });
+        for lookup in lookups {
+            let found = match lookup {
+                // An empty answer is not a host, whatever the resolver claims.
+                Lookup::Found(addresses) if !addresses.is_empty() => {
+                    counts[0] += 1;
+                    true
+                }
+                Lookup::Found(_) | Lookup::Absent => {
+                    counts[1] += 1;
+                    false
+                }
+                Lookup::Unknown => {
+                    counts[2] += 1;
+                    false
+                }
+            };
+            resolved.push(found);
+        }
     }
+    report.resolved = counts[0];
+    report.unresolved = counts[1];
+    report.unverified += counts[2];
 
     // Names past the budget were never asked about: unverified, not absent.
     report.unverified += names.len() - limit;

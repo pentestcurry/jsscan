@@ -86,7 +86,12 @@ fn default_true() -> bool {
 /// Crawl stall gate default: 0 in stored options means "never stall", which
 /// lets a crawl loop silently for hours. The pipeline substitutes this when the
 /// stored value is 0; an explicit stored value is always honoured.
-pub const DEFAULT_STALL_PAGES: u32 = 10;
+///
+/// 50, measured on upstox.com (2026-12-06): at 10 the crawl stopped after
+/// reaching only 42 of 118 alive hosts — SPA estates interleave barren pages
+/// between productive ones, so a tight gate truncates real coverage. 10 was
+/// sized for single-host sites.
+pub const DEFAULT_STALL_PAGES: u32 = 50;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Options {
@@ -114,7 +119,6 @@ pub struct Options {
     pub tools: Vec<String>,
     /// The dashboard's live checkbox is checked by default. An omitted key means
     /// "probe", not "enumerate only"; an explicit false stays an enum-only scan.
-    /// (The Rust pipeline does not branch on this yet — recorded divergence.)
     #[serde(default = "default_true")]
     pub live: bool,
     /// The jsdetect pack this scan was created against. Go pins it at create
@@ -151,6 +155,10 @@ pub struct Options {
     pub auth_diff: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub verify_secrets: bool,
+    /// Collect independent evidence (OpenAPI + targeted Wayback) after the
+    /// crawl so the Evidence tab is populated without a manual click.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub collect_evidence: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub probe_websockets: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -278,6 +286,14 @@ pub struct SecretRow {
     /// detectors keep 0 and stored values are never touched.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub domain_count: u32,
+    /// Opt-in LLM judge verdict (`credential` / `publishable` / `noise`),
+    /// written by the judge pass only. Empty = never judged. A proposal,
+    /// never a confirmation: `verified` stays the only confirmed-live signal.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub judge_verdict: String,
+    /// The judge's one-line reason (and confidence), for audit on the row.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub judge_reason: String,
 }
 
 /// Serialize a float the way Go's `encoding/json` does: a whole value carries no

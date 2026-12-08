@@ -6,10 +6,10 @@
 //! refuse to emit a name that is not a valid hostname — a synthesised candidate that
 //! cannot exist wastes a lookup and looks like a finding to whoever reads the log.
 //!
-//! **Not ported here:** `DNSBruteforceSource.Collect`. It needs the resolver client
-//! (`internal/dns`), which the Rust tree does not have yet — `jsscan-net` carries the wire
-//! codec, not a `Resolver` trait. The source lands with the enum wave, where the DNS
-//! client does, rather than shipping a collector that cannot resolve anything.
+//! **The collector** (`collect` below) is Go's `DNSBruteforceSource.Collect`
+//! with the resolver as an injected closure, so this crate stays free of a
+//! net stack of its own: the caller supplies lookups (the runner supplies the
+//! guarded resolver), and only names that actually resolve are returned.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -267,6 +267,122 @@ pub fn is_valid_hostname(host: &str) -> bool {
     label_len != 0 && label_len <= 63
 }
 
+/// Bounds on the bruteforce pass, mirroring Go's registry values.
+#[derive(Debug, Clone)]
+pub struct CollectOptions {
+    /// Generate permutations of each wordlist entry instead of wordlist combinations.
+    pub permutations: bool,
+    /// Hard cap on candidates checked (Go shuffles then truncates past this).
+    pub max_names: usize,
+    /// Shuffle seed for the cap. `0` derives one from the clock and process id;
+    /// a non-zero value makes a run reproducible.
+    pub seed: u64,
+    /// Concurrent lookups in flight.
+    pub concurrency: usize,
+    /// Minimum spacing between lookup launches.
+    pub pace: std::time::Duration,
+}
+
+impl Default for CollectOptions {
+    fn default() -> Self {
+        Self {
+            permutations: false,
+            max_names: 50_000,
+            seed: 0,
+            concurrency: 200,
+            pace: std::time::Duration::from_millis(5),
+        }
+    }
+}
+
+/// Generate, shuffle-cap and resolve candidates under `domain`, returning only
+/// the names that resolve — Go's `Collect` semantics.
+///
+/// `resolve` reports whether a name answers (any address). `stop` aborts the
+/// pass cooperatively (a cancelled scan must not keep hammering DNS).
+pub fn collect(
+    domain: &str,
+    wordlist: &[String],
+    options: &CollectOptions,
+    stop: &std::sync::atomic::AtomicBool,
+    resolve: &(dyn Fn(&str) -> bool + Send + Sync),
+) -> Vec<String> {
+    let domain = domain.trim().to_ascii_lowercase();
+    if domain.is_empty() {
+        return Vec::new();
+    }
+    let mut candidates: Vec<String> = if options.permutations {
+        let permutator = Permutator::new();
+        let mut out = Vec::new();
+        for word in wordlist {
+            out.extend(permutator.generate(&format!("{word}.{domain}")));
+        }
+        out
+    } else {
+        WordlistPermutator::new(wordlist).combine(&domain, options.max_names)
+    };
+
+    if candidates.len() > options.max_names {
+        // Go shuffles then truncates, so the cap samples the whole space
+        // instead of silently favouring the wordlist head. A cheap xorshift
+        // shuffle keeps this crate dependency-free. The seed must not be a
+        // constant: a fixed seed samples the same head on every run.
+        let mut state: u64 = if options.seed == 0 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos() as u64)
+                .unwrap_or(0);
+            (nanos ^ ((std::process::id() as u64) << 32)) | 1
+        } else {
+            options.seed
+        };
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for i in (1..candidates.len()).rev() {
+            let j = (next() % (i as u64 + 1)) as usize;
+            candidates.swap(i, j);
+        }
+        candidates.truncate(options.max_names);
+    }
+
+    let concurrency = options.concurrency.max(1);
+    let chunk = candidates.chunks(concurrency.max(1));
+    let mut alive: Vec<String> = Vec::new();
+    for batch in chunk {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let mut batch_alive: Vec<String> = Vec::new();
+        let pace = options.pace;
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(batch.len());
+            for name in batch {
+                if pace > std::time::Duration::ZERO {
+                    std::thread::sleep(pace);
+                }
+                handles.push(scope.spawn(move || {
+                    if resolve(name) {
+                        Some(name.clone())
+                    } else {
+                        None
+                    }
+                }));
+            }
+            for handle in handles {
+                if let Ok(Some(name)) = handle.join() {
+                    batch_alive.push(name);
+                }
+            }
+        });
+        alive.extend(batch_alive);
+    }
+    alive
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,5 +449,58 @@ mod tests {
         for expected in ["www", "mail", "ftp", "api", "dev", "staging", "test"] {
             assert!(words.iter().any(|word| word == expected), "{expected}");
         }
+    }
+
+    #[test]
+    fn collect_keeps_only_resolving_names() {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let words = ["www", "api", "nope"].map(str::to_string).to_vec();
+        let alive = collect(
+            "example.com",
+            &words,
+            &CollectOptions {
+                pace: std::time::Duration::ZERO,
+                concurrency: 4,
+                ..Default::default()
+            },
+            &stop,
+            &|name| name.starts_with("www.") || name.starts_with("api."),
+        );
+        assert!(alive.contains(&"www.example.com".to_string()), "{alive:?}");
+        assert!(alive.contains(&"api.example.com".to_string()), "{alive:?}");
+        assert!(
+            !alive.iter().any(|name| name.starts_with("nope")),
+            "non-resolving names never survive: {alive:?}"
+        );
+    }
+
+    #[test]
+    fn a_seeded_cap_is_reproducible() {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let words = ["a".to_string(), "b".to_string()];
+        let options = CollectOptions {
+            permutations: true,
+            max_names: 5,
+            seed: 7,
+            concurrency: 1,
+            pace: std::time::Duration::ZERO,
+        };
+        let first = collect("example.com", &words, &options, &stop, &|_| true);
+        let second = collect("example.com", &words, &options, &stop, &|_| true);
+        assert_eq!(first.len(), 5);
+        assert_eq!(first, second, "the same seed samples the same names");
+    }
+
+    #[test]
+    fn collect_honours_the_stop_flag() {
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        let alive = collect(
+            "example.com",
+            &default_wordlist(),
+            &CollectOptions::default(),
+            &stop,
+            &|_| true,
+        );
+        assert!(alive.is_empty(), "a stopped pass returns nothing");
     }
 }

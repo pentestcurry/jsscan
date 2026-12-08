@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand};
 use jsscan_policy::{Finding, Meta, Peer};
 use jsscan_store::Store;
 
-const DEFAULT_BENCH: &str = "internal/secrets/testdata/bench_self.csv";
+const DEFAULT_BENCH: &str = "crates/jsscan-secrets/testdata/bench_self.csv";
 
 #[derive(Parser)]
 #[command(
@@ -331,4 +331,67 @@ struct TypeStat {
     unchecked: usize,
     demoted: usize,
     unclassified: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_store_defaults_and_status_needs_no_flags() {
+        let cli = Cli::try_parse_from(["jsscan-triage", "status"]).expect("parse");
+        assert_eq!(cli.db.to_string_lossy(), "data/scans.db");
+        assert!(matches!(cli.command, Command::Status));
+    }
+
+    #[test]
+    fn dossier_requires_a_scan_and_defaults_its_sample_count() {
+        assert!(Cli::try_parse_from(["jsscan-triage", "dossier"]).is_err());
+        let cli = Cli::try_parse_from([
+            "jsscan-triage",
+            "--db",
+            "/tmp/copy.db",
+            "dossier",
+            "--scan",
+            "s1",
+            "--type",
+            "jwt",
+        ])
+        .expect("parse");
+        assert_eq!(cli.db.to_string_lossy(), "/tmp/copy.db");
+        match cli.command {
+            Command::Dossier {
+                scan,
+                type_name,
+                samples,
+            } => {
+                assert_eq!(scan, "s1");
+                assert_eq!(type_name.as_deref(), Some("jwt"));
+                assert_eq!(samples, 5);
+            }
+            _ => panic!("expected dossier"),
+        }
+    }
+
+    #[test]
+    fn record_defaults_its_context_and_bench() {
+        let cli = Cli::try_parse_from([
+            "jsscan-triage",
+            "record",
+            "--label",
+            "true",
+            "--category",
+            "jwt",
+            "--value",
+            "abc",
+        ])
+        .expect("parse");
+        match cli.command {
+            Command::Record { context, bench, .. } => {
+                assert_eq!(context, "plain");
+                assert_eq!(bench.to_string_lossy(), DEFAULT_BENCH);
+            }
+            _ => panic!("expected record"),
+        }
+    }
 }

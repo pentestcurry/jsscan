@@ -364,13 +364,24 @@ fn test_base64_binary_is_not_scanned_as_text() {
 
 #[test]
 fn test_base64_is_not_decoded_recursively() {
-    let inner = b64(&format!(r#"{{"apiKey":"{CORPUS_KEY}"}}"#));
-    let outer = b64(&inner);
-    let body = format!(r#"var cfg="{outer}";"#);
-    for hit in scan(&body) {
+    // Contract changed 2026-12-07: the unwrap now goes two levels (budget-
+    // shared, depth-capped by construction in `extract`); a third level
+    // stays out. The key inside a doubly-encoded blob is therefore found;
+    // the same key inside a triply-encoded blob is not.
+    let once = b64(&format!(r#"{{"apiKey":"{CORPUS_KEY}"}}"#));
+    let twice = b64(&once);
+    let body2 = format!(r#"var cfg="{twice}";"#);
+    assert!(
+        scan(&body2).iter().any(|hit| hit.value == CORPUS_KEY),
+        "key recovered from a doubly-encoded blob (new depth-2 contract)"
+    );
+
+    let thrice = b64(&twice);
+    let body3 = format!(r#"var cfg="{thrice}";"#);
+    for hit in scan(&body3) {
         assert_ne!(
             hit.value, CORPUS_KEY,
-            "key recovered from a doubly-encoded blob"
+            "key recovered from a triply-encoded blob (depth cap)"
         );
     }
 }
@@ -505,6 +516,14 @@ fn test_password_pattern_still_reports_credentials() {
         has_value(&found, "Hx8m3Rt9Yp2Ld6Nv4Hx8Bs1q"),
         "password credential not reported: {found:?}"
     );
+    // Parens are legal password characters — only call-shaped fragments
+    // like ").concat(" are source text, not secrets (Go's precision test
+    // pins the same positive).
+    let found = scan(r#"password: "p@ss(word)123!""#);
+    assert!(
+        has_value(&found, "p@ss(word)123!"),
+        "paren password not reported: {found:?}"
+    );
 }
 
 #[test]
@@ -615,6 +634,30 @@ fn test_is_public_by_design() {
         (
             "sendgrid_api_key",
             "SG.oV3nRqKzXbLmPw9yJs8k.4dT9fG2hZ7cVbXmNqWs8",
+            false,
+        ),
+        (
+            "twilio_account_sid",
+            "AC0123456789abcdef0123456789abcdef",
+            true,
+        ),
+        (
+            "high_entropy_string",
+            "AC0123456789abcdef0123456789abcdef",
+            true,
+        ),
+        ("high_entropy_string", "ACnothex", false),
+        ("high_entropy_string", "NRBR-0123456789abcdef012", true),
+        ("high_entropy_string", "G-ABCDEF1234", true),
+        ("high_entropy_string", "G-abc", false),
+        (
+            "high_entropy_string",
+            "123-abc.apps.googleusercontent.com",
+            true,
+        ),
+        (
+            "high_entropy_string",
+            "evil.apps.googleusercontent.com",
             false,
         ),
     ];
@@ -2637,7 +2680,10 @@ mod verify_ctx_port {
             }
         });
         let mut ctx = Context::new();
-        ctx.insert("okta_domain".to_string(), "https://okta.test".to_string());
+        ctx.insert(
+            "okta_domain".to_string(),
+            "https://acme.okta.com".to_string(),
+        );
         let shared = ctx.clone();
         let cands = vec![
             Candidate {
@@ -2700,9 +2746,11 @@ mod verify_fixtures_port {
         let mut context = Context::new();
         for key in check.require_context {
             let value = match *key {
-                // Firebase validates the project id shape; the rest take any host.
+                // Firebase validates the project id shape; the rest take a host.
                 "firebase_project" => "abc",
-                "okta_domain" | "grafana_host" | "posthog_host" => "https://x",
+                "okta_domain" => "https://acme.okta.com",
+                "grafana_host" => "https://grafana.example.com",
+                "posthog_host" => "https://us.posthog.com",
                 _ => "x",
             };
             context.insert(key.to_string(), value.to_string());
@@ -2778,6 +2826,46 @@ mod verify_fixtures_port {
         }
     }
 
+    #[test]
+    fn a_context_host_outside_the_provider_is_not_probed() {
+        let rows = rows_by_type();
+        for (ty, key, bad, good) in [
+            (
+                "okta_api_token",
+                "okta_domain",
+                "https://okta.test",
+                "https://acme.okta.com",
+            ),
+            (
+                "grafana_service_account_token",
+                "grafana_host",
+                "https://grafana.com",
+                "https://grafana.example.com",
+            ),
+            (
+                "posthog_api_key",
+                "posthog_host",
+                "https://posthog.com",
+                "https://us.posthog.com",
+            ),
+        ] {
+            let chk = rows[ty];
+            let mut context = Context::new();
+            context.insert(key.to_string(), bad.to_string());
+            let mut fake = vfake(|_: &ProbeRequest| body(401, "{}"));
+            let _ = run_check(chk, "key", &context, &mut fake);
+            assert!(
+                fake.requests.is_empty(),
+                "{ty} dialled the crafted host {bad}"
+            );
+
+            context.insert(key.to_string(), good.to_string());
+            let mut fake = vfake(|_: &ProbeRequest| body(401, "{}"));
+            let _ = run_check(chk, "key", &context, &mut fake);
+            assert_eq!(fake.requests.len(), 1, "{ty} did not probe {good}");
+        }
+    }
+
     // TestFailureFixturesDriveTheRunner
     #[test]
     fn test_failure_fixtures_drive_the_runner() {
@@ -2806,7 +2894,10 @@ mod verify_fixtures_port {
         // An unpinned row never claims rejected.
         let chk = rows["posthog_api_key"];
         let mut context = Context::new();
-        context.insert("posthog_host".to_string(), "https://x".to_string());
+        context.insert(
+            "posthog_host".to_string(),
+            "https://us.posthog.com".to_string(),
+        );
         let mut fake = vfake(|_: &ProbeRequest| body(401, "{}"));
         let (ok, detail) = run_check(chk, "key", &context, &mut fake);
         assert!(
@@ -4485,7 +4576,7 @@ mod verify_providers3_port {
         let mut context = Context::new();
         context.insert(
             "posthog_host".to_string(),
-            "https://posthog.test".to_string(),
+            "https://us.posthog.com".to_string(),
         );
         let shared = context.clone();
         let cands = vec![

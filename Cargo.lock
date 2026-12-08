@@ -908,10 +908,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "jsscan-core",
+ "jsscan-store",
  "jsscan-vdp",
  "regex",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -1013,7 +1015,9 @@ name = "jsscan-runner"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "jsscan-astsink",
  "jsscan-auth",
+ "jsscan-brute",
  "jsscan-core",
  "jsscan-crawl",
  "jsscan-enum",
@@ -1022,6 +1026,7 @@ dependencies = [
  "jsscan-live",
  "jsscan-net",
  "jsscan-nuclei",
+ "jsscan-policy",
  "jsscan-secrets",
  "jsscan-signals",
  "jsscan-store",
@@ -1086,6 +1091,7 @@ dependencies = [
  "anyhow",
  "jsscan-core",
  "jsscan-crawl",
+ "jsscan-vdp",
  "regex",
  "rusqlite",
  "serde",

@@ -373,7 +373,11 @@ pub fn scan_and_store(
     body: &[u8],
     names: &std::collections::HashSet<String>,
 ) -> usize {
-    let hits = scan_body(url, body);
+    let hits = if is_js_url(url) {
+        jsscan_crawl::scan::scan_js_body(url, body)
+    } else {
+        jsscan_crawl::scan::scan_body(url, body)
+    };
     if hits.is_empty() {
         return 0;
     }
@@ -388,6 +392,35 @@ pub fn scan_and_store(
             suppressed += 1;
             continue;
         }
+        // Policy classification at ingest (Tier 0 → checksum → Tier A → Tier B),
+        // mirroring Go's `policy.Classify`. Tier 0 only ever touches the unnamed
+        // `high_entropy_string` family, so typed findings keep their status;
+        // junk hashes/non­ces land as DEMOTED_PUBLIC and the rollup/UI filter
+        // them out of the live view instead of storing them as UNCLASSIFIED.
+        let verdict = jsscan_policy::classify(
+            &jsscan_policy::Finding {
+                r#type: hit.type_name.to_string(),
+                value: hit.value.clone(),
+                context: hit.context.clone(),
+                source_url: url.to_string(),
+                peers: Vec::new(),
+            },
+            &jsscan_policy::Meta {
+                gh_checksum: jsscan_policy::gh_checksum_status(&hit.value).to_string(),
+                ..Default::default()
+            },
+        );
+        // Ingest enrichment (Go's `EnrichSecretRow`): the syntactic role of the
+        // literal is a fact the byte-window classifier can state, and it is what
+        // the triage policy reads. A source-map original name, when one is
+        // available, is the stronger symbol path and wins over the property path.
+        let site = jsscan_astsink::analyze_window(&hit.context, &hit.value);
+        let source_label = source_name_label(&hit.context, &hit.value, names);
+        let symbol_path = if source_label.is_empty() {
+            site.prop_path.clone()
+        } else {
+            source_label
+        };
         let Ok(row) = serde_json::from_value::<SecretRow>(json!({
             "type": hit.type_name,
             "value": hit.value,
@@ -401,7 +434,9 @@ pub fn scan_and_store(
             // Advisory only: a publishable or test key is meant to be in the
             // bundle, so the row says so. Severity is left exactly as detected.
             "note": jsscan_secrets::note_for(hit.type_name, &hit.value),
-            "enclosing_symbol_path": source_name_label(&hit.context, &hit.value, names),
+            "policy_status": verdict.status,
+            "ast_sink_type": site.sink,
+            "enclosing_symbol_path": symbol_path,
         })) else {
             continue;
         };
@@ -417,13 +452,19 @@ pub fn scan_and_store(
         let warning = format!(
             "{suppressed} public-by-design value(s) not stored as findings (publishable / GA4 measurement)"
         );
-        let mut existing = store.warnings(scan_id).unwrap_or_default();
-        if !existing.contains(&warning) {
-            existing.push(warning);
-            let _ = store.set_warnings(scan_id, Some(&existing));
-        }
+        append_warnings(store, scan_id, &[warning]);
     }
     written
+}
+
+/// Whether the URL names a JavaScript document, where AST binding names exist.
+fn is_js_url(url: &str) -> bool {
+    url::Url::parse(url)
+        .map(|parsed| {
+            let path = parsed.path();
+            path.ends_with(".js") || path.ends_with(".mjs")
+        })
+        .unwrap_or(false)
 }
 
 /// Identifier-shaped tokens in a context window, as source-map `names[]`
@@ -474,6 +515,8 @@ pub(crate) fn source_name_label(
 #[cfg(test)]
 mod tests {
     use super::host_crawl_boost;
+    use jsscan_core::testtemp::TestDir;
+    use serde_json::json;
 
     #[test]
     fn boost_prefers_js_apps_and_postpones_restricted_hosts() {
@@ -489,5 +532,123 @@ mod tests {
         assert_eq!(host_crawl_boost("alive", &["nginx".into()], 4096), -5);
         assert_eq!(host_crawl_boost("alive", &["nginx".into()], 0), 5);
         assert_eq!(host_crawl_boost("alive", &["nginx".into()], 100), 0);
+    }
+
+    fn store_with_scan(dir: &TestDir) -> jsscan_store::Store {
+        let store = jsscan_store::Store::open(dir.db_path()).expect("open");
+        let options: jsscan_core::model::Options =
+            serde_json::from_value(json!({"domain": "a.test"})).expect("options");
+        store.create_scan("s1", &options).expect("create");
+        store
+    }
+
+    #[test]
+    fn a_tier0_constant_is_stored_demoted_not_unclassified() {
+        // Tier-0 noise (here a nanoid alphabet table — the repeated-substring
+        // alphabet rule) must land as DEMOTED_PUBLIC at ingest so the
+        // rollup/UI can filter it, instead of sitting at the UNCLASSIFIED
+        // default like every other row. Values are stored verbatim either way.
+        let dir = TestDir::new();
+        let store = store_with_scan(&dir);
+        let names = std::collections::HashSet::new();
+        let body = br#"const t = "useandom-26T198340PX75pxJACKVERYMINDBUSHMINDBUSHMINDBUSH";"#;
+        let written = super::scan_and_store(
+            &store,
+            "s1",
+            "https://a.test/app.js",
+            body,
+            &names,
+        );
+        assert!(written >= 1, "the constant was detected and stored");
+
+        let rows = jsscan_store::load_secrets(&store, "s1").expect("rows");
+        let demoted = rows
+            .iter()
+            .filter(|row| row.policy_status == jsscan_policy::STATUS_DEMOTED)
+            .count();
+        assert!(
+            demoted >= 1,
+            "expected >=1 DEMOTED_PUBLIC row, got statuses: {:?}",
+            rows.iter().map(|row| row.policy_status.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_js_url_gets_the_binding_label_pass() {
+        let dir = TestDir::new();
+        let store = store_with_scan(&dir);
+        let names = std::collections::HashSet::new();
+        let body = br#"const masterKey = "Xq7bRt2mK9pLwZ4vN8cYdF3gH6j";"#;
+        let written = super::scan_and_store(
+            &store,
+            "s1",
+            "https://a.test/app.js",
+            body,
+            &names,
+        );
+        assert!(written >= 1);
+        let rows = jsscan_store::load_secrets(&store, "s1").expect("rows");
+        assert!(
+            rows.iter().any(|row| row.r#type == "labelled_credential"),
+            "{:?}",
+            rows.iter().map(|row| &row.r#type).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn the_ast_window_fills_the_sink_and_symbol_columns() {
+        let dir = TestDir::new();
+        let store = store_with_scan(&dir);
+        let names = std::collections::HashSet::new();
+        // No space after `{`: the window classifier reads the delimiter that
+        // directly precedes the key, which is the minified shape it targets.
+        let body = br#"const cfg = {githubToken: "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8" };"#;
+        let written = super::scan_and_store(
+            &store,
+            "s1",
+            "https://a.test/app.js",
+            body,
+            &names,
+        );
+        assert!(written >= 1);
+
+        let rows = jsscan_store::load_secrets(&store, "s1").expect("rows");
+        let row = rows
+            .iter()
+            .find(|row| row.r#type == "github_token")
+            .expect("github token row");
+        assert_eq!(row.ast_sink_type, "OBJECT_PROP");
+        assert!(
+            row.enclosing_symbol_path.contains("githubToken"),
+            "the property path is the symbol: {:?}",
+            row.enclosing_symbol_path
+        );
+    }
+
+    #[test]
+    fn a_typed_key_is_never_demoted_by_tier0() {
+        // Tier 0 only ever touches the unnamed high_entropy_string family.
+        let dir = TestDir::new();
+        let store = store_with_scan(&dir);
+        let names = std::collections::HashSet::new();
+        let body = br#"const k = "sk_live_51H7examplevalue0123456789abcdef";"#;
+        let written = super::scan_and_store(
+            &store,
+            "s1",
+            "https://a.test/app.js",
+            body,
+            &names,
+        );
+        assert!(written >= 1, "the typed key was detected and stored");
+
+        let rows = jsscan_store::load_secrets(&store, "s1").expect("rows");
+        assert!(
+            rows.iter()
+                .all(|row| row.policy_status != jsscan_policy::STATUS_DEMOTED),
+            "typed findings must keep their status: {:?}",
+            rows.iter()
+                .map(|row| (&row.r#type, &row.policy_status))
+                .collect::<Vec<_>>()
+        );
     }
 }

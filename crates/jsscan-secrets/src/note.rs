@@ -67,6 +67,45 @@ pub fn is_public_by_design(secret_type: &str, value: &str) -> Option<&'static st
         // level security is what protects the data behind it.
         return Some("Supabase anon key — public by design");
     }
+    // Twilio Account SID: it identifies the account but the auth token is the
+    // credential. AC + 32 hex.
+    if (secret_type == "twilio_account_sid"
+        || (value.len() == 34 && value.starts_with("AC")))
+        && value[2..].chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return Some("Twilio Account SID");
+    }
+    // New Relic browser key: NRBR- + 19 hex. The user key (NRAK-) is the secret.
+    if value.len() == 24
+        && value.starts_with("NRBR-")
+        && value[5..].chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return Some("New Relic browser key");
+    }
+    // GA4 measurement id: G- + 8..10 uppercase alphanumerics.
+    if value.starts_with("G-")
+        && (8..=10).contains(&value[2..].len())
+        && value[2..]
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    {
+        return Some("GA4 measurement id");
+    }
+    // Google OAuth client id: <project digits>-<client>.apps.googleusercontent.com.
+    // The client *secret* is the credential.
+    if let Some(head) = value.strip_suffix(".apps.googleusercontent.com") {
+        if let Some((project, client)) = head.split_once('-') {
+            if !project.is_empty()
+                && project.chars().all(|c| c.is_ascii_digit())
+                && !client.is_empty()
+                && client
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Some("Google OAuth client id");
+            }
+        }
+    }
     None
 }
 

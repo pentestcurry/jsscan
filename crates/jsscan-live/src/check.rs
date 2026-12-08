@@ -639,6 +639,8 @@ fn finalise(result: &mut ScanResult, cancelled: bool) {
     for host in &result.hosts {
         match host.status.as_str() {
             crate::STATUS_ALIVE => counts.alive += 1,
+            crate::STATUS_ALIVE_RESTRICTED => counts.alive_restricted += 1,
+            crate::STATUS_WILDCARD_CLONE => counts.wildcard_clone += 1,
             crate::STATUS_DANGLING => counts.dangling += 1,
             crate::STATUS_DNS_ONLY => counts.dns_only += 1,
             crate::STATUS_DEAD => counts.dead += 1,

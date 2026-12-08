@@ -75,6 +75,78 @@ pub fn run_selected(
     out
 }
 
+/// Run every selected tool, reporting each result the moment it lands.
+///
+/// [`run_selected`] joins the workers in spawn order, so the caller sees nothing
+/// until the slowest tool exits — on upstox that was a silent 186-second gap
+/// where the dashboard had no idea enumeration was even running. This variant
+/// hands each finished tool to `on_result` immediately.
+pub fn run_selected_streaming(
+    domain: &str,
+    selected: &[String],
+    timeout: Duration,
+    mut on_result: impl FnMut(&str, &[String]),
+) -> Vec<(String, Vec<String>)> {
+    if selected.is_empty() || domain.is_empty() {
+        return Vec::new();
+    }
+    let wanted: std::collections::HashSet<&str> = selected.iter().map(String::as_str).collect();
+    let prefer_json = wanted.contains("subfinder-json");
+    let mut seen_binary: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let (sender, receiver) = std::sync::mpsc::channel::<(String, Result<Vec<String>, String>)>();
+    let mut workers = 0usize;
+
+    for spec in TOOLS {
+        if !wanted.contains(spec.name) {
+            continue;
+        }
+        if prefer_json && spec.name == "subfinder" {
+            continue;
+        }
+        let binary = binary(spec);
+        if !seen_binary.insert(binary) {
+            continue;
+        }
+        let domain = domain.to_string();
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send((spec.name.to_string(), run_spec(&domain, spec, timeout)));
+        });
+        workers += 1;
+    }
+    for &name in KALI_SOURCES {
+        if !wanted.contains(name) {
+            continue;
+        }
+        let domain = domain.to_string();
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send((name.to_string(), run_kali(&domain, name, timeout)));
+        });
+        workers += 1;
+    }
+    drop(sender);
+
+    let mut out = Vec::new();
+    for _ in 0..workers {
+        let Ok((source, result)) = receiver.recv() else {
+            break;
+        };
+        match result {
+            Ok(names) if !names.is_empty() => {
+                on_result(&source, &names);
+                out.push((source, names));
+            }
+            Ok(_) => on_result(&source, &[]),
+            Err(error) => {
+                eprintln!("enumeration: {source}: {error}");
+                on_result(&source, &[]);
+            }
+        }
+    }
+    out
+}
+
 fn binary(spec: &ToolSpec) -> &'static str {
     if spec.binary.is_empty() {
         spec.name

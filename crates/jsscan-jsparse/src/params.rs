@@ -607,6 +607,14 @@ pub fn query_keys_in_url(endpoint: &str) -> Vec<String> {
 /// servers accept) and to the endpoint literal the same file names, when it names one. The
 /// shape carries the operation and its declared variables — the part of a replay request
 /// would actually send.
+///
+/// Precision gate: the bare `(query|mutation)\s+Name` regex also fires on ordinary
+/// English/JS (`querySelector`, minified prose `query and of is…`) in vendor bundles,
+/// which used to mint junk fields literally named `and`/`of`/`is`. A match survives
+/// only when it carries operation shape (a variable list or a following selection
+/// set) or the file names a GraphQL endpoint (the bound case); the name must also
+/// not be a stopword and must be ≥3 chars. A bare `query Name` with neither shape
+/// nor endpoint is prose, however GraphQL-flavoured the rest of the file is.
 pub fn graphql_params(body: &str, source_url: &str) -> Vec<ParamCandidate> {
     if body.is_empty() {
         return Vec::new();
@@ -623,11 +631,19 @@ pub fn graphql_params(body: &str, source_url: &str) -> Vec<ParamCandidate> {
     let mut out = Vec::new();
     for captures in operation.captures_iter(body) {
         let name = &captures[2];
-        if name.is_empty() || !seen.insert(name.to_string()) {
+        if name.is_empty() || name.len() < 3 || is_graphql_stopword(name) {
+            continue;
+        }
+        if !seen.insert(name.to_string()) {
             continue;
         }
         let kind = &captures[1];
         let variables = captures.get(3).map(|list| list.as_str()).unwrap_or("");
+        let has_shape = !variables.trim().is_empty()
+            || graphql_followed_by_selection(body, captures.get(0).map(|m| m.end()).unwrap_or(0));
+        if endpoint.is_empty() && !has_shape {
+            continue;
+        }
         out.push(ParamCandidate {
             name: name.to_string(),
             param_type: "graphql",
@@ -642,6 +658,36 @@ pub fn graphql_params(body: &str, source_url: &str) -> Vec<ParamCandidate> {
         });
     }
     out
+}
+
+/// Whether the text right after a match opens a GraphQL selection set (`{ …`) —
+/// allowing whitespace and a fragment/`@directive` interlude in between is overkill;
+/// the next non-space char being `{` is the operation-shape signal.
+fn graphql_followed_by_selection(body: &str, at: usize) -> bool {
+    body.get(at..)
+        .map(|rest| rest.trim_start().starts_with('{'))
+        .unwrap_or(false)
+}
+
+/// English/JS words (and minified-code fragments) that follow the words
+/// `query`/`mutation` in prose and comments, plus the keywords themselves.
+/// GraphQL operation names are identifiers a developer chose; these are not.
+fn is_graphql_stopword(name: &str) -> bool {
+    const STOPWORDS: &[&str] = &[
+        "and", "of", "is", "the", "to", "a", "an", "in", "on", "for", "with", "by", "at",
+        "from", "into", "over", "under", "this", "that", "it", "its", "as", "if", "or",
+        "query", "mutation", "subscription", "fragment", "type", "schema", "scalar",
+        "enum", "input", "interface", "union", "directive", "extend", "implements",
+        "null", "true", "false", "undefined", "function", "return", "throw", "new",
+        "var", "let", "const", "class", "string", "number", "boolean", "object",
+        "array", "selector", "all", "get", "set", "has", "can", "was", "are", "be",
+        "not", "no", "yes", "now", "then", "than", "more", "most", "other", "some",
+        "any", "each", "every", "when", "where", "which", "while", "about", "after",
+        "before", "between", "through", "during", "error", "errors", "data", "result",
+        "results", "value", "values", "name", "names", "key", "keys", "id", "url",
+        "e", "t", "n", "x", "el", "s",
+    ];
+    STOPWORDS.contains(&name.to_ascii_lowercase().as_str())
 }
 
 /// The GraphQL endpoint literal this body names, if any.
@@ -994,6 +1040,45 @@ fn an_operation_without_an_endpoint_is_kept_unbound() {
         params[0].body_shape,
         r#"{"mutation":"CreateOrder","variables":{input}}"#
     );
+}
+
+#[test]
+fn prose_query_words_do_not_become_graphql_fields() {
+    // Vendor-bundle noise: English prose around `query`/`mutation`, plus a
+    // one-letter operation name. No GraphQL context anywhere in the file.
+    let body = concat!(
+        "function query(e){return e} ",
+        "var s='the query and of is loaded'; ",
+        "querySelector('.x'); mutationObserver.observe(t,{}); ",
+        "query Q { user { name } }",
+    );
+    let params = graphql_params(body, "https://a.test/vendor.js");
+    assert!(params.is_empty(), "prose must not mint fields: {params:?}");
+}
+
+#[test]
+fn stopword_operations_are_dropped_even_in_a_graphql_file() {
+    // A real endpoint literal is present, but `query and …` prose still must
+    // not become a field named `and`.
+    let body = concat!(
+        "const endpoint = '/api/graphql'; ",
+        "query and of is the thing; ",
+        "const q = `query GetUser($id: ID!) { user(id: $id) { name } }`;",
+    );
+    let params = graphql_params(body, "https://a.test/app.js");
+    assert_eq!(params.len(), 1, "{params:?}");
+    assert_eq!(params[0].name, "GetUser");
+    assert!(params[0].bound);
+}
+
+#[test]
+fn a_bare_unbound_operation_without_shape_is_dropped() {
+    // No endpoint, no variables, no selection set — just the words. A gql
+    // tag elsewhere in the file opens the context gate, but an unbound
+    // shapeless match is still prose.
+    let body = "const t = gql`fragment F on T { id }`; query SomethingElse;";
+    let params = graphql_params(body, "https://a.test/app.js");
+    assert!(params.is_empty(), "{params:?}");
 }
 
 #[test]

@@ -31,7 +31,7 @@ enum Command {
     StoreDiff(store_diff::Args),
     /// Secret-detector parity over a labelled CSV.
     Corpus {
-        /// Labelled corpus, e.g. internal/secrets/testdata/bench_self.csv
+        /// Labelled corpus, e.g. crates/jsscan-secrets/testdata/bench_self.csv
         #[arg(long)]
         csv: String,
     },

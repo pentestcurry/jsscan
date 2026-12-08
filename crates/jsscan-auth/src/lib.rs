@@ -44,6 +44,16 @@ pub struct StoredCookie {
     pub path: String,
     pub secure: bool,
     pub http_only: bool,
+    /// Unix seconds after which the cookie must not be sent. `None` is a
+    /// session cookie (or one whose expiry could not be read).
+    pub expires_at: Option<i64>,
+}
+
+impl StoredCookie {
+    /// Whether `now` (unix seconds) is at or past the cookie's expiry.
+    pub fn is_expired(&self, now: i64) -> bool {
+        matches!(self.expires_at, Some(at) if at <= now)
+    }
 }
 
 impl From<Cookie> for StoredCookie {
@@ -59,8 +69,63 @@ impl From<Cookie> for StoredCookie {
             },
             secure: cookie.secure,
             http_only: cookie.http_only,
+            expires_at: parse_cookie_expiry(&cookie.expires),
         }
     }
+}
+
+/// A cookie expiry as unix seconds: an integer string or an RFC 1123 date.
+fn parse_cookie_expiry(raw: &str) -> Option<i64> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(seconds) = raw.parse::<i64>() {
+        return Some(seconds);
+    }
+    parse_cookie_date(raw)
+}
+
+/// `Wed, 21 Oct 2015 07:28:00 GMT` → unix seconds. Other historical HTTP date
+/// shapes are ignored (the cookie is then treated as a session cookie).
+fn parse_cookie_date(raw: &str) -> Option<i64> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    let offset = usize::from(parts.first().is_some_and(|part| part.ends_with(',')));
+    let day: i64 = parts.get(offset)?.parse().ok()?;
+    let month = month_number(parts.get(offset + 1)?)?;
+    let year: i64 = parts.get(offset + 2)?.parse().ok()?;
+    let clock: Vec<&str> = parts.get(offset + 3)?.split(':').collect();
+    let hour: i64 = clock.first()?.parse().ok()?;
+    let minute: i64 = clock.get(1)?.parse().ok()?;
+    let second: i64 = clock.get(2)?.parse().ok()?;
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+fn month_number(name: &str) -> Option<i64> {
+    let index = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ]
+    .iter()
+    .position(|month| name.to_ascii_lowercase().starts_with(month))?;
+    Some(index as i64 + 1)
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = (month + 9) % 12;
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// The operator's credentials for one scan.
@@ -171,8 +236,10 @@ impl PersistentCookieJar {
         let host = host.to_lowercase();
         let path = if path.is_empty() { "/" } else { path };
         let secure_transport = scheme.eq_ignore_ascii_case("https");
+        let now = unix_now();
         self.cookies
             .iter()
+            .filter(|cookie| !cookie.is_expired(now))
             .filter(|cookie| cookie_domain_match(&cookie.domain, &host))
             .filter(|cookie| path.starts_with(&cookie.path))
             .filter(|cookie| !cookie.secure || secure_transport)
@@ -579,6 +646,9 @@ fn parse_set_cookie(value: &str, host: &str) -> Option<StoredCookie> {
         path: "/".to_string(),
         ..StoredCookie::default()
     };
+    // RFC 6265: Max-Age wins over Expires whichever comes first in the header.
+    let mut max_age: Option<i64> = None;
+    let mut expires: Option<i64> = None;
     for attribute in parts {
         let (key, value) = match attribute.split_once('=') {
             Some((key, value)) => (key.trim(), value.trim()),
@@ -591,9 +661,16 @@ fn parse_set_cookie(value: &str, host: &str) -> Option<StoredCookie> {
             "path" if !value.is_empty() => cookie.path = value.to_string(),
             "secure" => cookie.secure = true,
             "httponly" => cookie.http_only = true,
+            "max-age" => {
+                if let Ok(seconds) = value.parse::<i64>() {
+                    max_age = Some(unix_now() + seconds.max(0));
+                }
+            }
+            "expires" => expires = parse_cookie_date(value),
             _ => {}
         }
     }
+    cookie.expires_at = max_age.or(expires);
     Some(cookie)
 }
 
@@ -773,6 +850,7 @@ mod tests {
             path: "/".into(),
             secure: true,
             http_only: true,
+            ..StoredCookie::default()
         });
         assert_eq!(jar.cookies_for("example.com", "https", "/").len(), 1);
         assert!(jar.cookies_for("example.com", "http", "/").is_empty());
@@ -1122,5 +1200,54 @@ mod tests {
         assert_eq!(cookie.domain, "app.test");
         assert!(cookie.secure);
         assert!(cookie.http_only);
+    }
+
+    #[test]
+    fn an_expired_cookie_is_not_sent() {
+        let mut jar = PersistentCookieJar::new();
+        jar.add_cookie(StoredCookie {
+            name: "old".to_string(),
+            value: "1".to_string(),
+            domain: "app.test".to_string(),
+            path: "/".to_string(),
+            expires_at: Some(unix_now() - 1),
+            ..StoredCookie::default()
+        });
+        jar.add_cookie(StoredCookie {
+            name: "new".to_string(),
+            value: "2".to_string(),
+            domain: "app.test".to_string(),
+            path: "/".to_string(),
+            expires_at: Some(unix_now() + 3600),
+            ..StoredCookie::default()
+        });
+        let sent: Vec<&str> = jar
+            .cookies_for("app.test", "https", "/")
+            .iter()
+            .map(|cookie| cookie.name.as_str())
+            .collect();
+        assert_eq!(sent, vec!["new"]);
+    }
+
+    #[test]
+    fn max_age_wins_over_expires_and_http_dates_parse() {
+        assert_eq!(
+            parse_cookie_date("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some(1_445_412_480)
+        );
+        let cookie = parse_set_cookie(
+            "sid=abc; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Max-Age=3600",
+            "app.test",
+        )
+        .expect("cookie");
+        assert!(
+            cookie.expires_at.is_some_and(|at| at > unix_now()),
+            "Max-Age must win over a past Expires: {:?}",
+            cookie.expires_at
+        );
+
+        let past = parse_set_cookie("sid=abc; Expires=Wed, 21 Oct 2015 07:28:00 GMT", "app.test")
+            .expect("cookie");
+        assert!(past.is_expired(unix_now()));
     }
 }

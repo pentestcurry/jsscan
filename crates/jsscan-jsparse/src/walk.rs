@@ -16,18 +16,19 @@
 //! The visitor is `oxc_ast_visit`'s; each override calls the matching `walk::*` first
 //! so traversal continues into the arguments.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, BinaryExpression, BinaryOperator, CallExpression, Expression, NewExpression,
-    ObjectPropertyKind, PropertyKey, StringLiteral, TemplateLiteral,
+    Argument, BinaryExpression, BinaryOperator, BindingPattern, CallExpression, Expression,
+    NewExpression, ObjectProperty, ObjectPropertyKind, PropertyKey, StringLiteral,
+    TemplateLiteral, VariableDeclarator,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
 
-use crate::calls::{is_request_call, is_worker_call, verb_for_callee};
+use crate::calls::{is_realtime_call, is_request_call, is_worker_call, verb_for_callee};
 use crate::routes::{accept, template_literal_path, RouteCandidate, EXPR_TOKEN};
 
 pub struct RouteWalker<'a> {
@@ -39,6 +40,8 @@ pub struct RouteWalker<'a> {
     pub routes: Vec<RouteCandidate>,
     worker_seen: HashSet<String>,
     worker_scripts: Vec<String>,
+    /// Literal value → the name the source binds it to (`apiKey`, `cfg.clientSecret`).
+    labels: BTreeMap<String, String>,
 }
 
 impl<'a> RouteWalker<'a> {
@@ -57,6 +60,23 @@ impl<'a> RouteWalker<'a> {
             routes: Vec::new(),
             worker_seen: HashSet::new(),
             worker_scripts: Vec::new(),
+            labels: BTreeMap::new(),
+        }
+    }
+
+    /// A string literal's value, or a template with no substitutions.
+    fn literal_value(&self, expression: &Expression<'a>) -> Option<String> {
+        match expression {
+            Expression::StringLiteral(literal) => Some(
+                self.text(literal.span)
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .to_string(),
+            ),
+            Expression::TemplateLiteral(template) if template.expressions.is_empty() => {
+                Some(self.text(template.span).trim_matches('`').to_string())
+            }
+            _ => None,
         }
     }
 
@@ -143,6 +163,18 @@ impl<'a> RouteWalker<'a> {
         out
     }
 
+    /// An http(s) URL handed to a realtime API is a websocket URL in disguise
+    /// (socket.io is often given the page origin); ws(s) is what the row must say.
+    fn realtime_url(raw: &str) -> String {
+        if let Some(rest) = raw.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = raw.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            raw.to_string()
+        }
+    }
+
     fn argument_path(&self, argument: &Argument<'a>) -> Option<String> {
         match argument {
             Argument::StringLiteral(literal) => Some(
@@ -217,6 +249,13 @@ impl<'a> Visit<'a> for RouteWalker<'a> {
                 "GET".to_string(),
                 "worker".to_string(),
             )
+        } else if is_realtime_call(&callee) {
+            (
+                self.first_argument_path(&it.arguments)
+                    .map(|raw| Self::realtime_url(&raw)),
+                String::new(),
+                "ws".to_string(),
+            )
         } else if is_request_call(&callee) {
             // jsluice's fetch matcher reads the init object's `method` key and
             // defaults to GET; every other request call carries no verb. The
@@ -253,6 +292,10 @@ impl<'a> Visit<'a> for RouteWalker<'a> {
             if let Some(raw) = self.first_argument_path(&it.arguments) {
                 self.record(&raw, "GET", "worker");
             }
+        } else if is_realtime_call(&callee) {
+            if let Some(raw) = self.first_argument_path(&it.arguments) {
+                self.record(&Self::realtime_url(&raw), "", "ws");
+            }
         }
         walk::walk_new_expression(self, it);
     }
@@ -269,10 +312,47 @@ impl<'a> Visit<'a> for RouteWalker<'a> {
         walk::walk_template_literal(self, it);
     }
 
+    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        if let BindingPattern::BindingIdentifier(identifier) = &it.id {
+            if let Some(value) = it
+                .init
+                .as_ref()
+                .and_then(|init| self.literal_value(init))
+            {
+                self.labels.insert(value, self.text(identifier.span).to_string());
+            }
+        }
+        walk::walk_variable_declarator(self, it);
+    }
+
+    fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
+        let key = match &it.key {
+            PropertyKey::StaticIdentifier(identifier) => Some(self.text(identifier.span).to_string()),
+            PropertyKey::StringLiteral(literal) => Some(
+                self.text(literal.span)
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .to_string(),
+            ),
+            _ => None,
+        };
+        if let Some(key) = key {
+            if let Some(value) = self.literal_value(&it.value) {
+                self.labels.insert(value, key);
+            }
+        }
+        walk::walk_object_property(self, it);
+    }
+
     fn visit_string_literal(&mut self, it: &StringLiteral<'a>) {
         let raw = self.text(it.span).to_string();
         let value = raw.trim_matches('"').trim_matches('\'').to_string();
-        self.record(&value, "", "stringLiteral");
+        let kind = if value.starts_with("ws://") || value.starts_with("wss://") {
+            "ws"
+        } else {
+            "stringLiteral"
+        };
+        self.record(&value, "", kind);
         walk::walk_string_literal(self, it);
     }
 }
@@ -302,6 +382,18 @@ pub fn extract_worker_scripts(source: &str) -> Vec<String> {
     let mut walker = RouteWalker::new(source, "", "", &[]);
     walker.visit_program(&parsed.program);
     walker.worker_scripts
+}
+
+/// The names a body binds its string literals to: `const apiKey = "…"`,
+/// `{clientSecret: "…"}`. The secret engine's label rule consumes this map; a
+/// name is evidence, never a verdict on its own.
+pub fn extract_labels(source: &str) -> BTreeMap<String, String> {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, SourceType::mjs()).parse();
+
+    let mut walker = RouteWalker::new(source, "", "", &[]);
+    walker.visit_program(&parsed.program);
+    walker.labels
 }
 
 /// The type written for a request call.
@@ -381,5 +473,58 @@ fn worker_scripts_collect_literals_only() {
         scripts.len(),
         5,
         "variables and templates are not URLs: {scripts:?}"
+    );
+}
+
+#[test]
+fn binding_names_are_collected_for_literals() {
+    let labels = extract_labels(
+        r#"const apiKey = "Xq7bRt2mK9pLwZ4vN8cYdF3gH6j";
+           const cfg = {clientSecret: "Zx8cVb3nM1qWs5eR7tYu9iO0p"};"#,
+    );
+    assert_eq!(
+        labels.get("Xq7bRt2mK9pLwZ4vN8cYdF3gH6j").map(String::as_str),
+        Some("apiKey")
+    );
+    assert_eq!(
+        labels.get("Zx8cVb3nM1qWs5eR7tYu9iO0p").map(String::as_str),
+        Some("clientSecret")
+    );
+}
+
+#[test]
+fn realtime_calls_and_ws_literals_are_ws_candidates() {
+    let routes = extract_routes(
+        r#"
+        new WebSocket("wss://app.example.com/socket");
+        new EventSource("/events");
+        io("https://app.example.com/realtime");
+        const endpoint = "ws://app.example.com/raw";
+        fetch("/api/ordinary");
+        "#,
+        "https://app.example.com/main.js",
+        "app.example.com",
+        &["app.example.com".to_string()],
+    );
+    let ws: Vec<&RouteCandidate> = routes
+        .iter()
+        .filter(|route| route.candidate_type == "ws")
+        .collect();
+    for want in [
+        "wss://app.example.com/socket",
+        "/events",
+        "wss://app.example.com/realtime",
+        "ws://app.example.com/raw",
+    ] {
+        assert!(
+            ws.iter().any(|route| route.url == want),
+            "missing {want} in {ws:?}"
+        );
+    }
+    assert!(
+        routes
+            .iter()
+            .any(|route| route.url == "/api/ordinary" && route.candidate_type != "ws"),
+        "an ordinary fetch is not a realtime candidate"
     );
 }

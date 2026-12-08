@@ -6,7 +6,7 @@
 use super::auth_stage::prepare_auth;
 use super::stages::{
     allowed_by_robots, host_crawl_boost, replay_auth, report_timing, rules_for, same_host,
-    scan_and_store, seed_item_boost, store_candidate_url, store_url, store_url_as, timed_fetch,
+    scan_and_store, seed_item_boost, store_candidate_url, store_url_as, timed_fetch,
     Sample,
 };
 use super::*;
@@ -60,11 +60,23 @@ where
     // first frame is emitted before the crawl so a dashboard that connected while the row
     // was queued paints movement immediately.
     let publisher = hub::Publisher::new(store, hub, scan_id);
-    publisher.emit(
-        "crawling",
-        5,
-        &format!("crawling {} in-scope host(s)", seeds.len()),
-    );
+    // The first frame must name the stage the scan is actually in. Saying
+    // "crawling" before enumeration starts left the dashboard reporting
+    // crawling while the scan row said `enumerating` — the two disagreed on
+    // screen for the whole (slow) enumeration pass.
+    if options.enumerate && !options.domain.is_empty() {
+        publisher.emit(
+            "enumerating",
+            5,
+            &format!("enumerating names for {} ({} seed host(s))", options.domain, seeds.len()),
+        );
+    } else {
+        publisher.emit(
+            "crawling",
+            5,
+            &format!("crawling {} in-scope host(s)", seeds.len()),
+        );
+    }
 
     // A host's stated policy, fetched before anything else and applied to every
     // discovered link and every source-map fetch — **per host**. One policy shared
@@ -258,11 +270,80 @@ where
             .as_ref()
             .map(|scan| scan.options.unlimited)
             .unwrap_or(false);
-        for (source, names) in crate::tools::run_selected(
+        // DNS bruteforce (active enum): generate candidates from the built-in
+        // wordlist and keep only the ones that resolve. Opt-in by source name,
+        // like Go's registry; the guarded resolver keeps the lookups on the
+        // same public-only path as every other name.
+        let requested_sources: Vec<String> = scan_row
+            .as_ref()
+            .map(|scan| scan.options.sources.clone())
+            .unwrap_or_default();
+        for (source_name, permutations) in [
+            ("dns-bruteforce", false),
+            ("dns-bruteforce-perm", true),
+        ] {
+            if !requested_sources.iter().any(|s| s == source_name) {
+                continue;
+            }
+            let resolve = |name: &str| {
+                matches!(
+                    jsscan_enum::resolve::Resolver::lookup_host(&GuardedResolver, name),
+                    jsscan_enum::resolve::Lookup::Found(_)
+                )
+            };
+            let names = jsscan_brute::collect(
+                &options.domain,
+                &jsscan_brute::default_wordlist(),
+                &jsscan_brute::CollectOptions {
+                    permutations,
+                    ..Default::default()
+                },
+                &cancel,
+                &resolve,
+            );
+            let count = names.len();
+            for name in names {
+                if let Some(record) = jsscan_enum::normalize_subdomain(&name) {
+                    if record.wildcard_parent.is_none() {
+                        name_sources
+                            .entry(record.name.clone())
+                            .or_default()
+                            .insert(source_name.to_string());
+                        *source_raw_counts.entry(source_name.to_string()).or_default() += 1;
+                        seeds.push(format!("https://{}/", record.name));
+                        discovered += 1;
+                    }
+                }
+            }
+            eprintln!("enumeration: {source_name} contributed {count} name(s)");
+            // The dashboard shows this stage as `enumerating`; without a frame here
+            // the live view sits silent for the whole pass (measured 186 s on
+            // upstox, with a stale "crawling 1 in-scope host(s)" line the whole
+            // time). Go's stage loop publishes as it goes, so this does too.
+            publisher.emit(
+                "enumerating",
+                5,
+                &format!(
+                    "enumerating: {source_name} contributed {count} name(s) ({discovered} found so far)"
+                ),
+            );
+        }
+        // Streamed: each tool reports as it finishes, so the dashboard sees
+        // enumeration moving instead of one silent multi-minute block. The
+        // collected vector is the same shape the blocking call returned.
+        let tool_results = crate::tools::run_selected_streaming(
             &options.domain,
             &external_tools,
             std::time::Duration::from_secs(120),
-        ) {
+            |source, names| {
+                publisher.emit(
+                    "enumerating",
+                    5,
+                    &format!("enumerating: {source} contributed {} name(s)", names.len()),
+                );
+            },
+        );
+        for (source, names) in tool_results {
             let count = names.len();
             for name in names {
                 if let Some(record) = jsscan_enum::normalize_subdomain(&name) {
@@ -333,11 +414,7 @@ where
                     shapes.join(", ")
                 );
                 eprintln!("{warning}");
-                let mut existing = store.warnings(scan_id).unwrap_or_default();
-                if !existing.contains(&warning) {
-                    existing.push(warning);
-                    let _ = store.set_warnings(scan_id, Some(&existing));
-                }
+                append_warnings(store, scan_id, &[warning]);
                 low_confidence = jsscan_enum::fabricate::low_confidence_names(&kept, &report);
             }
             filter_report = report;
@@ -361,11 +438,7 @@ where
                     "enum: skipped {skipped_low} low-confidence names (single-source, high drop-rate family)"
                 );
                 eprintln!("{warning}");
-                let mut existing = store.warnings(scan_id).unwrap_or_default();
-                if !existing.contains(&warning) {
-                    existing.push(warning);
-                    let _ = store.set_warnings(scan_id, Some(&existing));
-                }
+                append_warnings(store, scan_id, &[warning]);
             }
             match jsscan_store::merge_names(store, scan_id, &rows) {
                 Ok(count) => eprintln!("enumeration: stored {count} name(s)"),
@@ -446,6 +519,21 @@ where
     // once per name and the live stage does not warn about thousands of duplicate seeds.
     seeds.sort();
     seeds.dedup();
+
+    // Enum-only scan (`live=false`): names are stored, nothing is probed or
+    // crawled. Go ends the run here with a warning on the record so a terminal
+    // row with zero hosts does not read as a complete scan (runner.go:483-489).
+    if !options.live {
+        let warning =
+            "live check skipped — this scan enumerated names only; no host was probed and nothing was crawled";
+        append_warnings(store, scan_id, &[warning.to_string()]);
+        publisher.emit("done", 100, "enumeration complete (live check skipped)");
+        publisher.done("");
+        return Ok(ScanReport {
+            scan_id: scan_id.to_string(),
+            ..Default::default()
+        });
+    }
 
     // The liveness stage runs before the crawl and writes the host rows: the crawl should
     // visit names that answer, and a catch-all vhost must be excluded here rather than
@@ -543,7 +631,7 @@ where
     // pages enter the frontier ahead of the pack.
     let domain_lc = options.domain.to_ascii_lowercase();
     let domain_suffix = format!(".{domain_lc}");
-    let mut crawl_seeds: Vec<(String, i32)> = Vec::new();
+    let mut crawl_seeds: Vec<(String, i32, bool)> = Vec::new();
     {
         let mut rows = jsscan_store::load_hosts(store, scan_id).unwrap_or_default();
         rows.sort_by(|a, b| {
@@ -566,6 +654,7 @@ where
             crawl_seeds.push((
                 format!("https://{}/", host.host),
                 host_crawl_boost(&host.status, &host.tech_hints, host.content_length),
+                host.status == "alive_restricted",
             ));
         }
     }
@@ -573,16 +662,51 @@ where
         // No stored rows — a crawl-only start on a scan that never probed, or a
         // live stage that found nothing. Fall back to the seeds as given.
         for seed in &seeds {
-            crawl_seeds.push((seed.clone(), 0));
+            crawl_seeds.push((seed.clone(), 0, false));
         }
     }
 
     let mut frontier = Frontier::new();
-    let mut host_boost: std::collections::HashMap<String, i32> = std::collections::HashMap::new();
-    for (seed, boost) in &crawl_seeds {
+    // Bounded crawls cap the fetch share alive_restricted hosts may spend;
+    // unlimited lifts it like every other budget (Go's opts.Unlimited gate).
+    let mut policy = jsscan_crawl::engine::HostPolicy {
+        restricted_cap_pct: if options.unlimited {
+            0
+        } else {
+            jsscan_crawl::engine::RESTRICTED_CAP_PCT
+        },
+        ..Default::default()
+    };
+    for (seed, boost, restricted) in &crawl_seeds {
         let item = seed_item_boost(seed, *boost)?;
-        host_boost.insert(item.host.to_ascii_lowercase(), *boost);
+        policy.boost.insert(item.host.to_ascii_lowercase(), *boost);
+        if *restricted {
+            policy.restricted.insert(item.host.to_ascii_lowercase());
+        }
         frontier.push(item);
+    }
+    // A resume continues the pending queue the stop captured, ahead of the seeds:
+    // the seeds are re-entered anyway, and the frontier holds exactly the URLs the
+    // stopped run discovered but never fetched. Restored items re-check scope and
+    // dedupe through `Frontier::push`, so an out-of-scope or already-seeded URL is
+    // dropped rather than fetched. A crawl-only re-run (no stored frontier) simply
+    // iterates an empty list and seeds fresh.
+    let stored_frontier = jsscan_store::read_scan::load_scan_row(store, scan_id)
+        .ok()
+        .flatten()
+        .map(|scan| scan.status == "crawling" || !scan.stopped_stage.is_empty())
+        .unwrap_or(false);
+    if stored_frontier {
+        if let Ok(items) = store.crawl_frontier(scan_id) {
+            for mut item in items {
+                let host = item.host.to_ascii_lowercase();
+                if host != domain_lc && !host.ends_with(&domain_suffix) {
+                    continue;
+                }
+                item.host = host;
+                frontier.push(item);
+            }
+        }
     }
 
     let mut secrets = 0usize;
@@ -592,6 +716,12 @@ where
     let mut finding_rows = 0usize;
     let mut probe_requests = 0usize;
     let mut source_names = 0usize;
+    // Progress during the crawl, mirroring Go's runner_crawl.go emission points:
+    // a frame per checked-URL milestone, per secrets batch and per route batch.
+    // Without these the persisted progress_at froze at the probe's last frame
+    // and the dashboard's "no progress" warning fired mid-crawl.
+    let mut checked_urls = 0usize;
+    let mut route_scripts = 0usize;
     // Source-map original identifiers, loaded once so a secret whose minified
     // variable name carries no signal can still be labelled — the same set
     // Go's EnrichSecretRowWithNames consults. Like Go, the set is fixed at
@@ -654,6 +784,13 @@ where
     if let Err(error) = store.set_status(scan_id, Status::Crawling, "") {
         eprintln!("scan status not stored: {error}");
     }
+    // Per-host pacing: one request per 100 ms to a host, lowered by a 429, a first
+    // 403-after-200, or a recognised edge vendor. Politeness, not budget.
+    let pacer = Arc::new(jsscan_crawl::pacing::Pacer::new(
+        jsscan_crawl::pacing::DEFAULT_PER_HOST_DELAY,
+    ));
+    let blocked_hosts: std::sync::Mutex<Vec<jsscan_crawl::pacing::BlockedHost>> =
+        std::sync::Mutex::new(Vec::new());
     let outcome = jsscan_crawl::engine::run_with(
         &mut frontier,
         &BodyBudget::new(),
@@ -668,28 +805,52 @@ where
         &cancel,
         options.workers,
         options.stall_pages,
-        &host_boost,
+        &policy,
         {
             // The identity is read per request: a token refresh may replace the bearer
             // mid-crawl, and the next page must carry the new one.
             let timed = timed_fetch(&fetch, timing, &samples);
             let identity = Arc::clone(&crawl_identity);
+            let pacer = Arc::clone(&pacer);
+            let blocked_hosts = &blocked_hosts;
             move |url: &str| {
+                let host = jsscan_crawl::normalize::host_of(url);
+                pacer.wait(&host);
                 let headers = identity
                     .lock()
                     .map(|headers| headers.clone())
                     .unwrap_or_default();
-                timed(url, &headers)
+                let result = timed(url, &headers);
+                if let Ok(fetched) = &result {
+                    let waf = !jsscan_signals::fingerprint_waf(
+                        &jsscan_signals::Headers::from_pairs(fetched.headers.headers.clone()),
+                        &host,
+                    )
+                    .is_empty();
+                    let retry = jsscan_crawl::pacing::retry_after(fetched.header("retry-after"));
+                    if let Some(blocked) =
+                        pacer.note_response(&host, url, fetched.status, retry, waf)
+                    {
+                        if let Ok(mut list) = blocked_hosts.lock() {
+                            list.push(blocked);
+                        }
+                    }
+                }
+                result
             }
         },
-        |url, fetched| {
+        |url, fetched, parent_depth| {
             let rules = rules_for(&rules_by_host, url);
             for candidate in jsscan_crawl::external::candidates(url, fetched) {
                 if let Ok(mut candidates) = external_candidates.lock() {
                     candidates.push(candidate);
                 }
             }
-            let mut next = jsscan_crawl::discover(url, fetched, rules, 0);
+            // Real parent depth, not a flat 0: discover stamps children
+            // parent+1, and the stall gate exempts depth ≤ 1 as root
+            // exploration — a flat base made every child depth 1 and would
+            // have exempted the whole crawl.
+            let mut next = jsscan_crawl::discover(url, fetched, rules, parent_depth);
             // A script the browser loads outside the document — serviceWorker.register,
             // importScripts, new Worker — is crawled like any other script: the fetch
             // handler and the libraries are where an app's own API calls hide.
@@ -697,7 +858,12 @@ where
             let javascript = url.ends_with(".js") || content_type.contains("javascript");
             let body = String::from_utf8_lossy(&fetched.body);
             if javascript {
-                next.extend(jsscan_crawl::discover::worker_scripts(url, &body, rules, 0));
+                next.extend(jsscan_crawl::discover::worker_scripts(
+                    url,
+                    &body,
+                    rules,
+                    parent_depth,
+                ));
             } else if content_type.contains("html") || content_type.is_empty() {
                 // Inline <script> blocks register workers too; the page URL is
                 // the base they resolve against, same as route extraction.
@@ -706,7 +872,10 @@ where
                     .take(50)
                 {
                     next.extend(jsscan_crawl::discover::worker_scripts(
-                        url, &script, rules, 0,
+                        url,
+                        &script,
+                        rules,
+                        parent_depth,
                     ));
                 }
             }
@@ -721,13 +890,38 @@ where
             let routes_before = route_rows;
             let params_before = param_rows;
             root_fingerprints.observe(url, fetched);
-            urls += store_url(store, scan_id, url, fetched);
+            // Kind is decided before the row is written: the URI tab filters on
+            // `lower(kind)`, and `url_scope.js_in_scope` counts `kind='js'`. Writing
+            // every crawled response as "page" (the old behaviour) put scripts in
+            // the page bucket, so the JS filter matched nothing and the scan
+            // reported zero JS in scope while it was parsing hundreds of bundles.
+            let javascript = url.ends_with(".js")
+                || fetched
+                    .header("content-type")
+                    .unwrap_or("")
+                    .contains("javascript");
+            let kind = if javascript { "js" } else { "page" };
+            urls += store_url_as(store, scan_id, url, fetched, "crawl", kind);
             if jsscan_crawl::wasm::is_wasm_body(&fetched.body) {
                 let wasm = wasm_stage::scan(store, scan_id, url, &fetched.body, &source_names_set);
                 secrets += wasm.secrets;
                 route_rows += wasm.routes;
             } else {
                 secrets += scan_and_store(store, scan_id, url, &fetched.body, &source_names_set);
+            }
+            // Go emits one frame per secrets batch (runner_crawl.go handleSecrets);
+            // the publisher's 1/s throttle bounds the write rate.
+            if secrets != secrets_before {
+                publisher.emit(
+                    "crawling",
+                    5,
+                    &format!(
+                        "secrets: {} new from {} (total: {})",
+                        secrets - secrets_before,
+                        url,
+                        secrets
+                    ),
+                );
             }
             // Passive: no extra request is issued, so this runs for every response.
             finding_rows += crate::signals_stage::store_signals(
@@ -739,11 +933,6 @@ where
                 &mut signal_seen,
             );
 
-            let javascript = url.ends_with(".js")
-                || fetched
-                    .header("content-type")
-                    .unwrap_or("")
-                    .contains("javascript");
             if javascript {
                 let body = String::from_utf8_lossy(&fetched.body);
                 if jsscan_crawl::is_graphql_endpoint(url)
@@ -804,19 +993,87 @@ where
                     }
                 }
             }
-            // The stall gate's "new findings" answer: a byte-identical body is a
-            // repeat, and only deltas in the stored rows count as new.
-            seen_bodies.insert(fetched.body_hash.clone())
-                && (secrets != secrets_before
-                    || route_rows != routes_before
-                    || param_rows != params_before)
+            // The stall gate's "produced something new" answer. Go tallies the new
+            // items each visit emitted (routed by sourceURL, so a re-analysed
+            // bundle does not count twice) and resets the streak when that is
+            // non-zero. The port must match that: a visit that added secrets,
+            // routes or parameters is progress, full stop.
+            //
+            // This used to be `seen_bodies.insert(...) && (deltas)`, which is
+            // inverted: `insert` returns true for a body seen for the FIRST time,
+            // so it demanded `first time AND new rows`. A novel page therefore
+            // answered false and counted as an empty page — the exact opposite of
+            // what the comment claimed. On upstox that stopped a crawl at 20 pages
+            // with 306 scripts still queued.
+            let first_time = seen_bodies.insert(fetched.body_hash.clone());
+            let produced =
+                secrets != secrets_before || route_rows != routes_before || param_rows != params_before;
+            // Go's OnRoutes frame (runner_crawl.go): one milestone emit per script
+            // that yielded candidates, bounded by the publisher's 1/s throttle.
+            let route_delta = route_rows - routes_before;
+            if route_delta > 0 {
+                route_scripts += 1;
+                if route_scripts.is_multiple_of(5) || route_rows == route_delta || route_rows % 25 < route_delta
+                {
+                    publisher.emit(
+                        "crawling",
+                        5,
+                        &format!(
+                            "JS route candidates: {} from {} scripts with matches (latest: {})",
+                            route_rows, route_scripts, url
+                        ),
+                    );
+                }
+            }
+            // Go's Progress callback: `checked N URLs` on the first completion and
+            // every fifth, so a live crawl keeps progress_at moving.
+            checked_urls += 1;
+            if checked_urls == 1 || checked_urls.is_multiple_of(5) {
+                publisher.emit("crawling", 5, &format!("checked {} URLs", checked_urls));
+            }
+            // A byte-identical body contributes rows only if it genuinely added
+            // something (Go's stallSeen rule keeps it from counting twice); either
+            // way the answer is "did this visit produce anything new".
+            let _ = first_time;
+            produced
         },
     );
-    if outcome.stalled {
-        eprintln!(
+    // A stop captures the pending queue; a resume restores it. Without this the
+    // backtrack resume discarded every discovered-but-unfetched URL and restarted
+    // from the host seeds — the difference between continuing a crawl and running
+    // it again. A clean finish clears it so a stale frontier is never replayed.
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Err(error) = store.set_crawl_frontier(scan_id, &outcome.captured) {
+            eprintln!("crawl frontier not stored: {error}");
+        }
+    } else {
+        let _ = store.set_crawl_frontier(scan_id, &[]);
+    }
+
+    // A host that answered 200 and then started refusing is the shape of a WAF
+    // engaging. The pacer recorded the first such block per host; store it as a
+    // finding, not only a penalty the operator never sees.
+    let blocked = blocked_hosts
+        .lock()
+        .map(|list| list.clone())
+        .unwrap_or_default();
+    if !blocked.is_empty() {
+        finding_rows += crate::signals_stage::store_blocked_hosts(store, scan_id, &blocked);
+    }
+
+    // The stall gate tripped: name it where an operator reads the scan, not just
+    // in the server log. The warning joins the same persisted list every other
+    // stage warning uses; the stopped message below quotes it when the stop is
+    // honoured at this boundary.
+    let stall_warning = outcome.stalled.then(|| {
+        format!(
             "crawl: stopped after {} consecutive pages with no new findings (stall_pages={})",
             options.stall_pages, options.stall_pages
-        );
+        )
+    });
+    if let Some(warning) = &stall_warning {
+        eprintln!("{warning}");
+        append_warnings(store, scan_id, std::slice::from_ref(warning));
     }
 
     if timing {
@@ -1020,14 +1277,27 @@ where
 
         // The requester is the scan's own fetch, live: the confirmation step asks for a
         // URL the sweep only learns after the create, so a pre-fetched lookup cannot serve
-        // it. The injected fetch is GET-only, which is why a write route's replay returns
-        // `None` rather than a body it never sent — recorded as a limitation, not hidden.
+        // it. GET rides the crawl fetch; write methods ride the same POST transport the
+        // form login uses, so a replayed POST is a request actually sent — never a body
+        // invented for a method that was not issued.
+        let post_arc = Arc::clone(&post);
         let mut requester =
             |request: &jsscan_crawl::authdiff::ReplayRequest<'_>| -> jsscan_crawl::authdiff::Response {
-                if !request.method.eq_ignore_ascii_case("GET") {
-                    return None;
-                }
-                match fetch(request.url, request.headers) {
+                let page = if request.method.eq_ignore_ascii_case("GET") {
+                    fetch(request.url, request.headers)
+                } else {
+                    let mut headers: Vec<(String, String)> = request.headers.to_vec();
+                    if !request.content_type.is_empty()
+                        && !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                    {
+                        headers.push((
+                            "Content-Type".to_string(),
+                            request.content_type.to_string(),
+                        ));
+                    }
+                    post_arc(request.method, request.url, &headers, request.body)
+                };
+                match page {
                     Ok(page) => Some((
                         page.status,
                         page.header("content-type").unwrap_or("").to_string(),
@@ -1058,12 +1328,18 @@ where
         if let Err(error) = store.set_stopped_stage(scan_id, "crawling") {
             eprintln!("stopped stage not stored: {error}");
         }
+        // A stall stop says so in the status message itself; a stop the operator
+        // asked for keeps its plain wording, byte for byte.
+        let stopped_message = match &stall_warning {
+            Some(warning) => format!("stopped — partial crawl kept ({warning})"),
+            None => "stopped — partial crawl kept".to_string(),
+        };
         if let Err(error) =
-            store.set_status(scan_id, Status::Stopped, "stopped — partial crawl kept")
+            store.set_status(scan_id, Status::Stopped, &stopped_message)
         {
             eprintln!("scan status not stored: {error}");
         }
-        publisher.stopped("stopped — partial crawl kept");
+        publisher.stopped(&stopped_message);
         return Ok(ScanReport {
             scan_id: scan_id.to_string(),
             ..Default::default()
@@ -1189,9 +1465,7 @@ where
             param_rows += report.params;
             finding_rows += report.findings;
             if !report.warnings.is_empty() {
-                let mut warnings = store.warnings(scan_id).unwrap_or_default();
-                warnings.extend(report.warnings);
-                let _ = store.set_warnings(scan_id, Some(&warnings));
+                append_warnings(store, scan_id, &report.warnings);
             }
         }
     }
@@ -1307,6 +1581,43 @@ where
 
     writer.flush().map_err(|error| error.to_string())?;
 
+    // The opt-in realtime handshake probe: one upgrade per ws-discovery row,
+    // no frames. The switch is read back from the scan row, so a toggle flipped
+    // mid-scan wins. A failure is logged, never fatal.
+    let ws_probed = crate::ws_stage::probe_if_requested(store, scan_id);
+    if ws_probed > 0 {
+        publisher.emit(
+            "crawling",
+            5,
+            &format!("probed {ws_probed} websocket endpoint(s)"),
+        );
+    }
+
+    // Route confirmation: ask the server which mined JS routes exist. Runs in
+    // every mode (Go's rule), bounded by the stage's own caps, GET/HEAD/OPTIONS
+    // only. A failure here is logged, never fatal: the candidates are stored
+    // either way and stay unverified. Placed after the flush and before the
+    // terminal status so the dashboard paints verified routes in one frame;
+    // auth-diff and nuclei read them on the next run (and, for nuclei, this
+    // run's already-stored verified pages).
+    match crate::route_verify::verify_routes_live(store, scan_id, options.unlimited) {
+        Ok(route_report) => {
+            report.routes_verified = route_report.verified;
+            if route_report.checked > 0 {
+                let warning = format!(
+                    "route verification: {} confirmed, {} rejected, {} inconclusive ({} skipped)",
+                    route_report.verified,
+                    route_report.rejected,
+                    route_report.inconclusive,
+                    route_report.skipped
+                );
+                eprintln!("{warning}");
+                append_warnings(store, scan_id, &[warning]);
+            }
+        }
+        Err(error) => eprintln!("route verification {scan_id}: {error}"),
+    }
+
     // Opt-in active verification runs after the writes are flushed and before the
     // terminal status, so the dashboard paints the final state in one frame. The switch
     // lives in the scan row, which is where the toggle writes it — see
@@ -1323,6 +1634,25 @@ where
         Err(error) => eprintln!("verify secrets {scan_id}: {error}"),
     }
 
+    // Opt-in evidence collection, same placement: after the crawl's writes,
+    // before the terminal status. Passive sources only (OpenAPI GETs on the
+    // target, targeted Wayback), bounded to 25 hosts, and the run is
+    // recorded even when nothing responded — the Evidence tab then shows
+    // "collected: 0" instead of asking for a manual click forever.
+    if options.collect_evidence {
+        match crate::evidence_stage::collect_evidence_live(store, scan_id, &options.domain) {
+            Ok(evidence) => {
+                let warning = format!(
+                    "evidence: collected {} row(s) from {} host(s) (openapi + wayback)",
+                    evidence.collected, evidence.hosts
+                );
+                eprintln!("{warning}");
+                append_warnings(store, scan_id, &[warning]);
+            }
+            Err(error) => eprintln!("collect evidence {scan_id}: {error}"),
+        }
+    }
+
     publisher.emit(
         "crawling",
         95,
@@ -1337,4 +1667,78 @@ where
         .map_err(|error| error.to_string())?;
     publisher.done("");
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store_with_scan(tag: &str) -> (Store, String) {
+        let path = std::env::temp_dir().join(format!(
+            "jsscan-pipeline-warnings-{tag}-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).expect("open");
+        let id = format!("scan-{tag}");
+        let options: jsscan_core::model::Options =
+            serde_json::from_value(serde_json::json!({ "domain": "a.test" })).expect("options");
+        store.create_scan(&id, &options).expect("create");
+        (store, id)
+    }
+
+    #[test]
+    fn appending_warnings_keeps_what_an_earlier_stage_already_stored() {
+        let (store, id) = store_with_scan("append");
+        store
+            .set_warnings(&id, Some(&["enum: first".to_string()]))
+            .expect("seed");
+
+        append_warnings(&store, &id, &["crawl: second".to_string()]);
+
+        assert_eq!(
+            store.warnings(&id).expect("read"),
+            vec!["enum: first".to_string(), "crawl: second".to_string()],
+            "a later stage must extend the list, never replace it"
+        );
+    }
+
+    #[test]
+    fn appending_the_same_warning_twice_stores_it_once() {
+        let (store, id) = store_with_scan("dedupe");
+
+        append_warnings(&store, &id, &["crawl: stall".to_string()]);
+        append_warnings(&store, &id, &["crawl: stall".to_string()]);
+
+        assert_eq!(
+            store.warnings(&id).expect("read"),
+            vec!["crawl: stall".to_string()],
+            "a resume that re-stalls at the same gate must not grow the list"
+        );
+    }
+
+    #[test]
+    fn appending_several_warnings_adds_the_new_ones_in_order() {
+        let (store, id) = store_with_scan("batch");
+        store
+            .set_warnings(&id, Some(&["first".to_string(), "second".to_string()]))
+            .expect("seed");
+
+        append_warnings(
+            &store,
+            &id,
+            &["second".to_string(), "third".to_string(), "fourth".to_string()],
+        );
+
+        assert_eq!(
+            store.warnings(&id).expect("read"),
+            vec![
+                "first".to_string(),
+                "second".to_string(),
+                "third".to_string(),
+                "fourth".to_string()
+            ],
+            "existing order is kept and only genuinely new entries are added"
+        );
+    }
 }

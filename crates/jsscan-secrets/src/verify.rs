@@ -509,25 +509,44 @@ impl Check {
     }
 }
 
+/// The `(scheme, host)` a context URL names, lowercased and without a trailing dot.
+fn context_host(raw: &str) -> Option<(String, String)> {
+    let parsed = url::Url::parse(raw).ok()?;
+    let host = parsed.host_str()?.trim_end_matches('.').to_lowercase();
+    Some((parsed.scheme().to_lowercase(), host))
+}
+
 fn okta_endpoint(context: &Context) -> String {
     let raw = context
         .get("okta_domain")
         .map(|value| value.trim())
         .unwrap_or("");
-    let host = raw.strip_suffix('/').unwrap_or(raw);
-    if !host.starts_with("https://") && !host.starts_with("http://") {
+    let base = raw.strip_suffix('/').unwrap_or(raw);
+    // Okta is SaaS: the org lives under okta.com. The value comes from bundle
+    // text, so a crafted context must not aim the SSWS request elsewhere.
+    let Some((scheme, host)) = context_host(base) else {
+        return String::new();
+    };
+    if scheme != "https" || !host.ends_with(".okta.com") {
         return String::new();
     }
-    format!("{host}/api/v1/users/me")
+    format!("{base}/api/v1/users/me")
 }
 
 fn posthog_endpoint(context: &Context) -> String {
     let raw = context
         .get("posthog_host")
-        .map(String::as_str)
+        .map(|value| value.trim())
         .unwrap_or("");
-    let host = raw.strip_suffix('/').unwrap_or(raw);
-    format!("{host}/api/users/@me/")
+    let base = raw.strip_suffix('/').unwrap_or(raw);
+    let Some((scheme, host)) = context_host(base) else {
+        return String::new();
+    };
+    // A self-hosted instance is legitimate; the vendor's own site is not a stack.
+    if (scheme != "https" && scheme != "http") || host == "posthog.com" {
+        return String::new();
+    }
+    format!("{base}/api/users/@me/")
 }
 
 fn grafana_endpoint(context: &Context) -> String {
@@ -535,11 +554,18 @@ fn grafana_endpoint(context: &Context) -> String {
         .get("grafana_host")
         .map(|value| value.trim())
         .unwrap_or("");
-    let host = raw.strip_suffix('/').unwrap_or(raw);
-    if !host.starts_with("https://") && !host.starts_with("http://") {
+    let base = raw.strip_suffix('/').unwrap_or(raw);
+    let Some((scheme, host)) = context_host(base) else {
+        return String::new();
+    };
+    // Self-hosted Grafana is the normal case; the vendor's own host is never one.
+    if (scheme != "https" && scheme != "http")
+        || host == "grafana.com"
+        || host.ends_with(".grafana.com")
+    {
         return String::new();
     }
-    format!("{host}/api/user")
+    format!("{base}/api/user")
 }
 
 fn algolia_endpoint(context: &Context) -> String {

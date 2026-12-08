@@ -80,6 +80,10 @@ pub struct Host {
 pub struct Counts {
     pub total: i64,
     pub alive: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub alive_restricted: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub wildcard_clone: i64,
     pub dangling: i64,
     pub dns_only: i64,
     pub dead: i64,

@@ -90,16 +90,23 @@ pub fn template_literal_path(content: &str) -> String {
 }
 
 fn is_absolute(raw: &str) -> bool {
-    raw.starts_with("http://") || raw.starts_with("https://")
+    scheme_stripped(raw).len() != raw.len()
+}
+
+/// The URL without its scheme, or the input unchanged when it carries none.
+fn scheme_stripped(raw: &str) -> &str {
+    for scheme in ["https://", "http://", "wss://", "ws://"] {
+        if let Some(rest) = raw.strip_prefix(scheme) {
+            return rest;
+        }
+    }
+    raw
 }
 
 /// The host of an absolute URL: scheme stripped, userinfo dropped, port stripped,
 /// lowercased. IPv6 literals keep their brackets.
 fn hostname_of(raw: &str) -> String {
-    let rest = raw
-        .strip_prefix("https://")
-        .or_else(|| raw.strip_prefix("http://"))
-        .unwrap_or(raw);
+    let rest = scheme_stripped(raw);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let authority = authority.rsplit('@').next().unwrap_or(authority);
     let host = if let Some(stripped) = authority.strip_prefix('[') {
@@ -117,10 +124,7 @@ fn hostname_of(raw: &str) -> String {
 /// The path component; empty means the URL names a host and nothing to fetch.
 fn path_of(raw: &str) -> &str {
     let rest = if is_absolute(raw) {
-        let after_scheme = raw
-            .strip_prefix("https://")
-            .or_else(|| raw.strip_prefix("http://"))
-            .unwrap_or(raw);
+        let after_scheme = scheme_stripped(raw);
         match after_scheme.find(['/', '?', '#']) {
             Some(index) if after_scheme.as_bytes()[index] == b'/' => &after_scheme[index..],
             _ => "",

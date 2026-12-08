@@ -356,6 +356,65 @@ pub fn mark_evidence_verified(
     Ok(())
 }
 
+/// Record one mined route's confirmation verdict.
+///
+/// `verified=true` confirms the route exists (flips `unverified` off);
+/// `false` rejects it (404/410/405 or a soft-404 baseline match) — the row
+/// stays either way, so the URI tab can show what the server declared but
+/// does not serve. `status` is what the probe actually saw. The PK is
+/// `(scan_id, host, url, kind)`; `kind` is pinned so a same-URL page row can
+/// never be flipped by a route verdict.
+pub fn mark_route_verified(
+    store: &Store,
+    scan_id: &str,
+    host: &str,
+    url: &str,
+    verified: bool,
+    status: i64,
+) -> Result<()> {
+    store.db().execute(
+        "UPDATE scan_urls SET unverified=?1, status_code=?2 WHERE scan_id=?3 AND host=?4 AND url=?5 AND kind='route'",
+        rusqlite::params![i64::from(!verified), status, scan_id, host, url],
+    )?;
+    Ok(())
+}
+
+/// Record the status a route probe saw without touching `unverified`: the
+/// row was asked about but not answered distinctly (429/5xx/transport), so
+/// it stays a candidate with the evidence of the attempt.
+pub fn set_route_probe_status(
+    store: &Store,
+    scan_id: &str,
+    host: &str,
+    url: &str,
+    status: i64,
+) -> Result<()> {
+    store.db().execute(
+        "UPDATE scan_urls SET status_code=?1 WHERE scan_id=?2 AND host=?3 AND url=?4 AND kind='route'",
+        rusqlite::params![status, scan_id, host, url],
+    )?;
+    Ok(())
+}
+
+/// Record a WebSocket handshake verdict on a `ws-discovery` route row.
+///
+/// `kind='route'` is pinned so a same-URL page row can never be written: the
+/// verdict belongs to the discovered endpoint, not to whatever page shares its
+/// path.
+pub fn set_ws_status(
+    store: &Store,
+    scan_id: &str,
+    host: &str,
+    url: &str,
+    status: &str,
+) -> Result<()> {
+    store.db().execute(
+        "UPDATE scan_urls SET ws_status=?1 WHERE scan_id=?2 AND host=?3 AND url=?4 AND kind='route'",
+        rusqlite::params![status, scan_id, host, url],
+    )?;
+    Ok(())
+}
+
 /// Record one active-verification verdict and the reason behind it.
 ///
 /// A verified pair is promoted to `critical`; a checked pair keeps its severity (the JS
@@ -390,6 +449,41 @@ pub fn set_secret_verdict(
         ],
     )?;
     Ok(updated)
+}
+
+/// Record an opt-in LLM judge verdict on one secret row.
+///
+/// A proposal, never a confirmation: `verified` is untouched. The reason
+/// carries the model's one-line justification (and confidence) so the row
+/// stays auditable in the UI. Returns rows updated.
+pub fn set_secret_judge_verdict(
+    store: &crate::store::Store,
+    scan_id: &str,
+    secret_type: &str,
+    value: &str,
+    verdict: &str,
+    reason: &str,
+) -> Result<usize> {
+    let updated = store.db().execute(
+        "UPDATE scan_secrets SET judge_verdict=?, judge_reason=? WHERE scan_id=? AND type=? AND value=?",
+        rusqlite::params![verdict, reason, scan_id, secret_type, value],
+    )?;
+    Ok(updated)
+}
+
+/// How many rows of a scan carry a judge verdict, by label.
+pub fn secret_judge_counts(store: &crate::store::Store, scan_id: &str) -> Result<(i64, i64, i64, i64)> {
+    let conn = store.read_db();
+    let counts = conn.query_row(
+        "SELECT COALESCE(SUM(CASE WHEN judge_verdict != '' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN judge_verdict = 'credential' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN judge_verdict = 'publishable' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN judge_verdict = 'noise' THEN 1 ELSE 0 END), 0)
+         FROM scan_secrets WHERE scan_id=?",
+        [scan_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    Ok(counts)
 }
 
 /// Turn the opt-in live credential check on or off for a scan.

@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use crate::archive::{commoncrawl, wayback_cdx};
-use crate::archived::{archive_rows, list_archived};
+use crate::archived::{archive_rows, list_archived, MAX_BODIES, MAX_BYTES};
 use crate::collect::collect_openapi;
 use crate::hostlists::{certspotter, rapiddns, urlscan};
 use crate::openapi::Row;
@@ -22,7 +22,6 @@ pub type Get<'a> = dyn FnMut(&str, &[(String, String)]) -> Result<(u16, Vec<u8>)
 pub const WAYBACK_CDX: &str = "https://web.archive.org/cdx/search/cdx";
 pub const WAYBACK_REPLAY: &str = "https://web.archive.org/web";
 pub const COMMONCRAWL_INDEX: &str = "https://index.commoncrawl.org";
-const MAX_ARCHIVE_BODIES: usize = 40;
 const ARCHIVE_USER_AGENT: &str = "jsscan-archive/1.0 (authorized security assessment)";
 
 /// Bounds one collection run.
@@ -283,10 +282,21 @@ pub fn collect_archived_bodies(
     let list = list_archived(limit, &body);
     warnings.extend(list.warnings);
 
+    let mut bytes = 0usize;
     for item in list.items.iter().take(max_bodies) {
         let url = item.replay_url();
         match get(&url, &[("user-agent".into(), ARCHIVE_USER_AGENT.into())]) {
-            Ok((200, body)) => bundles.push((item.clone(), body)),
+            Ok((200, body)) => {
+                if body.len() > MAX_BYTES || bytes + body.len() > MAX_BYTES {
+                    warnings.push(format!(
+                        "archived: {} byte budget exhausted at {}",
+                        MAX_BYTES, item.original
+                    ));
+                    break;
+                }
+                bytes += body.len();
+                bundles.push((item.clone(), body));
+            }
             Ok((status, _)) => warnings.push(format!("archived {}: HTTP {status}", item.original)),
             Err(error) => warnings.push(format!("archived {}: {error}", item.original)),
         }
@@ -319,10 +329,21 @@ fn collect_archived(opts: &CollectOptions, get: &mut Get<'_>) -> Collected {
     };
     let list = list_archived(limit, &body);
     let mut bundles: Vec<(crate::archived::ArchivedItem, usize)> = Vec::new();
-    for item in list.items.iter().take(MAX_ARCHIVE_BODIES) {
+    let mut bytes = 0usize;
+    for item in list.items.iter().take(MAX_BODIES) {
         let url = item.replay_url();
         match get(&url, &[("user-agent".into(), ARCHIVE_USER_AGENT.into())]) {
-            Ok((200, body)) => bundles.push((item.clone(), body.len())),
+            Ok((200, body)) => {
+                if body.len() > MAX_BYTES || bytes + body.len() > MAX_BYTES {
+                    out.warnings.push(format!(
+                        "archived: {} byte budget exhausted at {}",
+                        MAX_BYTES, item.original
+                    ));
+                    break;
+                }
+                bytes += body.len();
+                bundles.push((item.clone(), body.len()));
+            }
             Ok((status, _)) => out
                 .warnings
                 .push(format!("archived {}: HTTP {status}", item.original)),
@@ -335,4 +356,40 @@ fn collect_archived(opts: &CollectOptions, get: &mut Get<'_>) -> Collected {
     out.rows.append(&mut parsed.rows);
     out.warnings.append(&mut parsed.warnings);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cdx() -> Vec<u8> {
+        br#"[["timestamp","original","mimetype","digest"],
+["20240101000000","https://app.test/a.js","text/javascript","aa"],
+["20240102000000","https://app.test/b.js","text/javascript","bb"]]"#
+            .to_vec()
+    }
+
+    #[test]
+    fn the_archive_body_pass_enforces_its_byte_budget() {
+        assert_eq!(list_archived(10, &cdx()).items.len(), 2);
+        let mut served = 0;
+        let mut get = |url: &str, _headers: &[(String, String)]| -> Result<(u16, Vec<u8>), String> {
+            if url.contains("cdx") {
+                return Ok((200, cdx()));
+            }
+            served += 1;
+            // 5 MiB then 4 MiB: the second would cross the 8 MiB pass budget.
+            let size = if served == 1 { 5 << 20 } else { 4 << 20 };
+            Ok((200, vec![b'x'; size]))
+        };
+        let (bundles, warnings) = collect_archived_bodies("app.test", 10, 10, &mut get);
+        assert_eq!(bundles.len(), 1, "the second body must not be kept");
+        assert_eq!(bundles[0].1.len(), 5 << 20);
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("byte budget exhausted")),
+            "{warnings:?}"
+        );
+    }
 }

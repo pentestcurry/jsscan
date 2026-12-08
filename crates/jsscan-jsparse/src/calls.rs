@@ -77,6 +77,20 @@ pub fn is_worker_call(callee: &str) -> bool {
         || callee == "SharedWorker"
 }
 
+/// Does this callee open a realtime channel?
+///
+/// `new WebSocket(url)`, `new EventSource(url)` and socket.io's `io(url)` are the
+/// three the Go crawler recorded as `ws-discovery`. They are not request calls: an
+/// HTTP GET cannot confirm them, so their rows stay unverified until the opt-in
+/// handshake probe runs.
+pub fn is_realtime_call(callee: &str) -> bool {
+    let callee = callee.trim();
+    matches!(
+        callee,
+        "WebSocket" | "EventSource" | "io" | "window.io" | "window.WebSocket" | "window.EventSource"
+    )
+}
+
 /// `XMLHttpRequest.prototype.open(method, url)` puts the verb first and the URL
 /// second; every other request call puts the URL first.
 pub fn open_call_arguments(method_first: bool) -> (usize, usize) {

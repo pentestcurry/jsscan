@@ -465,6 +465,10 @@ pub const ADDED_COLUMNS: &[&str] = &[
     // distinct scans hold the same value. Typed detectors stay 0; the Secrets
     // tab sorts repeats last. The stored value is never modified.
     r#"ALTER TABLE scan_secrets ADD COLUMN domain_count INTEGER NOT NULL DEFAULT 0"#,
+    // Opt-in LLM judge verdict + reason (2026-12-07). A proposal, never a
+    // confirmation; empty means never judged.
+    r#"ALTER TABLE scan_secrets ADD COLUMN judge_verdict TEXT NOT NULL DEFAULT ''"#,
+    r#"ALTER TABLE scan_secrets ADD COLUMN judge_reason TEXT NOT NULL DEFAULT ''"#,
     // Which identity the differential replay compared the primary against. A
     // role-versus-role replay is an IDOR test; an unauthenticated one is a
     // broken-access-control test, and a reader cannot tell them apart without

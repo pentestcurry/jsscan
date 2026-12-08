@@ -254,12 +254,16 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/api/scans/{}/module-exports", &["GET"]),
     ("/api/scans/{}/source-names", &["GET"]),
     ("/api/scans/{}/verify-secrets", &["POST"]),
+    ("/api/scans/{}/judge-secrets", &["POST"]),
     ("/api/vdp", &["GET"]),
     ("/api/vdp/{}", &["GET"]),
     ("/api/agent/model", &["GET", "POST"]),
     ("/api/agent/state", &["GET"]),
     ("/api/agent/heartbeat", &["POST"]),
     ("/api/agent/events", &["GET", "POST", "DELETE"]),
+    ("/api/agent/chat", &["POST"]),
+    ("/api/agent/policy", &["GET", "POST"]),
+    ("/api/agent/arm", &["POST"]),
 ];
 
 /// Route a request without a store. The stateful entry point is `App::handle`; this is
@@ -270,12 +274,12 @@ pub fn handle(request: &Request) -> Response {
 
 /// The security headers every response carries. The SPA loads no inline scripts,
 /// so `script-src 'self'` costs nothing; `frame-ancestors 'none'` closes
-/// clickjacking; the rest is baseline hygiene. `style-src` keeps the Google
-/// Fonts import and the inline style attributes the shell ships with.
+/// clickjacking; fonts and styles are self-hosted. `style-src` keeps the inline
+/// style attributes the shell ships with.
 pub const SECURITY_HEADERS: &[(&str, &str)] = &[
     (
         "Content-Security-Policy",
-        "default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com 'unsafe-inline'; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
     ),
     ("X-Content-Type-Options", "nosniff"),
     ("Referrer-Policy", "no-referrer"),
@@ -531,6 +535,7 @@ mod tests {
 }
 
 pub mod agent;
+pub mod agent_loop;
 pub mod agent_models;
 pub mod app;
 pub mod diff;

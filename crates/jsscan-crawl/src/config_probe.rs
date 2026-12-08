@@ -5,10 +5,12 @@
 //! alone cannot reach it. These paths are requested once per seeded host on top of whatever
 //! the crawl found.
 //!
-//! Two budgets keep the guesswork honest: 64 paths per host and 600 per scan (an unlimited
+//! Two budgets keep the guesswork honest: 128 paths per host and 600 per scan (an unlimited
 //! crawl lifts the latter). The base list costs every host the same; the conditional sets are
 //! added only when the root page's headers or body name the stack, so a plain host pays for
-//! nothing it cannot serve.
+//! nothing it cannot serve. The per-host cap must cover the base plus every set (117 today):
+//! a cap below that silently drops the tail of a matched set, which is where the
+//! credential-bearing paths sit.
 
 /// The config and secret files deployments leak most often.
 pub const CONFIG_PROBE_PATHS: [&str; 47] = [
@@ -170,8 +172,11 @@ pub const CONFIG_PROBE_SETS: [(&str, &[&str]); 7] = [
     ),
 ];
 
-/// The per-host budget.
-pub const MAX_CONFIG_PROBES_PER_HOST: usize = 64;
+/// The per-host budget: the base list plus every conditional set (47 + 70 = 117),
+/// rounded up. The run cap below is the real bound on a multi-host scan; this one
+/// only has to be large enough that a fingerprint-matched host is not truncated
+/// before its most credential-bearing paths.
+pub const MAX_CONFIG_PROBES_PER_HOST: usize = 128;
 /// The per-scan budget, so a 500-host enumeration cannot become 20,000 guesses.
 pub const MAX_CONFIG_PROBES_PER_RUN: usize = 600;
 /// Deliberate guesses queue behind everything the crawl actually found.
@@ -351,12 +356,23 @@ mod tests {
     }
 
     #[test]
-    fn the_per_host_cap_is_the_last_word() {
-        // Every set at once still fits under 64 today; if the tables grow, the cap holds.
+    fn a_host_matching_every_set_keeps_every_conditional_path() {
         let paths = paths_for(
-            &head(&[("server", "github.com"), ("x-application-context", "x")]),
+            &head(&[
+                ("server", "github.com"),
+                ("x-application-context", "x"),
+                ("x-github-actions", "run"),
+            ]),
             "__NEXT_DATA__ /_nuxt/ graphql apollo vite/client index of /",
         );
+        let conditional: usize = CONFIG_PROBE_SETS.iter().map(|(_, set)| set.len()).sum();
+        assert_eq!(
+            paths.len(),
+            CONFIG_PROBE_PATHS.len() + conditional,
+            "a fully fingerprinted host must not lose the tail of a set"
+        );
+        assert!(paths.contains(&"/.git-credentials".to_string()));
+        assert!(paths.contains(&"/CI/config.yml".to_string()));
         assert!(paths.len() <= MAX_CONFIG_PROBES_PER_HOST);
     }
 

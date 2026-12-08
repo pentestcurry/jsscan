@@ -13,7 +13,9 @@ anyhow.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 jsscan-vdp = { path = "../jsscan-vdp" }
+jsscan-store = { path = "../jsscan-store" }
 
 [dev-dependencies]
 jsscan-core = { path = "../jsscan-core" }

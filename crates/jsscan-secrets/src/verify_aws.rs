@@ -28,8 +28,7 @@ pub const STS_ENDPOINT: &str = "https://sts.amazonaws.com/";
 pub const REGION: &str = "us-east-1";
 pub const SERVICE: &str = "sts";
 pub const PAYLOAD: &str = "Action=GetCallerIdentity&Version=2011-06-15";
-const CONTENT_TYPE: &str = "application/x-www-form-urlencoded; charset=utf-8";
-const SIGNED_HEADERS: &str = "content-type;host;x-amz-date";
+const SIGNED_HEADERS: &str = "host;x-amz-date";
 
 /// The UTC fields SigV4 needs from a clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,15 +113,16 @@ pub fn verify_pair(
     }
 
     let (amz_date, authorization) = signed_headers(access_key, secret_key, timestamp);
+    // GET, not POST: the STS Query API accepts the action as a query string,
+    // and a read-only probe should be a read.
     let request = ProbeRequest {
-        method: "POST".to_string(),
-        url: STS_ENDPOINT.to_string(),
+        method: "GET".to_string(),
+        url: format!("{STS_ENDPOINT}?{PAYLOAD}"),
         headers: vec![
-            ("Content-Type".to_string(), CONTENT_TYPE.to_string()),
             ("X-Amz-Date".to_string(), amz_date),
             ("Authorization".to_string(), authorization),
         ],
-        body: PAYLOAD.as_bytes().to_vec(),
+        body: Vec::new(),
     };
 
     let Some(response) = transport.send(&request) else {
@@ -144,8 +144,9 @@ pub fn verify_pair(
 
 /// The `X-Amz-Date` value and the `Authorization` header for this pair.
 ///
-/// One form-encoded POST, no query string, no session token: exactly what
-/// `sts:GetCallerIdentity` requires and no more.
+/// One GET: the action parameters are the canonical query string, the body is
+/// empty so the payload hash is SHA-256 of nothing, and only host + x-amz-date
+/// are signed — exactly what `sts:GetCallerIdentity` requires and no more.
 pub fn signed_headers(
     access_key: &str,
     secret_key: &str,
@@ -154,12 +155,10 @@ pub fn signed_headers(
     let amz_date = timestamp.amz_date();
     let date_stamp = timestamp.date_stamp();
 
-    let payload_hash = sha256_hex(PAYLOAD.as_bytes());
-    let canonical_headers =
-        format!("content-type:{CONTENT_TYPE}\nhost:{STS_HOST}\nx-amz-date:{amz_date}\n");
+    let payload_hash = sha256_hex(b"");
+    let canonical_headers = format!("host:{STS_HOST}\nx-amz-date:{amz_date}\n");
     let canonical_request =
-        format!("POST\n/\n\n{canonical_headers}\n{SIGNED_HEADERS}\n{payload_hash}");
-
+        format!("GET\n/\n{PAYLOAD}\n{canonical_headers}\n{SIGNED_HEADERS}\n{payload_hash}");
     let scope = format!("{date_stamp}/{REGION}/{SERVICE}/aws4_request");
     let string_to_sign = format!(
         "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
@@ -262,7 +261,7 @@ mod tests {
 
         assert_eq!(amz_date, "20240102T030405Z");
         assert!(authorization.starts_with(
-            "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20240102/us-east-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature="
+            "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20240102/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-date, Signature="
         ));
         let signature = authorization
             .rsplit("Signature=")
@@ -337,9 +336,9 @@ mod tests {
         assert_eq!(detail, "sts:GetCallerIdentity accepted the pair");
 
         let request = fake.last.expect("sent");
-        assert_eq!(request.method, "POST");
-        assert_eq!(request.url, STS_ENDPOINT);
-        assert_eq!(request.body, PAYLOAD.as_bytes());
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.url, format!("{STS_ENDPOINT}?{PAYLOAD}"));
+        assert!(request.body.is_empty(), "a read-only probe sends no body");
     }
 
     #[test]

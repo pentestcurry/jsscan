@@ -152,7 +152,7 @@ pub fn trim_chars(value: &str, max: usize) -> String {
     out
 }
 
-fn now_unix() -> i64 {
+pub fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)

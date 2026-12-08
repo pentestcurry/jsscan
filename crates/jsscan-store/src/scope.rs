@@ -10,6 +10,31 @@
 
 use jsscan_core::model::{HostRow, HostSummary};
 
+/// The hosts of `hosts` that the derived published scope excludes, as a
+/// plain exclusion list (ready to union with the operator's own).
+///
+/// Derivation is traffic-monotonic and read-only: it classifies the rows a
+/// scan already holds, so a scan that ran before its record was derived
+/// still shows the boundary the record publishes. An empty derivation
+/// (nothing machine-readable in the record) excludes nothing — "empty
+/// scope" means proceed, never exclude everything.
+pub fn derived_exclusions(
+    domain: &str,
+    hosts: &[jsscan_core::model::HostRow],
+    record: Option<&jsscan_vdp::Record>,
+) -> Vec<String> {
+    let Some(record) = record else {
+        return Vec::new();
+    };
+    let scope = jsscan_vdp::derive_host_scope(record, domain);
+    if scope.empty() {
+        return Vec::new();
+    }
+    let names: Vec<String> = hosts.iter().map(|host| host.host.clone()).collect();
+    let (_kept, excluded) = scope.classify_hosts(domain, &names);
+    excluded
+}
+
 /// Mark hosts matched by the operator's exclusion list.
 ///
 /// The match is exact on the lowercased host: an exclusion of `a.example.com`

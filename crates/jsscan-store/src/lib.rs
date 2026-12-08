@@ -43,9 +43,11 @@ pub use read_evidence::{
 pub use read_findings::{load_findings, load_findings_with_rollup, FindingRollup};
 pub use read_scan::{
     auth_configured, auth_cookies, evidence_count, load_exclusions, load_hosts, load_names,
-    load_nuclei, load_params, scan_domain,
+    load_nuclei, load_params, load_params_limited, scan_domain,
 };
-pub use read_secrets::{load_secrets, secret_rollup, secret_verdict_counts};
+pub use read_secrets::{
+    load_secrets, load_secrets_limited, secret_rollup, secret_verdict_counts, SecretFilter,
+};
 pub use read_table::{load_module_exports, load_source_names, load_table};
 pub use read_url_page::{
     apply_url_exclusions, get_url_page, get_url_page_by_host, mark_unscanned_urls, UrlPageArgs,
@@ -56,12 +58,13 @@ pub use read_urls::{
 };
 pub use scans::{clear_crawl, delete_scan, save_crawl_summary, SCAN_SCOPED_TABLES};
 pub use schedule::MAX_CRAWL_FRONTIER_ITEMS;
-pub use scope::{apply_host_exclusions, host_summary};
+pub use scope::{apply_host_exclusions, derived_exclusions, host_summary};
 pub use store::{Db, ReadPool, Store};
 pub use store_sources::{source_reliability, SourceReliabilityEntry};
 pub use vdp::{StoredVdpRecord, VdpRecordSummary};
 pub use write::{
     insert_evidence, insert_module_exports, insert_source_names, mark_evidence_verified,
-    merge_names, record_evidence_run, set_enum_summary, BatchWriter, ModuleExportRow,
-    DEFAULT_BATCH_SIZE, DEFAULT_FLUSH_INTERVAL,
+    mark_route_verified, merge_names, record_evidence_run, set_enum_summary,
+    set_route_probe_status, BatchWriter, ModuleExportRow, DEFAULT_BATCH_SIZE,
+    DEFAULT_FLUSH_INTERVAL,
 };

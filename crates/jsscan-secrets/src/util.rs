@@ -113,10 +113,59 @@ pub fn valid_password_value(value: &str) -> bool {
     }
     // A printf-style placeholder ("%filtered%", "%s%") or a JS call fragment
     // (").concat(encodeURIComponent(e),") is template/source text, not a secret.
-    if password_template(value) || value.contains('(') || value.contains(')') {
+    // A bare "(" or ")" is fine — real passwords carry them; only call-shaped
+    // text is rejected (Go's looksLikeJSFragment mirrors this).
+    if password_template(value) || looks_like_js_fragment(value) {
         return false;
     }
     validate_not_placeholder(value)
+}
+
+/// Whether the value is JavaScript source text rather than a secret: a method
+/// call on a call result (`").concat("`), any `".name("` call shape, a bare
+/// encoder global, or template/arrow syntax. Parens alone do not qualify —
+/// `p@ss(word)` is a plausible password.
+pub fn looks_like_js_fragment(value: &str) -> bool {
+    if value.contains("=>") || value.contains("${") {
+        return true;
+    }
+    for name in [
+        "atob(",
+        "btoa(",
+        "encodeURI(",
+        "encodeURIComponent(",
+        "decodeURI(",
+        "decodeURIComponent(",
+    ] {
+        if value.contains(name) {
+            return true;
+        }
+    }
+    let bytes = value.as_bytes();
+    for i in 0..bytes.len().saturating_sub(1) {
+        if bytes[i] == b')' {
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'.' {
+                return true;
+            }
+        }
+        if bytes[i] == b'.' {
+            let mut j = i + 1;
+            let start = j;
+            while j < bytes.len()
+                && (bytes[j] == b'_' || bytes[j] == b'$' || bytes[j].is_ascii_alphanumeric())
+            {
+                j += 1;
+            }
+            if j - start >= 2 && j < bytes.len() && bytes[j] == b'(' {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether the value is entirely a `%name%` placeholder.

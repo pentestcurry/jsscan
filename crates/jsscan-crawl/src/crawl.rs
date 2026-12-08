@@ -82,7 +82,7 @@ pub fn crawl(
         stop,
         workers,
         |url| fetch(url, profile, user_agent),
-        |url, fetched| discover(url, fetched, robots, 0),
+        |url, fetched, parent_depth| discover(url, fetched, robots, parent_depth),
     )
 }
 

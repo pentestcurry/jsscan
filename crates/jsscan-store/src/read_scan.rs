@@ -19,7 +19,8 @@
 
 use anyhow::Result;
 use jsscan_core::model::{HostRow, NameRow, NucleiResultRow, ParamRow, ScanShell};
-use rusqlite::{OptionalExtension, Row};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{params_from_iter, OptionalExtension, Row};
 use serde_json::{json, Map, Value};
 
 use crate::read_secrets::secret_rollup;
@@ -127,39 +128,93 @@ pub fn load_exclusions(store: &Store, scan_id: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
+const PARAM_COLUMNS: &str =
+    "host, param_name, source_url, param_type, http_method, endpoint, body_shape,
+     content_type, bound, value_kind, occurrences";
+
+fn param_from_row(scan_id: &str, row: &Row<'_>) -> rusqlite::Result<ParamRow> {
+    let mut param = ParamRow {
+        scan_id: scan_id.to_string(),
+        host: read_text(row, 0)?,
+        param_name: read_text(row, 1)?,
+        source_url: read_text(row, 2)?,
+        param_type: read_text(row, 3)?,
+        http_method: read_text(row, 4)?,
+        endpoint: read_text(row, 5)?,
+        body_shape: read_text(row, 6)?,
+        content_type: read_text(row, 7)?,
+        bound: row.get::<_, i64>(8)? != 0,
+        value_kind: read_text(row, 9)?,
+        occurrences: row.get::<_, i64>(10)?.max(0) as u32,
+        ..ParamRow::default()
+    };
+    param.skeleton = skeleton_for(&param);
+    Ok(param)
+}
+
 /// The stored parameter rows, without the read-side verb backfill or skeleton.
 pub fn load_params(store: &Store, scan_id: &str) -> Result<Vec<ParamRow>> {
     let conn = store.read_db();
-    let mut stmt = conn.prepare(
-        "SELECT host, param_name, source_url, param_type, http_method, endpoint, body_shape,
-                content_type, bound, value_kind, occurrences
-         FROM scan_params WHERE scan_id=? ORDER BY host, param_name, endpoint",
-    )?;
-    let rows = stmt.query_map([scan_id], |row| {
-        let mut param = ParamRow {
-            scan_id: scan_id.to_string(),
-            host: read_text(row, 0)?,
-            param_name: read_text(row, 1)?,
-            source_url: read_text(row, 2)?,
-            param_type: read_text(row, 3)?,
-            http_method: read_text(row, 4)?,
-            endpoint: read_text(row, 5)?,
-            body_shape: read_text(row, 6)?,
-            content_type: read_text(row, 7)?,
-            bound: row.get::<_, i64>(8)? != 0,
-            value_kind: read_text(row, 9)?,
-            occurrences: row.get::<_, i64>(10)?.max(0) as u32,
-            ..ParamRow::default()
-        };
-        param.skeleton = skeleton_for(&param);
-        Ok(param)
-    })?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {PARAM_COLUMNS} FROM scan_params WHERE scan_id=? \
+         ORDER BY host, param_name, endpoint"
+    ))?;
+    let rows = stmt.query_map([scan_id], |row| param_from_row(scan_id, row))?;
 
     let mut out = Vec::new();
     for row in rows {
         out.push(row?);
     }
     Ok(out)
+}
+
+/// `(total, rows)` for the filtered, paged read `jsscan_params` needs: the
+/// filters and the page run in SQL instead of materialising every stored row.
+pub fn load_params_limited(
+    store: &Store,
+    scan_id: &str,
+    host_filter: &str,
+    type_filter: &str,
+    offset: i64,
+    limit: i64,
+) -> Result<(i64, Vec<ParamRow>)> {
+    let mut where_clause = "scan_id=?".to_string();
+    let mut values: Vec<SqlValue> = vec![SqlValue::Text(scan_id.to_string())];
+    if !host_filter.is_empty() {
+        where_clause.push_str(" AND host LIKE ? ESCAPE '\\'");
+        let escaped = host_filter
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        values.push(SqlValue::Text(format!("%{escaped}%")));
+    }
+    if !type_filter.is_empty() {
+        where_clause.push_str(" AND param_type=?");
+        values.push(SqlValue::Text(type_filter.to_string()));
+    }
+
+    let conn = store.read_db();
+    let total: i64 = conn.query_row(
+        &format!("SELECT COUNT(*) FROM scan_params WHERE {where_clause}"),
+        params_from_iter(values.iter()),
+        |row| row.get(0),
+    )?;
+
+    let mut page_values = values;
+    page_values.push(SqlValue::Integer(limit.max(1)));
+    page_values.push(SqlValue::Integer(offset.max(0)));
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {PARAM_COLUMNS} FROM scan_params WHERE {where_clause} \
+         ORDER BY host, param_name, endpoint LIMIT ? OFFSET ?"
+    ))?;
+    let rows = stmt.query_map(params_from_iter(page_values.iter()), |row| {
+        param_from_row(scan_id, row)
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok((total, out))
 }
 
 /// Go's `SkeletonFor`: the request a reader would send to exercise this parameter.
@@ -410,14 +465,17 @@ pub fn get_scan_shell(store: &Store, scan_id: &str) -> Result<ScanShell> {
     )?;
     let evidence = evidence_count(store, scan_id)?;
     let rollup = secret_rollup(store, scan_id)?;
-    let excluded = load_exclusions(store, scan_id)?;
+    let stored_excluded = load_exclusions(store, scan_id)?;
     let url_excluded = load_url_exclusions(store, scan_id)?;
     let url_scope = summarize_urls(store, scan_id, &url_excluded)?;
 
     // The summary is computed from marked rows, the same way the URL scope read
-    // decides in-scope, so the two numbers cannot disagree.
-    let marked_hosts =
-        crate::scope::apply_host_exclusions(load_host_statuses(store, scan_id)?, &excluded);
+    // decides in-scope, so the two numbers cannot disagree. The stored list is
+    // unioned with the derived published scope at read time (see
+    // `effective_exclusions`), so older scans honour env-label rules too.
+    let statuses = load_host_statuses(store, scan_id)?;
+    let excluded = effective_exclusions(store, &scan.domain, &statuses, &stored_excluded);
+    let marked_hosts = crate::scope::apply_host_exclusions(statuses, &excluded);
     let summary = crate::scope::host_summary(&marked_hosts);
 
     Ok(ScanShell {
@@ -440,6 +498,36 @@ pub fn get_scan_shell(store: &Store, scan_id: &str) -> Result<ScanShell> {
         url_scope,
         host_summary: summary,
     })
+}
+
+/// The stored authorisation record for `domain`, parsed — or `None` when
+/// nothing was ever looked up. A corrupt row reads as absent: derivation is
+/// a display aid at read time, never a load-bearing failure.
+fn stored_record(store: &Store, domain: &str) -> Option<jsscan_vdp::Record> {
+    let stored = store.get_vdp_record(domain).ok()??;
+    serde_json::from_slice(&stored.record_json).ok()
+}
+
+/// The exclusion list a read should mark with: the operator's stored list
+/// unioned with the hosts the derived published scope excludes.
+///
+/// Derivation runs at read time so a scan that predates its record (or ran
+/// before the env-label rules landed) still displays the boundary the
+/// record publishes. It only ever adds exclusions — traffic-monotonic.
+fn effective_exclusions(
+    store: &Store,
+    domain: &str,
+    hosts: &[HostRow],
+    stored: &[String],
+) -> Vec<String> {
+    let mut out: Vec<String> = stored.to_vec();
+    let record = stored_record(store, domain);
+    for host in crate::scope::derived_exclusions(domain, hosts, record.as_ref()) {
+        if !out.contains(&host) {
+            out.push(host);
+        }
+    }
+    out
 }
 
 /// The scan's domain, or `None` when the id does not exist.
@@ -685,14 +773,21 @@ pub fn get_scan_shell_json(store: &Store, scan_id: &str) -> Result<Option<Value>
         serde_json::to_value(secret_rollup(store, scan_id)?)?,
     );
 
+    // Always present (0 included): the Evidence tab badge must be able to
+    // say "never collected" apart from "collected, found nothing" — the 0
+    // is itself the honest count when no run exists yet.
     let evidence = evidence_count(store, scan_id)?;
-    if evidence > 0 {
-        out.insert("evidence_count".into(), json!(evidence));
-    }
+    out.insert("evidence_count".into(), json!(evidence));
 
-    let excluded = load_exclusions(store, scan_id)?;
-    let marked =
-        crate::scope::apply_host_exclusions(load_host_statuses(store, scan_id)?, &excluded);
+    let stored_excluded = load_exclusions(store, scan_id)?;
+    let statuses = load_host_statuses(store, scan_id)?;
+    let scan_domain_str = out
+        .get("domain")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let excluded = effective_exclusions(store, &scan_domain_str, &statuses, &stored_excluded);
+    let marked = crate::scope::apply_host_exclusions(statuses, &excluded);
     out.insert("scope".into(), scope_stats(&marked, excluded.len()));
     out.insert(
         "host_summary".into(),
@@ -749,8 +844,15 @@ pub fn get_scan_full_json(store: &Store, scan_id: &str) -> Result<Option<Value>>
         return Ok(None);
     };
 
-    let excluded = load_exclusions(store, scan_id)?;
-    let marked_hosts = crate::scope::apply_host_exclusions(load_hosts(store, scan_id)?, &excluded);
+    let stored_excluded = load_exclusions(store, scan_id)?;
+    let all_hosts = load_hosts(store, scan_id)?;
+    let full_domain = shell
+        .get("domain")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let excluded = effective_exclusions(store, &full_domain, &all_hosts, &stored_excluded);
+    let marked_hosts = crate::scope::apply_host_exclusions(all_hosts, &excluded);
     let scope = scope_stats(&marked_hosts, excluded.len());
 
     let url_excluded = load_url_exclusions(store, scan_id)?;

@@ -12,6 +12,11 @@ use jsscan_enum::tools::{
 use jsscan_store::Store;
 use serde_json::{json, Map, Value};
 
+/// How long one `/api/tools` answer is reused. Availability comes from PATH
+/// lookups and a `nuclei -version` subprocess, so asking on every panel load
+/// costs more than the answer can change.
+pub const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
 pub fn handler(store: Option<&Store>) -> crate::Response {
     let reliability = match store {
         Some(store) => match jsscan_store::source_reliability(store, 20) {

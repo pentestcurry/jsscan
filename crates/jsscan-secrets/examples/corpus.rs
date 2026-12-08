@@ -6,7 +6,7 @@
 //! exact, or a credential-ish capture inside the row (DB-URL detectors capture the
 //! password, not the URL), or the row captured longer than it reported.
 //!
-//!   cargo run -q -p jsscan-secrets --example corpus -- internal/secrets/testdata/bench_self.csv
+//!   cargo run -q -p jsscan-secrets --example corpus -- crates/jsscan-secrets/testdata/bench_self.csv
 
 use std::collections::BTreeMap;
 
@@ -19,7 +19,7 @@ pR3Kx7TqWv2LbF9mZ4cNi6YhJsEoU1DgXcv8zQW0mXa5";
 fn main() -> std::io::Result<()> {
     let path = std::env::args()
         .nth(1)
-        .unwrap_or_else(|| "internal/secrets/testdata/bench_self.csv".to_string());
+        .unwrap_or_else(|| "crates/jsscan-secrets/testdata/bench_self.csv".to_string());
     let text = std::fs::read_to_string(&path)?;
 
     let (mut tp, mut fp, mut fn_, mut tn) = (0usize, 0usize, 0usize, 0usize);

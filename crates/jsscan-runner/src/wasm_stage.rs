@@ -58,6 +58,17 @@ pub fn scan(
             if !seen_secrets.insert((hit.type_name.to_string(), hit.value.clone())) {
                 continue;
             }
+            // Every SecretRow construction site runs the ingest enrichment:
+            // the syntactic role is a fact, and the source-map name (when one
+            // exists) is the stronger symbol path.
+            let site = jsscan_astsink::analyze_window(&hit.context, &hit.value);
+            let source_label =
+                crate::stages::source_name_label(&hit.context, &hit.value, names);
+            let symbol_path = if source_label.is_empty() {
+                site.prop_path.clone()
+            } else {
+                source_label
+            };
             let row = match serde_json::from_value::<jsscan_core::model::SecretRow>(json!({
                 "type": hit.type_name,
                 "value": hit.value,
@@ -68,11 +79,8 @@ pub fn scan(
                 "description": hit.description,
                 "entropy": hit.entropy,
                 "confidence": hit.confidence,
-                "enclosing_symbol_path": crate::stages::source_name_label(
-                    &hit.context,
-                    &hit.value,
-                    names,
-                ),
+                "ast_sink_type": site.sink,
+                "enclosing_symbol_path": symbol_path,
             })) {
                 Ok(row) => row,
                 Err(_) => continue,

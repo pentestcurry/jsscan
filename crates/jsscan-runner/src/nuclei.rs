@@ -23,8 +23,10 @@ use jsscan_nuclei::{
 use jsscan_store::Store;
 
 /// Bounds the pass so a scan always completes; whatever nuclei streamed before the cutoff
-/// is still saved.
-pub const STAGE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// is still saved. Ten minutes even under unlimited: an uncapped pass measured
+/// 1,166 targets at rate-limit 50 and froze a scan for ~25 minutes with no
+/// progress frames (2026-12-06) — the stage must end and say so.
+pub const STAGE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Eight targets fit the stage with room for the per-group process starts.
 pub const SMART_TARGET_CAP: usize = 8;
 
@@ -93,13 +95,15 @@ pub fn run_nuclei_pass_with(store: &Store, scan_id: &str, run: &mut EngineRunner
     options.options.rate_limit = 50;
     options.options.timeout = 10;
     if unlimited {
-        // No target cap and no stage timeout: the operator asked for the whole set.
+        // Unlimited lifts the small smart cap, not the stage bound: the whole
+        // prioritized set may run, but the timeout still ends the pass at ten
+        // minutes and whatever streamed is saved with a coverage note.
         options.options.max_targets = 0;
     }
 
     let control = RunControl {
         cancelled: Default::default(),
-        timeout: if unlimited { None } else { Some(STAGE_TIMEOUT) },
+        timeout: Some(STAGE_TIMEOUT),
     };
 
     let (result, stop) = scan_smart(

@@ -84,6 +84,7 @@ impl Store {
             .with_context(|| format!("open {}", open_path.display()))?;
         apply_pragmas(&conn, &open_path)?;
         migrate::migrate(&mut conn)?;
+        checkpoint_after_open(&conn, &open_path);
         harden_modes(&open_path);
         let reader = open_reader(&conn, &open_path);
 
@@ -124,6 +125,16 @@ impl Store {
     /// Whether the WAL read-only pool is active.
     pub fn has_reader_pool(&self) -> bool {
         self.inner.reader.is_some()
+    }
+
+    /// The live journal mode (`wal`, `truncate`, …), for health reporting.
+    /// A TRUNCATE-fallback store has no reader pool, so this answers "why are
+    /// reads slow?" without a log hunt. Empty when the query fails.
+    pub fn journal_mode(&self) -> String {
+        let conn = self.read_db();
+        conn.prepare_cached("PRAGMA journal_mode;")
+            .and_then(|mut stmt| stmt.query_row([], |row| row.get::<_, String>(0)))
+            .unwrap_or_default()
     }
 
     /// Copy a redirected working database back to its requested location.
@@ -258,6 +269,10 @@ fn apply_pragmas(conn: &Connection, path: &Path) -> Result<()> {
             // 64 MiB: on the 533 MB store the history and scan-open paths touch
             // a broad page set; a 32 MiB cache thrashed between the two views.
             "PRAGMA cache_size = -65536;",
+            // Cap the WAL after checkpoints. Without it the file only shrinks
+            // when SQLite decides to reset it, and a 214 MB WAL was measured on
+            // a store whose live data was 30 MB.
+            "PRAGMA journal_size_limit = 67108864;",
         ] {
             conn.execute_batch(pragma)
                 .with_context(|| format!("apply {pragma}"))?;
@@ -305,6 +320,35 @@ fn apply_pragmas(conn: &Connection, path: &Path) -> Result<()> {
             .with_context(|| format!("apply {pragma}"))?;
     }
     Ok(())
+}
+
+/// Fold a leftover WAL back into the main file after a restart.
+///
+/// The documented stop is SIGTERM, so a stopped server is a crashed server and its
+/// newest commits live in the WAL. Recovering them is mandatory; this checkpoint
+/// just moves them home and truncates the file, so the next open is cheap. It is
+/// bounded and best-effort: another process holding the database must not delay a
+/// CLI for the full 10 s writer timeout, and a `busy` answer is reported, never
+/// forced. The sidecars are never removed.
+fn checkpoint_after_open(conn: &Connection, path: &Path) {
+    let wal = sidecar(path, "-wal");
+    let size = fs::metadata(&wal).map(|meta| meta.len()).unwrap_or(0);
+    if size == 0 {
+        return;
+    }
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
+    match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
+        row.get::<_, i64>(0)
+    }) {
+        Ok(0) => {}
+        Ok(_) => eprintln!(
+            "store: WAL checkpoint busy; {} MiB still in {} (another process holds the database)",
+            size / (1024 * 1024),
+            wal.display()
+        ),
+        Err(error) => eprintln!("store: WAL checkpoint failed: {error}"),
+    }
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(10));
 }
 
 /// Open the read-only pool when the database is in WAL mode.
@@ -421,6 +465,17 @@ mod tests {
     }
 
     #[test]
+    fn the_wal_has_a_size_limit() {
+        let dir = TestDir::new();
+        let store = Store::open(dir.db_path()).expect("open");
+        let limit: i64 = store
+            .db()
+            .query_row("PRAGMA journal_size_limit;", [], |row| row.get(0))
+            .expect("journal size limit");
+        assert_eq!(limit, 64 * 1024 * 1024);
+    }
+
+    #[test]
     fn read_db_answers_from_the_reader_when_available() {
         let dir = TestDir::new();
         let store = Store::open(dir.db_path()).expect("open");
@@ -472,6 +527,13 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM scans", [], |row| row.get(0))
             .expect("count");
         assert_eq!(count, 1, "recovery is the point, not an inconvenience");
+        let wal_len = fs::metadata(sidecar(&dest, "-wal"))
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        assert_eq!(
+            wal_len, 0,
+            "a clean open folds the recovered WAL back and truncates it"
+        );
     }
 
     #[test]

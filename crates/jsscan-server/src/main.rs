@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use jsscan_net::client::{profile, Stage};
 use jsscan_runner::Queue;
+use jsscan_server::agent_loop::AgentRuntime;
 use jsscan_server::pi_supervisor::{resolve_pi_bin, PiSupervisor, PiSupervisorConfig};
 use jsscan_server::{App, Server};
 use jsscan_store::Store;
@@ -29,8 +30,12 @@ fn main() -> std::io::Result<()> {
     let mut path = "data/scans.db".to_string();
     let mut policy_path: Option<String> = None;
     let mut address: Option<String> = None;
+    // The agent runtime is in-process now (the direct-Ollama loop); the Pi
+    // subprocess is opt-in legacy. --pi-auto-policy keeps its meaning: load
+    // the policy file at startup. It defaults on so a GUI scan start's
+    // auto-draft is picked up without a manual reload step.
     let mut pi_autostart = false;
-    let mut pi_auto_policy = false;
+    let mut pi_auto_policy = true;
     let mut pi_bin = String::new();
     let mut pi_model = String::new();
     let mut pi_log = String::new();
@@ -146,9 +151,40 @@ fn main() -> std::io::Result<()> {
     // DoH resolution, TLS analysis, the port sweep, takeover and ECH.
     jsscan_runner::live::enable_live_full_check(true);
 
-    let mut app = App::with_queue(store, queue).with_hub(hub);
+    let mut app = App::with_queue(store.clone(), queue.clone()).with_hub(hub);
     if let Some(policy_path) = &policy_path {
         app = app.with_policy_path(policy_path);
+    }
+    // The direct-Ollama agent runtime (the Pi replacement): chat, policy
+    // load/arm, and the nine jsscan tools. It shares the app's store clone,
+    // queue and heartbeat state, and reads the model selection per turn.
+    {
+        let policy_abs = std::path::absolute(app.policy_path())
+            .unwrap_or_else(|_| std::path::PathBuf::from(app.policy_path()));
+        let runtime = AgentRuntime::new(
+            Some(store.clone()),
+            Some(queue.clone()),
+            policy_abs,
+            std::path::Path::new(&path)
+                .parent()
+                .map(|parent| parent.join("vdp").display().to_string())
+                .unwrap_or_else(|| "data/vdp".to_string()),
+            app.agent_state(),
+        );
+        // Auto-load the policy when one is already on disk: the supervisor's
+        // --pi-auto-policy re-ack, without a process to prompt.
+        if pi_auto_policy {
+            match runtime.load_policy() {
+                Ok(_) => eprintln!("agent: policy loaded from {}", app.policy_path()),
+                Err(error) => eprintln!("agent: policy not loaded ({error})"),
+            }
+        }
+        // Keep the Agent pill honest while the process lives: the loop is
+        // in-process, so its heartbeat ticks until the process exits. The
+        // handle is leaked on purpose — the thread's lifetime is the
+        // process's, and joining it here would mean waiting forever.
+        std::mem::forget(runtime.start_heartbeat());
+        app = app.with_agent_runtime(runtime);
     }
     // The platform dumps cache beside the store, the layout the Go server keeps.
     let data_dir = std::path::Path::new(&path)

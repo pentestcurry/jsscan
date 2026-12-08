@@ -16,60 +16,153 @@
 
 use anyhow::Result;
 use jsscan_core::model::{SecretRow, SecretValueRollup};
+use rusqlite::types::Value;
+use rusqlite::params_from_iter;
 
+use crate::read_urls::placeholders;
 use crate::store::Store;
 use crate::text::read_text;
+
+/// The columns a secret row needs, in the order [`secret_from_row`] reads them.
+const SECRET_COLUMNS: &str = "type, value, context, source_url, line_number, severity, description, entropy,
+            confidence, note, verified, verify_detail, ast_sink_type, enclosing_symbol_path,
+            webpack_module_id, token_meta_json, policy_status, occurrences, domain_count,
+            judge_verdict, judge_reason";
+
+fn secret_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SecretRow> {
+    let verified: Option<i64> = row.get(10)?;
+    Ok(SecretRow {
+        r#type: read_text(row, 0)?,
+        value: read_text(row, 1)?,
+        context: read_text(row, 2)?,
+        source_url: read_text(row, 3)?,
+        line_number: row.get::<_, i64>(4)?.max(0) as u32,
+        severity: read_text(row, 5)?,
+        description: read_text(row, 6)?,
+        entropy: row.get(7)?,
+        confidence: read_text(row, 8)?,
+        note: read_text(row, 9)?,
+        verified: verified.map(|value| value != 0),
+        verify_detail: read_text(row, 11)?,
+        ast_sink_type: read_text(row, 12)?,
+        enclosing_symbol_path: read_text(row, 13)?,
+        webpack_module_id: read_text(row, 14)?,
+        token_meta_json: read_text(row, 15)?,
+        policy_status: read_text(row, 16)?,
+        occurrences: row.get::<_, i64>(17)?.max(0) as u32,
+        domain_count: row.get::<_, i64>(18)?.max(0) as u32,
+        judge_verdict: read_text(row, 19)?,
+        judge_reason: read_text(row, 20)?,
+        ..SecretRow::default()
+    })
+}
+
+/// The read-time presentation rule: a value seen on five or more unrelated
+/// domains is a tracking token or shared config, not a per-target secret. The
+/// stored row keeps its verdict; only the shown severity moves.
+fn present(mut secret: SecretRow) -> SecretRow {
+    if secret.domain_count >= 5
+        && (secret.r#type == "high_entropy_string" || secret.r#type == "credential_in_url")
+    {
+        secret.severity = "info".to_string();
+    }
+    secret
+}
 
 /// Every stored secret row for a scan, ordered as the Go reader orders them.
 pub fn load_secrets(store: &Store, scan_id: &str) -> Result<Vec<SecretRow>> {
     let conn = store.read_db();
-    let mut stmt = conn.prepare(
-        "SELECT type, value, context, source_url, line_number, severity, description, entropy,
-                confidence, note, verified, verify_detail, ast_sink_type, enclosing_symbol_path,
-                webpack_module_id, token_meta_json, policy_status, occurrences, domain_count
-         FROM scan_secrets WHERE scan_id=? ORDER BY severity DESC, type, domain_count",
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {SECRET_COLUMNS} FROM scan_secrets WHERE scan_id=? \
+         ORDER BY severity DESC, type, domain_count"
+    ))?;
 
-    let rows = stmt.query_map([scan_id], |row| {
-        let verified: Option<i64> = row.get(10)?;
-        Ok(SecretRow {
-            r#type: read_text(row, 0)?,
-            value: read_text(row, 1)?,
-            context: read_text(row, 2)?,
-            source_url: read_text(row, 3)?,
-            line_number: row.get::<_, i64>(4)?.max(0) as u32,
-            severity: read_text(row, 5)?,
-            description: read_text(row, 6)?,
-            entropy: row.get(7)?,
-            confidence: read_text(row, 8)?,
-            note: read_text(row, 9)?,
-            verified: verified.map(|value| value != 0),
-            verify_detail: read_text(row, 11)?,
-            ast_sink_type: read_text(row, 12)?,
-            enclosing_symbol_path: read_text(row, 13)?,
-            webpack_module_id: read_text(row, 14)?,
-            token_meta_json: read_text(row, 15)?,
-            policy_status: read_text(row, 16)?,
-            occurrences: row.get::<_, i64>(17)?.max(0) as u32,
-            domain_count: row.get::<_, i64>(18)?.max(0) as u32,
-            ..SecretRow::default()
-        })
-    })?;
+    let rows = stmt.query_map([scan_id], secret_from_row)?;
 
     let mut out = Vec::new();
     for row in rows {
-        let mut secret = row?;
-        // A value seen on five or more unrelated domains is a tracking token or
-        // shared config, not a per-target secret — demote the display severity.
-        // The stored row keeps its verdict; this is read-time presentation.
-        if secret.domain_count >= 5
-            && (secret.r#type == "high_entropy_string" || secret.r#type == "credential_in_url")
-        {
-            secret.severity = "info".to_string();
-        }
-        out.push(secret);
+        out.push(present(row?));
     }
     Ok(out)
+}
+
+/// The filters `jsscan_secrets` accepts, applied in SQL so a large scan is not
+/// materialised in the agent process just to show fifty rows.
+#[derive(Default)]
+pub struct SecretFilter<'a> {
+    pub types: &'a [String],
+    pub severities: &'a [String],
+    pub q: &'a str,
+}
+
+/// `(stored, matched, rows)` for a filtered, ordered, limited read.
+pub fn load_secrets_limited(
+    store: &Store,
+    scan_id: &str,
+    filter: &SecretFilter<'_>,
+    limit: usize,
+) -> Result<(i64, i64, Vec<SecretRow>)> {
+    let mut where_clause = "scan_id=?".to_string();
+    let mut values: Vec<Value> = vec![Value::Text(scan_id.to_string())];
+    if !filter.types.is_empty() {
+        where_clause.push_str(&format!(
+            " AND type IN ({})",
+            placeholders(filter.types.len())
+        ));
+        values.extend(
+            filter
+                .types
+                .iter()
+                .map(|value| Value::Text(value.clone())),
+        );
+    }
+    if !filter.severities.is_empty() {
+        where_clause.push_str(&format!(
+            " AND lower(severity) IN ({})",
+            placeholders(filter.severities.len())
+        ));
+        values.extend(
+            filter
+                .severities
+                .iter()
+                .map(|value| Value::Text(value.to_lowercase())),
+        );
+    }
+    let q = filter.q.trim().to_lowercase();
+    if !q.is_empty() {
+        where_clause.push_str(
+            " AND (instr(lower(value), ?) > 0 OR instr(lower(source_url), ?) > 0 \
+             OR instr(lower(type), ?) > 0)",
+        );
+        for _ in 0..3 {
+            values.push(Value::Text(q.clone()));
+        }
+    }
+
+    let conn = store.read_db();
+    let stored: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM scan_secrets WHERE scan_id=?",
+        [scan_id],
+        |row| row.get(0),
+    )?;
+    let matched: i64 = conn.query_row(
+        &format!("SELECT COUNT(*) FROM scan_secrets WHERE {where_clause}"),
+        params_from_iter(values.iter()),
+        |row| row.get(0),
+    )?;
+
+    let mut page_values = values;
+    page_values.push(Value::Integer(limit.max(1) as i64));
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {SECRET_COLUMNS} FROM scan_secrets WHERE {where_clause} \
+         ORDER BY severity DESC, type, domain_count LIMIT ?"
+    ))?;
+    let rows = stmt.query_map(params_from_iter(page_values.iter()), secret_from_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(present(row?));
+    }
+    Ok((stored, matched, out))
 }
 
 /// `(checked, live, not_confirmed)` for a scan's stored secrets.
@@ -272,6 +365,28 @@ mod tests {
             .find(|row| row.r#type == "high_entropy_string")
             .expect("noise row");
         assert_eq!(noise.verified, None, "unchecked is not 'not confirmed'");
+    }
+
+    #[test]
+    fn a_limited_read_filters_in_sql_and_reports_honest_counts() {
+        let dir = TestDir::new();
+        let store = open(&dir);
+        seed(&store);
+
+        let all = SecretFilter::default();
+        let (stored, matched, rows) = load_secrets_limited(&store, "s1", &all, 2).expect("read");
+        assert_eq!((stored, matched, rows.len()), (3, 3, 2));
+
+        let openai = ["openai_api_key".to_string()];
+        let filter = SecretFilter {
+            types: &openai,
+            q: "sk-a",
+            ..SecretFilter::default()
+        };
+        let (_, matched, rows) = load_secrets_limited(&store, "s1", &filter, 10).expect("read");
+        assert_eq!(matched, 1);
+        assert_eq!(rows[0].r#type, "openai_api_key");
+        assert_eq!(rows[0].value, "sk-a", "the value stays verbatim");
     }
 
     #[test]

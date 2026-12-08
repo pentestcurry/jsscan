@@ -116,16 +116,32 @@ pub fn filter_unresolvable(
     report.candidates = candidates.len();
 
     let mut dropped = vec![false; names.len()];
-    let mut lookups = 0usize;
-    for &index in &candidates {
-        if options.max_lookups > 0 && lookups >= options.max_lookups {
-            report.unverified += 1;
-            continue;
-        }
-        lookups += 1;
-        if matches!(resolver.lookup_host(&names[index].name), Lookup::Absent) {
-            dropped[index] = true;
-            report.dropped += 1;
+    // Lookups run 8-concurrent in fixed chunks (the same shape as the resolve
+    // pass): DNS latency dominates, and the serial loop spent its budget
+    // waiting. The budget cut is identical — the first `max_lookups`
+    // candidates are checked, the rest count unverified.
+    let checked: Vec<usize> = if options.max_lookups > 0 {
+        candidates.iter().take(options.max_lookups).copied().collect()
+    } else {
+        candidates.clone()
+    };
+    report.unverified = candidates.len() - checked.len();
+    for batch in checked.chunks(crate::resolve::DEFAULT_CONCURRENCY) {
+        let mut answers: Vec<Lookup> = Vec::with_capacity(batch.len());
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(batch.len());
+            for &index in batch {
+                handles.push(scope.spawn(move || resolver.lookup_host(&names[index].name)));
+            }
+            for handle in handles {
+                answers.push(handle.join().unwrap_or(Lookup::Unknown));
+            }
+        });
+        for (&index, answer) in batch.iter().zip(answers.iter()) {
+            if matches!(answer, Lookup::Absent) {
+                dropped[index] = true;
+                report.dropped += 1;
+            }
         }
     }
 

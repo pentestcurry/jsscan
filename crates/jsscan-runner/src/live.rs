@@ -168,6 +168,8 @@ where
     for key in [
         "total",
         "alive",
+        "alive_restricted",
+        "wildcard_clone",
         "dangling",
         "dns_only",
         "dead",
@@ -283,13 +285,7 @@ where
     // A stage's warnings survive a restart only through `scans.warnings_json`; merge
     // them so the run's warnings and the operator's own coexist.
     if !result.warnings.is_empty() {
-        let mut existing = store.warnings(scan_id).unwrap_or_default();
-        for warning in &result.warnings {
-            if !existing.contains(warning) {
-                existing.push(warning.clone());
-            }
-        }
-        let _ = store.set_warnings(scan_id, Some(&existing));
+        crate::append_warnings(store, scan_id, &result.warnings);
     }
 
     Ok(outcome)
@@ -866,6 +862,7 @@ mod tests {
         let resolve = |_host: &str| -> Vec<String> { vec!["203.0.113.5".into()] };
         let outcome = run_stage(&store, "test", &["a.test", "b.test"], &resolve, &mut fetch);
         assert!(outcome.hosts.iter().all(|h| h.status == "wildcard_clone"));
+        assert_eq!(outcome.counts["wildcard_clone"], 2);
         assert!(
             outcome.alive.is_empty(),
             "a clone must not be crawled as alive"
@@ -888,6 +885,7 @@ mod tests {
         // restricted statuses still classify.
         let outcome = run_stage(&store, "test", &["wall.test"], &resolve, &mut fetch);
         assert_eq!(outcome.hosts[0].status, "alive_restricted");
+        assert_eq!(outcome.counts["alive_restricted"], 1);
         assert_eq!(outcome.alive.len(), 0, "a wall is not a crawl seed");
         let stored = jsscan_store::read_scan::load_hosts(&store, "s1").expect("rows");
         assert_eq!(stored[0].status, "alive_restricted");

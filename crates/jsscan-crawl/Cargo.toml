@@ -29,6 +29,6 @@ http-body-util = "0.1"
 # no unsafe; the only reader of DER in the workspace, so the shapes it decodes stay in
 # one place.
 x509-parser = "0.18"
-
-[dev-dependencies]
+# Already in the workspace (the secrets crate uses it); the websocket handshake
+# needs a base64 client key, and there is no reason to hand-roll an encoder.
 base64.workspace = true

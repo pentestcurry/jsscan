@@ -592,12 +592,7 @@ pub fn ensure_dumps(fetch: &dyn Fetch, dir: &str, ttl: Duration) -> Vec<DatasetS
             ..DatasetStatus::default()
         };
         if let Ok(meta) = std::fs::metadata(&path) {
-            let fresh = meta
-                .modified()
-                .ok()
-                .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-                .map(|age| age < ttl)
-                .unwrap_or(true);
+            let fresh = dump_is_fresh(meta.modified().ok(), SystemTime::now(), ttl);
             if fresh {
                 if let Ok(modified) = meta.modified() {
                     status.mod_time = rfc3339_from_system(modified);
@@ -630,6 +625,17 @@ pub fn ensure_dumps(fetch: &dyn Fetch, dir: &str, ttl: Duration) -> Vec<DatasetS
         out.push(status);
     }
     out
+}
+
+/// Whether a cached dump is usable.
+///
+/// An unknown modification time is **not** fresh: treating it as fresh would keep a
+/// stale file forever, while re-downloading costs one request.
+fn dump_is_fresh(modified: Option<SystemTime>, now: SystemTime, ttl: Duration) -> bool {
+    modified
+        .and_then(|modified| now.duration_since(modified).ok())
+        .map(|age| age < ttl)
+        .unwrap_or(false)
 }
 
 fn download_dump(fetch: &dyn Fetch, url: &str, path: &Path) -> Result<(), String> {
@@ -1369,5 +1375,18 @@ mod tests {
         fn note_text(&self) -> &[String] {
             &self.notes
         }
+    }
+
+    #[test]
+    fn an_unknown_dump_mtime_is_not_fresh() {
+        let now = SystemTime::now();
+        let ttl = Duration::from_secs(3600);
+        assert!(!dump_is_fresh(None, now, ttl));
+        assert!(dump_is_fresh(Some(now), now, ttl));
+        assert!(!dump_is_fresh(
+            Some(now - ttl - Duration::from_secs(1)),
+            now,
+            ttl
+        ));
     }
 }

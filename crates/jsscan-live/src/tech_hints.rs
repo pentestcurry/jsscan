@@ -4,11 +4,12 @@
 //! token the dashboard shows beside a host; the rules are literal header and body
 //! checks, and the order of the checks decides nothing — the seen set dedupes.
 //!
-//! **Faithfully dead checks.** Go asks `headers.Get("X-Goog-")`, `X-Akamai-`,
+//! **A Go bug fixed at cutover.** Go asked `headers.Get("X-Goog-")`, `X-Akamai-`,
 //! `X-Kong-` and `X-Vercel-` — exact-name lookups for names no server sends (the
-//! real headers carry a suffix, `X-Goog-Request-Id` and friends). Those checks never
-//! fire in Go, so they never fire here; the suffix-named headers below are what
-//! actually detect those platforms.
+//! real headers carry a suffix, `X-Goog-Request-Id` and friends), so those checks
+//! never fired. The Rust port now matches the prefixes, which is what the checks
+//! always meant. Recorded as an intentional divergence: with the Go tree gone
+//! there is no oracle to preserve a bug against.
 
 use jsscan_signals::Headers;
 use serde_json::Value;
@@ -52,11 +53,9 @@ pub fn extract_tech_hints(headers: &Headers, body: &str, tls_info: Option<&Value
         add("aws_s3");
     }
 
-    // `X-Goog-` is an exact-name lookup in Go and matches nothing; see the module
-    // docs. The prefix check on Server is what fires.
     let server = headers.get("Server").unwrap_or_default();
     let server_lower = server.to_lowercase();
-    if headers.get("X-Goog-").is_some() || server_lower.starts_with("google") {
+    if headers.has_prefix("X-Goog-") || server_lower.starts_with("google") {
         add("google_cloud");
     }
     if headers.get("X-Ms-Request-Id").is_some() || server_lower.starts_with("microsoft") {
@@ -70,10 +69,10 @@ pub fn extract_tech_hints(headers: &Headers, body: &str, tls_info: Option<&Value
     {
         add("fastly");
     }
-    if server_lower.contains("akamai") || headers.get("X-Akamai-").is_some() {
+    if server_lower.contains("akamai") || headers.has_prefix("X-Akamai-") {
         add("akamai");
     }
-    if headers.get("X-Vercel-").is_some() || server_lower.contains("vercel") {
+    if headers.has_prefix("X-Vercel-") || server_lower.contains("vercel") {
         add("vercel");
     }
     if body.contains("next.js") || body.contains("__NEXT_DATA__") {
@@ -86,7 +85,7 @@ pub fn extract_tech_hints(headers: &Headers, body: &str, tls_info: Option<&Value
     if headers.get("X-Request-Id").is_some() && server_lower.contains("heroku") {
         add("heroku");
     }
-    if headers.get("X-Kong-").is_some() {
+    if headers.has_prefix("X-Kong-") {
         add("kong");
     }
 
@@ -217,12 +216,19 @@ mod tests {
     }
 
     #[test]
-    fn the_exact_name_lookups_stay_dead_like_go() {
-        // A real header with a suffix does NOT match the dead `X-Goog-` style checks.
-        let head = headers(&[("X-Goog-Request-Id", "abc"), ("X-Kong-Request-Id", "x")]);
+    fn suffixed_platform_headers_are_recognised() {
+        // Go looked up the exact name "X-Goog-" and matched nothing; the real
+        // headers carry a suffix. The prefix check is the point.
+        let head = headers(&[
+            ("X-Goog-Request-Id", "abc"),
+            ("X-Kong-Request-Id", "x"),
+            ("X-Akamai-Request-Id", "y"),
+            ("X-Vercel-Id", "z"),
+        ]);
         let hints = extract_tech_hints(&head, "", None);
-        assert!(!hints.contains(&"google_cloud".to_string()));
-        assert!(!hints.contains(&"kong".to_string()));
+        for want in ["google_cloud", "kong", "akamai", "vercel"] {
+            assert!(hints.contains(&want.to_string()), "missing {want}: {hints:?}");
+        }
     }
 
     #[test]

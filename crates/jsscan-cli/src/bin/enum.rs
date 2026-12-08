@@ -331,3 +331,51 @@ fn run(cli: Cli) -> Result<(), String> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discover_takes_the_domain_positionally_and_flags_repeat() {
+        let cli = Cli::try_parse_from([
+            "jsscan-enum",
+            "discover",
+            "example.com",
+            "--source",
+            "ct",
+            "--source",
+            "certspotter",
+            "--tool",
+            "subfinder-json",
+            "--names",
+            "hosts.txt",
+        ])
+        .expect("parse");
+        match cli.command {
+            Command::Discover {
+                domain,
+                source,
+                tool,
+                out,
+                names,
+            } => {
+                assert_eq!(domain, "example.com");
+                assert_eq!(source, vec!["ct", "certspotter"]);
+                assert_eq!(tool, vec!["subfinder-json"]);
+                assert!(out.is_none());
+                assert_eq!(names.expect("names").to_string_lossy(), "hosts.txt");
+            }
+            _ => panic!("expected discover"),
+        }
+    }
+
+    #[test]
+    fn tools_carries_the_json_flag() {
+        let cli = Cli::try_parse_from(["jsscan-enum", "tools", "--json"]).expect("parse");
+        match cli.command {
+            Command::Tools { json } => assert!(json),
+            _ => panic!("expected tools"),
+        }
+    }
+}

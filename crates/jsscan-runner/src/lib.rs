@@ -37,13 +37,18 @@ use pipeline::run_pipeline;
 pub use stages::{replay_auth, scan_and_store, store_url, store_url_as};
 
 /// What a scan needs from the request.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ScanOptions {
     pub domain: String,
     pub max_requests: u64,
     /// Run the passive sources before crawling. Off by default: it spends four API
     /// calls, and a scan that did not ask for enumeration should not pay for them.
     pub enumerate: bool,
+    /// Run the live-probe stage after enumeration. `false` is an enum-only scan:
+    /// names are stored, then the run ends with a warning and no host is probed
+    /// (Go's `!opts.Live` branch). Defaults true (see the manual `Default` impl —
+    /// an omitted wire key means "probe", not "enumerate only").
+    pub live: bool,
     /// The authenticated identity for the auth-diff pass. **Headers only** for now:
     /// Go's config also carries form login and token refresh, and a token that expires
     /// mid-scan would silently make every later comparison anonymous-vs-anonymous.
@@ -64,10 +69,39 @@ pub struct ScanOptions {
     /// stored alive hosts are the seeds, and re-probing them burns minutes
     /// for no gain (Go's StageCrawling resume goes straight to runCrawl).
     pub skip_live: bool,
+    /// Collect independent evidence (OpenAPI specs + targeted Wayback) after
+    /// the crawl, so the Evidence tab is populated without a manual click.
+    /// Bounded: at most 25 hosts, passive archive sources only by default.
+    pub collect_evidence: bool,
     /// Resume a scan that stopped mid-probe: the seeds are only the pending
     /// names, and the live stage merges the already-answered host rows back
     /// in before saving (Go's resumeLive keeps `kept` the same way).
     pub probe_resume: bool,
+    /// The scan opted into unlimited crawling. Lifts the restricted-host
+    /// fetch-budget cap like every other budget (Go's opts.Unlimited gate in
+    /// takeFetchSlot).
+    pub unlimited: bool,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self {
+            domain: String::new(),
+            max_requests: 0,
+            enumerate: false,
+            // true, matching the wire default: an omitted `live` key probes.
+            live: true,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+            archived_bundles: false,
+            workers: 0,
+            stall_pages: 0,
+            skip_live: false,
+            collect_evidence: false,
+            probe_resume: false,
+            unlimited: false,
+        }
+    }
 }
 
 /// The result of running one scan.
@@ -97,6 +131,8 @@ pub struct ScanReport {
     pub authdiff: usize,
     /// Verdicts written by the opt-in verification stage.
     pub verified: usize,
+    /// Mined JS routes the route-confirmation pass marked present.
+    pub routes_verified: usize,
     /// Nuclei findings stored by the post-crawl pass.
     pub nuclei: usize,
 }
@@ -307,21 +343,55 @@ impl jsscan_enum::resolve::Resolver for GuardedResolver {
 pub mod archive_stage;
 pub mod chunk_stage;
 pub mod config_stage;
+pub mod evidence_stage;
 /// A tiny result alias so this crate does not pull in a dependency for one type.
 pub mod enumerate;
 pub mod graphql_stage;
 pub mod hub;
+pub mod judge;
 pub mod live;
 pub mod nuclei;
 pub mod params;
+pub mod route_verify;
 pub mod routes;
 pub mod signals_stage;
 pub mod supervisor;
 pub mod tools;
 pub mod verify;
 pub mod wasm_stage;
+pub mod ws_stage;
 pub use hub::{Hub, Publisher, StreamEvent, Subscription};
 pub use supervisor::{Completion, Fetch, Job, Post, Queue};
+
+/// Append warnings to a scan's stored list, deduplicating by exact text.
+///
+/// A failed READ must not fall back to an empty list: writing that back would
+/// erase the warnings an earlier stage already recorded, so a read error skips
+/// the write entirely. A failed write is logged — the producing stage keeps
+/// running either way, since a lost warning must never become a lost scan.
+pub(crate) fn append_warnings(store: &Store, scan_id: &str, new_warnings: &[String]) {
+    let mut existing = match store.warnings(scan_id) {
+        Ok(list) => list,
+        Err(error) => {
+            eprintln!(
+                "warnings not read for {scan_id}, leaving the stored list untouched: {error}"
+            );
+            return;
+        }
+    };
+    let before = existing.len();
+    for warning in new_warnings {
+        if !existing.iter().any(|w| w == warning) {
+            existing.push(warning.clone());
+        }
+    }
+    if existing.len() == before {
+        return;
+    }
+    if let Err(error) = store.set_warnings(scan_id, Some(&existing)) {
+        eprintln!("warnings not stored for {scan_id}: {error}");
+    }
+}
 
 /// Whether the post-crawl nuclei pass runs in this process.
 ///
@@ -437,13 +507,16 @@ mod tests {
             domain: "a.test".to_string(),
             max_requests: 10,
             enumerate: false,
+            live: true,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
             skip_live: false,
+            collect_evidence: false,
             probe_resume: false,
+            unlimited: false,
         };
         let seeds = vec!["https://a.test/app.js".to_string()];
 
@@ -489,13 +562,16 @@ mod tests {
             domain: "a.test".to_string(),
             max_requests: 5,
             enumerate: false,
+            live: true,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
             skip_live: false,
+            collect_evidence: false,
             probe_resume: false,
+            unlimited: false,
         };
 
         let report = run_scan(
@@ -549,19 +625,208 @@ mod tests {
     }
 
     #[test]
-    fn a_non_embedded_source_is_fetched_and_scanned() {
-        let (store, path) = temp_store("fetch-src");
+    fn the_stall_gate_credits_a_page_that_yields_findings() {
+        // Go (crawl.go:1600-1640): a visit resets the streak when the items it
+        // emitted are non-zero. The port once required `seen_bodies.insert(..) &&
+        // (deltas)` — `insert` is true only for a REPEAT body — so a page that
+        // genuinely produced findings answered false and counted as empty. That
+        // stopped healthy upstox crawls at 20 pages with 306 scripts still queued.
+        let (store, path) = temp_store("stall-productive");
+        let options = ScanOptions {
+            domain: "a.test".to_string(),
+            max_requests: 40,
+            enumerate: false,
+            live: true,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+            archived_bundles: false,
+            workers: 0,
+            stall_pages: 3,
+            skip_live: false,
+            collect_evidence: false,
+            probe_resume: false,
+            unlimited: false,
+        };
+        let seeds: Vec<String> = (0..10).map(|i| format!("https://a.test/p{i}.js")).collect();
+
+        run_scan(&store, "scan-stall-productive", &options, &seeds, |url| {
+            // Each page is a distinct bundle carrying its OWN token, so every visit
+            // adds a new secret — the streak must reset every time.
+            let n = url.chars().filter(char::is_ascii_digit).collect::<String>();
+            Ok(Fetched {
+                status: 200,
+                headers: jsscan_crawl::http1::Head {
+                    status: 200,
+                    headers: vec![(
+                        "content-type".to_string(),
+                        "application/javascript".to_string(),
+                    )],
+                },
+                body: format!(
+                    "const t = \"ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r{};\";",
+                    n.chars().next().unwrap_or('8')
+                )
+                .into_bytes(),
+                body_hash: url.to_string(),
+            })
+        })
+        .expect("scan");
+
+        let warnings = store.warnings("scan-stall-productive").expect("warnings");
+        assert!(
+            !warnings.iter().any(|w| w.contains("stall_pages")),
+            "a crawl whose pages keep producing findings must not trip the stall gate: {warnings:?}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_stall_gate_still_stops_a_crawl_that_cannot_produce_anything() {
+        // The gate must keep working: identical bodies, no rows extracted, so the
+        // streak must reach stall_pages and stop the run early. Bare seed roots
+        // are exempt (engine.rs: an empty root says only that this host's root
+        // is bare), so the seeds must be pages with discovered children —
+        // children carry the parent URL as their source and are what the gate
+        // watches. A seed page linking to 20 empty leaves: the leaves are the
+        // streak, and the gate must trip inside them.
+        let (store, path) = temp_store("stall-repeat");
+        let options = ScanOptions {
+            domain: "b.test".to_string(),
+            max_requests: 50,
+            enumerate: false,
+            live: true,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+            archived_bundles: false,
+            workers: 0,
+            stall_pages: 3,
+            skip_live: false,
+            collect_evidence: false,
+            probe_resume: false,
+            unlimited: false,
+        };
+        // Seed page -> one depth-1 page -> 20 depth-2 leaves, all empty.
+        // Seeds and the first ring are exempt from the stall streak (root
+        // exploration); the leaves are not, so the gate must trip after 3.
+        let seeds = vec!["https://b.test/index.html".to_string()];
+        let leaf_links: String = (0..20)
+            .map(|i| format!(r#"<a href="/q{i}">q{i}</a>"#))
+            .collect();
+
+        let report = run_scan(&store, "scan-stall-repeat", &options, &seeds, |url| {
+            let body = if url.ends_with("/index.html") {
+                b"<html><body><a href=\"/mid\">mid</a></body></html>".to_vec()
+            } else if url.ends_with("/mid") {
+                format!("<html><body>{leaf_links}</body></html>").into_bytes()
+            } else {
+                b"<html><body>static</body></html>".to_vec()
+            };
+            Ok(Fetched {
+                status: 200,
+                headers: jsscan_crawl::http1::Head {
+                    status: 200,
+                    headers: vec![("content-type".to_string(), "text/html".to_string())],
+                },
+                body,
+                body_hash: "identical".to_string(),
+            })
+        })
+        .expect("scan");
+
+        assert!(
+            report.pages < 21,
+            "a crawl with nothing new to find must stop before exhausting the queue, saw {} pages",
+            report.pages
+        );
+        let warnings = store.warnings("scan-stall-repeat").expect("warnings");
+        assert!(
+            warnings.iter().any(|w| w.contains("stall_pages")),
+            "the stop must be explained in the scan's warnings: {warnings:?}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_crawled_script_is_stored_with_kind_js_not_page() {
+        let (store, path) = temp_store("js-kind");
         let options = ScanOptions {
             domain: "a.test".to_string(),
             max_requests: 5,
             enumerate: false,
+            live: true,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
             skip_live: false,
+            collect_evidence: false,
             probe_resume: false,
+            unlimited: false,
+        };
+
+        run_scan(
+            &store,
+            "scan-js-kind",
+            &options,
+            &["https://a.test/app.js".to_string(), "https://a.test/page".to_string()],
+            |url| {
+                let (content_type, body): (&str, &[u8]) = if url.ends_with(".js") {
+                    ("application/javascript", b"var a = 1;")
+                } else {
+                    ("text/html", b"<html><body>page</body></html>")
+                };
+                Ok(Fetched {
+                    status: 200,
+                    headers: jsscan_crawl::http1::Head {
+                        status: 200,
+                        headers: vec![("content-type".to_string(), content_type.to_string())],
+                    },
+                    body: body.to_vec(),
+                    body_hash: url.to_string(),
+                })
+            },
+        )
+        .expect("scan");
+
+        let rows = jsscan_store::read_urls::load_urls(&store, "scan-js-kind").expect("urls");
+        let script = rows
+            .iter()
+            .find(|row| row.url.ends_with("/app.js"))
+            .expect("script row");
+        assert_eq!(
+            script.kind.to_lowercase(),
+            "js",
+            "the URI tab filters scripts by kind, so a crawled bundle must not be labelled a page"
+        );
+        let page = rows
+            .iter()
+            .find(|row| row.url.ends_with("/page"))
+            .expect("page row");
+        assert_eq!(page.kind.to_lowercase(), "page", "an HTML document stays a page");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_non_embedded_source_is_fetched_and_scanned() {
+        let (store, path) = temp_store("fetch-src");
+        let options = ScanOptions {
+            domain: "a.test".to_string(),
+            max_requests: 5,
+            enumerate: false,
+            live: true,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+            archived_bundles: false,
+            workers: 0,
+            stall_pages: 0,
+            skip_live: false,
+            collect_evidence: false,
+            probe_resume: false,
+            unlimited: false,
         };
 
         let report = run_scan(
@@ -614,13 +879,16 @@ mod tests {
             domain: "a.test".to_string(),
             max_requests: 5,
             enumerate: false,
+            live: true,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
             skip_live: false,
+            collect_evidence: false,
             probe_resume: false,
+            unlimited: false,
         };
         let requested = std::sync::Mutex::new(Vec::new());
 
@@ -677,13 +945,16 @@ mod tests {
             domain: "a.test".to_string(),
             max_requests: 10,
             enumerate: false,
+            live: true,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
             skip_live: false,
+            collect_evidence: false,
             probe_resume: false,
+            unlimited: false,
         };
         let requested = std::sync::Mutex::new(Vec::new());
 
@@ -752,13 +1023,16 @@ mod tests {
             domain: "a.test".to_string(),
             max_requests: 20,
             enumerate: false,
+            live: true,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
             skip_live: false,
+            collect_evidence: false,
             probe_resume: false,
+            unlimited: false,
         };
 
         let requested = std::sync::Mutex::new(Vec::new());
@@ -829,13 +1103,16 @@ mod tests {
             domain: "unreachable.test".to_string(),
             max_requests: 5,
             enumerate: false,
+            live: true,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
             skip_live: false,
+            collect_evidence: false,
             probe_resume: false,
+            unlimited: false,
         };
 
         let result = run_scan(
@@ -874,13 +1151,16 @@ mod tests {
             domain: "example.com".to_string(),
             max_requests: 30,
             enumerate: true,
+            live: true,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
             skip_live: false,
+            collect_evidence: false,
             probe_resume: false,
+            unlimited: false,
         };
         let requested = std::sync::Mutex::new(Vec::new());
 
@@ -991,13 +1271,16 @@ mod tests {
             domain: "a.test".to_string(),
             max_requests: 10,
             enumerate: false,
+            live: true,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
             skip_live: false,
+            collect_evidence: false,
             probe_resume: false,
+            unlimited: false,
         };
         let spec = br#"{"openapi":"3.0.0","info":{"title":"API","version":"1"},
             "paths":{"/v1/items":{"get":{"summary":"List"}}}}"#;
@@ -1105,13 +1388,16 @@ mod tests {
             domain: "a.test".to_string(),
             max_requests: 10,
             enumerate: false,
+            live: true,
             auth_headers: vec![("authorization".to_string(), "Bearer t".to_string())],
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
             skip_live: false,
+            collect_evidence: false,
             probe_resume: false,
+            unlimited: false,
         };
 
         let report = run_scan(
@@ -1179,13 +1465,16 @@ mod tests {
             domain: "a.test".to_string(),
             max_requests: 5,
             enumerate: false,
+            live: true,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
             skip_live: false,
+            collect_evidence: false,
             probe_resume: false,
+            unlimited: false,
         };
         let seeds = vec!["https://a.test/app.js".to_string()];
 
@@ -1227,13 +1516,16 @@ mod tests {
             domain: "a.test".to_string(),
             max_requests: 5,
             enumerate: false,
+            live: true,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
             skip_live: false,
+            collect_evidence: false,
             probe_resume: false,
+            unlimited: false,
         };
         let seeds = vec!["https://a.test/app.js".to_string()];
 
@@ -1280,13 +1572,16 @@ mod tests {
             domain: "a.test".to_string(),
             max_requests: 5,
             enumerate: false,
+            live: true,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
             skip_live: false,
+            collect_evidence: false,
             probe_resume: false,
+            unlimited: false,
         };
         let seeds = vec!["https://a.test/".to_string()];
 
@@ -1323,13 +1618,16 @@ mod tests {
             domain: "a.test".to_string(),
             max_requests: 10,
             enumerate: false,
+            live: true,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
             skip_live: false,
+            collect_evidence: false,
             probe_resume: false,
+            unlimited: false,
         };
         let seeds = vec!["https://a.test/".to_string()];
 
@@ -1375,13 +1673,16 @@ mod tests {
             domain: "a.test".to_string(),
             max_requests: 10,
             enumerate: false,
+            live: true,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
             skip_live: false,
+            collect_evidence: false,
             probe_resume: false,
+            unlimited: false,
         };
         let seeds = vec![
             "https://a.test/src/auth.js".to_string(),
@@ -1425,13 +1726,16 @@ mod tests {
             domain: "a.test".to_string(),
             max_requests: 10,
             enumerate: false,
+            live: true,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
             skip_live: false,
+            collect_evidence: false,
             probe_resume: false,
+            unlimited: false,
         };
         let seeds = vec!["https://a.test/app.js".to_string()];
         let map = br#"{
@@ -1491,13 +1795,16 @@ mod tests {
             domain: "a.test".to_string(),
             max_requests: 10,
             enumerate: false,
+            live: true,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
             skip_live: false,
+            collect_evidence: false,
             probe_resume: false,
+            unlimited: false,
         };
         let seeds = vec!["https://a.test/app.js".to_string()];
 
@@ -1538,13 +1845,16 @@ mod tests {
             domain: "a.test".to_string(),
             max_requests: 5,
             enumerate: false,
+            live: true,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
             skip_live: false,
+            collect_evidence: false,
             probe_resume: false,
+            unlimited: false,
         };
         let seeds = vec!["https://a.test/".to_string()];
 
@@ -1588,13 +1898,16 @@ mod tests {
             domain: "a.test".to_string(),
             max_requests: 5,
             enumerate: false,
+            live: true,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: false,
             workers: 0,
             stall_pages: 0,
             skip_live: false,
+            collect_evidence: false,
             probe_resume: false,
+            unlimited: false,
         };
         let report = run_scan(&store, "scan-quiet", &quiet, &seeds, |_url| {
             Ok(Fetched {
@@ -1615,13 +1928,16 @@ mod tests {
             domain: "a.test".to_string(),
             max_requests: 5,
             enumerate: false,
+            live: true,
             auth_headers: Vec::new(),
             second_headers: Vec::new(),
             archived_bundles: true,
             workers: 0,
             stall_pages: 0,
             skip_live: false,
+            collect_evidence: false,
             probe_resume: false,
+            unlimited: false,
         };
         let report = run_scan(&store, "scan-archive", &opted_in, &seeds, |url| {
             let (status, body): (u16, Vec<u8>) = if url.contains("cdx") {
@@ -1681,13 +1997,16 @@ mod tests {
                 domain: "a.test".to_string(),
                 max_requests: 5,
                 enumerate: false,
+            live: true,
                 auth_headers: Vec::new(),
                 second_headers: Vec::new(),
                 archived_bundles: false,
                 workers: 0,
                 stall_pages: 0,
                 skip_live: false,
-                probe_resume: false,
+                collect_evidence: false,
+            probe_resume: false,
+                unlimited: false,
             },
             &["https://a.test/".to_string()],
             move |_url, headers| {
@@ -1751,13 +2070,16 @@ mod tests {
                 domain: "a.test".to_string(),
                 max_requests: 5,
                 enumerate: false,
+            live: true,
                 auth_headers: Vec::new(),
                 second_headers: Vec::new(),
                 archived_bundles: false,
                 workers: 0,
                 stall_pages: 0,
                 skip_live: false,
-                probe_resume: false,
+                collect_evidence: false,
+            probe_resume: false,
+                unlimited: false,
             },
             &seeds,
             |url| {
@@ -1801,13 +2123,16 @@ mod tests {
                 domain: "a.test".to_string(),
                 max_requests: 5,
                 enumerate: false,
+            live: true,
                 auth_headers: Vec::new(),
                 second_headers: Vec::new(),
                 archived_bundles: false,
                 workers: 0,
                 stall_pages: 0,
                 skip_live: false,
-                probe_resume: false,
+                collect_evidence: false,
+            probe_resume: false,
+                unlimited: false,
             },
             &seeds,
             |url| {
@@ -1836,6 +2161,304 @@ mod tests {
                 && row.status_code == 200
         }));
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_stall_stop_persists_its_reason_and_keeps_the_crawl_stage() {
+        let (store, path) = temp_store("stall");
+        let options = ScanOptions {
+            domain: "a.test".to_string(),
+            max_requests: 20,
+            enumerate: false,
+            live: true,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+            archived_bundles: false,
+            workers: 1,
+            stall_pages: 2,
+            // Crawl the seeds as given: no live stage, and the injected fetch
+            // answers every request, so the run never touches the network.
+            skip_live: true,
+            collect_evidence: false,
+            probe_resume: false,
+            unlimited: false,
+        };
+        // Seed page -> depth-1 page -> six depth-2 leaves: bare seed roots
+        // and the first ring are exempt from the stall streak (engine.rs),
+        // so the streak must come from the leaves.
+        let seeds = vec!["https://a.test/index.html".to_string()];
+        let links: String = (1..=6)
+            .map(|n| format!(r#"<a href="/p{n}">p{n}</a>"#))
+            .collect();
+        run_scan_with_resolver(
+            &store,
+            "scan-stall",
+            &options,
+            &seeds,
+            &|_host: &str| Vec::new(),
+            |url, _headers| {
+                let body = if url.ends_with("/robots.txt") {
+                    b"User-agent: *\nAllow: /\n".to_vec()
+                } else if url.ends_with("/index.html") {
+                    b"<html><body><a href=\"/mid\">mid</a></body></html>".to_vec()
+                } else if url.ends_with("/mid") {
+                    format!("<html><body>{links}</body></html>").into_bytes()
+                } else {
+                    // Every leaf has a distinct body, so each visit is new —
+                    // it just yields no secrets, routes or parameters, which is
+                    // what counts the stall gate up.
+                    format!("<html><body>page {url}</body></html>").into_bytes()
+                };
+                Ok(Fetched {
+                    status: 200,
+                    headers: jsscan_crawl::http1::Head {
+                        status: 200,
+                        headers: vec![("content-type".to_string(), "text/html".to_string())],
+                    },
+                    body,
+                    body_hash: url.to_string(),
+                })
+            },
+        )
+        .expect("scan");
+
+        let scan = jsscan_store::read_scan::load_scan_row(&store, "scan-stall")
+            .expect("row")
+            .expect("some");
+        assert_eq!(
+            scan.status.to_lowercase(),
+            "stopped",
+            "a stall stop is still a stop, not a failure: {scan:?}"
+        );
+        assert_eq!(scan.stopped_stage, "crawling");
+        let expected_warning = "crawl: stopped after 2 consecutive pages with no new \
+            findings (stall_pages=2)";
+        assert_eq!(
+            scan.error,
+            format!("stopped — partial crawl kept ({expected_warning})"),
+            "the stopped message is exactly the stall warning, whole and unabridged"
+        );
+        let warnings = store.warnings("scan-stall").unwrap_or_default();
+        assert!(
+            warnings.iter().any(|warning| warning == expected_warning),
+            "the stall reason is persisted verbatim as a warning: {warnings:?}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_non_stall_crawl_stop_keeps_the_plain_message_byte_for_byte() {
+        let (store, path) = temp_store("crawlstop");
+        let options = ScanOptions {
+            domain: "a.test".to_string(),
+            max_requests: 20,
+            enumerate: false,
+            live: true,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+            archived_bundles: false,
+            workers: 1,
+            // The stall gate is off, so this stop can only come from the
+            // operator's cancel token — the pipeline's None arm.
+            stall_pages: 0,
+            // Crawl the seeds as given: no live stage, and the injected fetch
+            // answers every request, so the run never touches the network.
+            skip_live: true,
+            collect_evidence: false,
+            probe_resume: false,
+            unlimited: false,
+        };
+        let seeds: Vec<String> = (1..=6)
+            .map(|n| format!("https://a.test/p{n}"))
+            .collect();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cancel_in_fetch = std::sync::Arc::clone(&cancel);
+        let seen_in_fetch = std::sync::Arc::clone(&seen);
+        run_scan_cancellable(
+            &store,
+            "scan-crawl-stop",
+            &options,
+            &seeds,
+            None,
+            std::sync::Arc::clone(&cancel),
+            move |url, _headers| {
+                // Flip the token once the crawl is under way: an operator stop
+                // mid-crawl, with no pages left to stall on.
+                if seen_in_fetch.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 2 {
+                    cancel_in_fetch.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                let body = if url.ends_with("/robots.txt") {
+                    b"User-agent: *\nAllow: /\n".to_vec()
+                } else {
+                    format!("<html><body>page {url}</body></html>").into_bytes()
+                };
+                Ok(Fetched {
+                    status: 200,
+                    headers: jsscan_crawl::http1::Head {
+                        status: 200,
+                        headers: vec![("content-type".to_string(), "text/html".to_string())],
+                    },
+                    body,
+                    body_hash: url.to_string(),
+                })
+            },
+        )
+        .expect("scan");
+
+        let scan = jsscan_store::read_scan::load_scan_row(&store, "scan-crawl-stop")
+            .expect("row")
+            .expect("some");
+        assert_eq!(
+            scan.status.to_lowercase(),
+            "stopped",
+            "an operator stop mid-crawl is still a stop, not a failure: {scan:?}"
+        );
+        assert_eq!(scan.stopped_stage, "crawling");
+        // Locked byte-for-byte so a future edit to the stopped message cannot
+        // drift the non-stall wording silently.
+        assert_eq!(scan.error, "stopped — partial crawl kept");
+        let warnings = store.warnings("scan-crawl-stop").unwrap_or_default();
+        assert!(
+            !warnings.iter().any(|warning| warning.contains("stall")),
+            "a non-stall stop persists no stall warning: {warnings:?}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_stop_captures_the_pending_frontier_for_the_resume() {
+        // A stop must save the URLs it had discovered but not fetched; without
+        // this the resume restarts from the host seeds and re-fetches everything
+        // already seen. A clean finish must leave no stale frontier to replay.
+        let (store, path) = temp_store("frontier");
+        let options = ScanOptions {
+            domain: "a.test".to_string(),
+            max_requests: 50,
+            enumerate: false,
+            live: true,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+            archived_bundles: false,
+            workers: 1,
+            stall_pages: 0,
+            skip_live: true,
+            collect_evidence: false,
+            probe_resume: false,
+            unlimited: false,
+        };
+        let seeds = vec!["https://a.test/".to_string()];
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cancel_in_fetch = std::sync::Arc::clone(&cancel);
+        let seen_in_fetch = std::sync::Arc::clone(&seen);
+        run_scan_cancellable(
+            &store,
+            "scan-frontier",
+            &options,
+            &seeds,
+            None,
+            std::sync::Arc::clone(&cancel),
+            move |url, _headers| {
+                if seen_in_fetch.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 1 {
+                    cancel_in_fetch.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                let body = if url.ends_with("/robots.txt") {
+                    b"User-agent: *\nAllow: /\n".to_vec()
+                } else {
+                    // The root names many children; the stop lands before they are
+                    // fetched, so they must appear in the captured frontier.
+                    let links: String = (1..=5)
+                        .map(|n| format!(r#"<a href="/p{n}">p{n}</a>"#))
+                        .collect();
+                    format!("<html><body>{links}</body></html>").into_bytes()
+                };
+                Ok(Fetched {
+                    status: 200,
+                    headers: jsscan_crawl::http1::Head {
+                        status: 200,
+                        headers: vec![("content-type".to_string(), "text/html".to_string())],
+                    },
+                    body,
+                    body_hash: url.to_string(),
+                })
+            },
+        )
+        .expect("scan");
+
+        let frontier = store.crawl_frontier("scan-frontier").expect("frontier");
+        assert!(
+            !frontier.is_empty(),
+            "a stopped crawl must keep its pending queue for the resume"
+        );
+        assert!(
+            frontier.iter().any(|item| item.url.contains("/p")),
+            "the captured frontier holds the discovered-but-unfetched pages: {frontier:?}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_clean_crawl_finish_clears_the_frontier() {
+        let (store, path) = temp_store("frontier-clear");
+        // Seed a stale frontier from an imaginary earlier stop.
+        let stale = jsscan_crawl::frontier::FrontierItem {
+            url: "https://a.test/stale".to_string(),
+            host: "a.test".to_string(),
+            scheme: "https".to_string(),
+            source: "link".to_string(),
+            depth: 1,
+            priority: 1,
+        };
+        let options = ScanOptions {
+            domain: "a.test".to_string(),
+            max_requests: 10,
+            enumerate: false,
+            live: true,
+            auth_headers: Vec::new(),
+            second_headers: Vec::new(),
+            archived_bundles: false,
+            workers: 1,
+            stall_pages: 0,
+            skip_live: true,
+            collect_evidence: false,
+            probe_resume: false,
+            unlimited: false,
+        };
+        store
+            .create_scan("scan-finish", &Default::default())
+            .expect("create");
+        store
+            .set_crawl_frontier("scan-finish", &[stale])
+            .expect("seed");
+        run_scan_cancellable(
+            &store,
+            "scan-finish",
+            &options,
+            &["https://a.test/".to_string()],
+            None,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            move |url, _headers| {
+                Ok(Fetched {
+                    status: 200,
+                    headers: jsscan_crawl::http1::Head {
+                        status: 200,
+                        headers: vec![("content-type".to_string(), "text/html".to_string())],
+                    },
+                    body: format!("<html><body>page {url}</body></html>").into_bytes(),
+                    body_hash: url.to_string(),
+                })
+            },
+        )
+        .expect("scan");
+        assert!(
+            store.crawl_frontier("scan-finish").expect("frontier").is_empty(),
+            "a finished run must clear the frontier so it is never replayed"
+        );
         let _ = std::fs::remove_file(&path);
     }
 }
