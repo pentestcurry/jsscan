@@ -16,11 +16,10 @@ configuration are never touched, and nothing reaches the network.
   `settings.json`, `models.json` and `auth.json`. The rig sets `PI_AGENT_DIR`
   to its own directory.
 * **The network.** The live stage and the evidence verifier refuse to dial a
-  loopback address (`internal/netguard`), and a real target must not be
-  scanned by a test. So the crawl flow is covered by the Go integration tests
-  (`internal/platform/integration_test.go`), which use a local server through
-  the crawl's own dial path, and the dashboard flows are covered against
-  synthetic data.
+  loopback address (`jsscan-net`'s netguard), and a real target must not be
+  scanned by a test. The crawl flow is covered by the Rust integration tests,
+  which use a local server through the crawl's own dial path, and the dashboard
+  flows are covered against synthetic data.
 
 ## Running it
 
@@ -58,9 +57,11 @@ confirmation.
 
 ## The seed
 
-`seed/main.go` writes a synthetic scan with hosts, names, URLs, params,
-secrets, findings, nuclei results, auth-diff rows and evidence — so every tab
-has something real to render. The data is invented; nothing is fetched.
+`crates/jsscan-store/examples/stress_seed.rs` writes a synthetic scan with
+hosts, names, URLs, params, secrets, findings, nuclei results, auth-diff rows
+and evidence — so every tab has something real to render. The data is
+invented; nothing is fetched. `rig.sh` builds and runs it before the server
+opens the store.
 
 ## What it found
 

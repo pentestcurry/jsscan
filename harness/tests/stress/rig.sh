@@ -4,8 +4,8 @@
 #
 # Nothing here touches the operator's estate, their policy file or their agent
 # configuration, and nothing reaches the network: the live stage and the
-# evidence verifier refuse to dial a loopback address (internal/netguard), and
-# a real target must not be scanned by a test.
+# evidence verifier refuse to dial a loopback address (jsscan-net's netguard),
+# and a real target must not be scanned by a test.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -32,17 +32,18 @@ case "${1:-start}" in
     rm -rf "$RIG"
     mkdir -p "$RIG/data" "$RIG/pi" "$RIG/policy"
     cd "$REPO"
-    go build -o "$RIG/jsscan-serve" ./cmd/serve
-    go build -o "$RIG/seed" ./harness/tests/stress/seed
+    cargo build --release -p jsscan-server
+    cargo build -q -p jsscan-store --example stress_seed
     # The seed runs before the server opens the store, so the two never write
     # the database at the same time.
-    "$RIG/seed" "$RIG/data" "$SCAN_ID" "$DOMAIN"
+    "$REPO/target/debug/examples/stress_seed" "$RIG/data" "$SCAN_ID" "$DOMAIN"
     # A second scan of the same domain, so the diff view has two runs to
     # compare and the compare control is populated.
-    "$RIG/seed" "$RIG/data" "stress0000000000000000000000000001" "$DOMAIN"
-    PI_AGENT_DIR="$RIG/pi" nohup "$RIG/jsscan-serve" \
+    "$REPO/target/debug/examples/stress_seed" "$RIG/data" \
+      "stress0000000000000000000000000001" "$DOMAIN"
+    PI_AGENT_DIR="$RIG/pi" nohup "$REPO/target/release/jsscan-server" \
+      "$RIG/data/scans.db" \
       --addr "127.0.0.1:$PORT_STRESS" \
-      --data "$RIG/data" \
       --policy "$RIG/policy/jsscan.policy.md" \
       > "$RIG/serve.log" 2>&1 &
     for _ in $(seq 1 40); do

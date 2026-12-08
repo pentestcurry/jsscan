@@ -310,42 +310,66 @@ check("POST /api/scans with no body is a 400", st == 400, f"{st} {body}")
 st, body, _ = jreq("POST", "/api/scans", body={})
 check("POST /api/scans without a domain is a 400", st == 400, f"{st} {body}")
 
-# A domain the enumerator rejects: the scan row is created, the run fails
-# fast, and no name resolution is attempted.
+# An invalid domain is rejected synchronously now: the create handler validates
+# the charset before a row exists, so there is no async failed run to chase.
 st, body, _ = jreq("POST", "/api/scans", body={"domain": "not a domain", "live": True})
-check("POST /api/scans accepts a request it will later fail on", st == 202 and body.get("id"), f"{st} {body}")
-failed_id = body.get("id", "")
-if failed_id:
+check(
+    "POST /api/scans rejects an invalid domain",
+    st == 400 and "domain" in json.dumps(body),
+    f"{st} {body}",
+)
+
+# A no-op scan gives the lifecycle checks a real id without any network: a
+# subdomain target skips enumeration, and live/auto-crawl are off.
+st, body, _ = jreq(
+    "POST",
+    "/api/scans",
+    body={"domain": f"noop.{DOMAIN}", "live": False, "auto_crawl": False},
+)
+check("POST /api/scans accepts a no-op scan", st == 202 and body.get("id"), f"{st} {body}")
+noop_id = body.get("id", "")
+if noop_id:
     deadline = time.time() + 60
     while time.time() < deadline:
-        st, sc, _ = jreq("GET", f"/api/scans/{failed_id}")
+        st, sc, _ = jreq("GET", f"/api/scans/{noop_id}")
         if st == 200 and sc.get("status") in ("done", "error", "stopped", "cancelled"):
             break
         time.sleep(1)
-    check("the failed run reaches a terminal state", st == 200 and sc.get("status") in ("error", "done"), str(sc.get("status")))
-    check("the failed run says why", bool(sc.get("error")), str(sc.get("error"))[:120])
+    check(
+        "the no-op run reaches a terminal state",
+        st == 200 and sc.get("status") in ("error", "done"),
+        str(sc.get("status")),
+    )
 
 # -- diff, rescan, stop, delete -----------------------------------------------
 section("the remaining lifecycle")
-st, body, _ = jreq("GET", f"/api/scans/{SCAN_ID}/diff?other={failed_id}")
+st, body, _ = jreq("GET", f"/api/scans/{SCAN_ID}/diff?other={noop_id}")
 check("GET /diff between two scans", st == 200, f"{st} {str(body)[:200]}")
 
 st, body, _ = jreq("GET", f"/api/scans/{SCAN_ID}/diff")
 check("GET /diff without the other scan is a 400", st == 400, f"{st} {str(body)[:120]}")
 
-st, body, _ = jreq("POST", f"/api/scans/{failed_id}/rescan", body={})
+st, body, _ = jreq("POST", f"/api/scans/{noop_id}/rescan", body={})
 check("POST /rescan", st in (200, 202, 409, 400), f"{st} {str(body)[:150]}")
 
-st, body, _ = jreq("POST", f"/api/scans/{failed_id}/stop", body={})
+st, body, _ = jreq("POST", f"/api/scans/{noop_id}/stop", body={})
 check("POST /stop", st in (200, 202, 404, 409), f"{st} {str(body)[:150]}")
 
 st, body, _ = jreq("POST", f"/api/scans/{SCAN_ID}/resume", body={})
 check("resume on a finished scan is refused", st in (400, 409), f"{st} {str(body)[:150]}")
 
-st, body, _ = jreq("POST", "/api/scans/delete", body={"ids": [failed_id]})
+# The rescan above may still hold the scan: a delete of a running scan is
+# deliberately skipped, so wait for the run to settle first.
+for _ in range(60):
+    st, sc, _ = jreq("GET", f"/api/scans/{noop_id}")
+    if st == 200 and sc.get("status") in ("done", "error", "stopped", "cancelled"):
+        break
+    time.sleep(0.5)
+
+st, body, _ = jreq("POST", "/api/scans/delete", body={"ids": [noop_id]})
 check("POST /api/scans/delete (bulk)", st in (200, 202, 400), f"{st} {str(body)[:150]}")
 
-st, body, _ = jreq("GET", f"/api/scans/{failed_id}")
+st, body, _ = jreq("GET", f"/api/scans/{noop_id}")
 check("the bulk-deleted scan is gone", st == 404, f"{st}")
 
 # -- summary -----------------------------------------------------------------

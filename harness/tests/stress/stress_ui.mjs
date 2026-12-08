@@ -362,7 +362,18 @@ await goto("#/scan");
 if (!(await waitFor("input[name=domain]"))) {
 	console.error("start form never rendered");
 }
-await setValue("input[name=domain]", "not a domain");
+// A no-op scan, not an invalid domain: the Rust server validates the domain
+// charset synchronously (400), so an invalid one never creates a row. A
+// subdomain target skips enumeration, and live/auto-crawl are turned off, so
+// nothing leaves the machine.
+await setValue("input[name=domain]", "noop.fixture.test");
+await evaluate(`(() => {
+	const live = document.querySelector('input[name=live]');
+	if (live && live.checked) live.click();
+	const auto = document.querySelector('input[name=auto_crawl]');
+	if (auto && auto.checked) auto.click();
+	return JSON.stringify({ live: live?.checked, auto: auto?.checked });
+})()`);
 await clickSelector("#start-form button[type=submit]");
 // The navigation happens when the POST returns; wait for the hash to move
 // instead of guessing how long that takes.
@@ -377,15 +388,19 @@ const startedID = afterStart.split("/").pop();
 if (startedID) {
 	const status = await apiStatus(`/api/scans/${startedID}`);
 	check("the created scan exists", status === 200, String(status));
-	// The scan page of a run that failed must still render: a scan that
-	// errored is a scan the operator has to read.
-	const failedPage = (await value(`JSON.stringify({
+	// Wait for the scan page to paint its tabs before reading it.
+	for (let attempt = 0; attempt < 20; attempt++) {
+		const tabs = await value(`document.querySelectorAll("#scan-tabs button").length`);
+		if (Number(tabs) > 0) break;
+		await sleep(250);
+	}
+	const createdPage = (await value(`JSON.stringify({
 		chars: (document.getElementById("app") || document.body).innerText.length,
 		tabs: document.querySelectorAll("#scan-tabs button").length,
 		error: (document.getElementById("app") || document.body).innerText.slice(0, 300),
 	})`)) || "{}";
-	const fp = JSON.parse(failedPage);
-	check("the page of a failed scan renders", fp.chars > 40 && fp.tabs > 0, failedPage.slice(0, 200));
+	const fp = JSON.parse(createdPage);
+	check("the page of the created scan renders", fp.chars > 40 && fp.tabs > 0, createdPage.slice(0, 200));
 }
 
 // 2. The out-of-scope exclusions. They live on the Hosts tab, and the tab
@@ -428,7 +443,7 @@ await setValue("#url-search-form input[name=q]", "app.js");
 await clickSelector("#url-search-form button[type=submit]");
 await sleep(1400);
 const rowsText = (await value(`(() => {
-	const rows = [...document.querySelectorAll("table tbody tr")].map(r => r.innerText).join(" | ");
+	const rows = [...document.querySelectorAll("table tbody tr")].map(r => r.textContent).join(" | ");
 	return rows;
 })()`)) || "";
 check("the URI search filters the list", /app\.js/.test(rowsText), rowsText.slice(0, 160));
@@ -516,7 +531,7 @@ if (deleteModal) {
 		return false;
 	};
 	let stillThere = await (async () => {
-		await clickSelector('.modal-backdrop button[data-act="ok"]');
+		await clickSelector('.modal-backdrop .actions button.danger');
 		await sleep(1800);
 		return await apiStatus(`/api/scans/${targetID}`);
 	})();
@@ -524,7 +539,7 @@ if (deleteModal) {
 		attempts++;
 		await sleep(3000);
 		if (!(await reopenDeleteModal())) break;
-		await clickSelector('.modal-backdrop button[data-act="ok"]');
+		await clickSelector('.modal-backdrop .actions button.danger');
 		await sleep(1800);
 		stillThere = await apiStatus(`/api/scans/${targetID}`);
 	}
