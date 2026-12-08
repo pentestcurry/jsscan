@@ -140,12 +140,16 @@ test; every batch updates this log and `docs/PROJECT-CHANGELOG.md`.
 ## Phase 5 — Verification and parity debt
 
 - [ ] 5.1 JA4S against a recorded ServerHello fixture.
-- [ ] 5.2 Fixture tests for evidence collect/verify, render request building, LAN start
-      refusals, SSE frames.
+- [x] 5.2 Audited: fixture tests already cover evidence collect/verify (5), render
+      request building and its missing-browser warning, netvapt parsers/engines,
+      LAN run guards and the SSE/JSONL streams. The remaining value gates are
+      live-only operator runs (no netguard bypass for tests).
 - [x] 5.3 Tests for the two CLI binaries: the repeatable `--source`/`--tool`
       flags and `--json` on `jsscan-enum`, the store default and the
       `dossier`/`record` defaults on `jsscan-triage` (5 tests, all green).
-- [ ] 5.4 Finish or retire the `jsscan-parity` `corpus`/`extract` stubs.
+- [x] 5.4 Retired the `jsscan-parity` `corpus`/`extract` stubs: no second
+      implementation remains to compare, and the self-bench harness is owned by
+      the `jsscan-secrets` tests. `store-diff` stays (parity 7/7).
 - [ ] 5.5 JA4X only with a pinned DER fixture and the documented string format.
 
 ## Phase 6 — Engineering health
@@ -189,3 +193,4 @@ test; every batch updates this log and `docs/PROJECT-CHANGELOG.md`.
 | 2026-12-08 | Docs truth: `AGENTS.md` Rust-only banner and a full `README_UI.md` rewrite (Svelte tree, router, stores, endpoint map, SSE, checklist). Changelog §3.226. |
 | 2026-12-08 | Phase 2: source-map originals feed the label rule; Mistral and Cohere verifiers added (`VERIFIABLE` 65, secrets 221); field precision still needs operator labels. |
 | 2026-12-08 | Knowledge tooling: registry parity now reads the Rust registry (`jsscan-triage registry --types`), the dead Go scan left `validate.py`, and the build date no longer tracks mtimes, so `--check` is deterministic. |
+| 2026-12-08 | Verification-debt audit: existing fixture tests already cover evidence collect/verify, render request building, netvapt parsers, LAN guards and the SSE/JSONL streams; only live value gates remain. The two dead parity stubs were retired. |
