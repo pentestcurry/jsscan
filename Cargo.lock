@@ -836,6 +836,7 @@ dependencies = [
  "jsscan-net",
  "jsscan-policy",
  "jsscan-runner",
+ "jsscan-secrets",
  "jsscan-store",
  "serde_json",
 ]

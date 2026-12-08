@@ -65,6 +65,8 @@ enum Command {
         #[arg(long)]
         scan: String,
     },
+    /// Counts of detector types, verifiable types and self-bench rows.
+    Registry,
 }
 
 fn main() -> ExitCode {
@@ -92,6 +94,22 @@ fn open_store(path: &Path) -> Result<Store, String> {
 
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
+        Command::Registry => {
+            let stats = jsscan_secrets::registry_stats();
+            let bench = std::fs::read_to_string(DEFAULT_BENCH)
+                .map(|text| {
+                    text.lines()
+                        .skip(1)
+                        .filter(|line| !line.trim().is_empty())
+                        .count()
+                })
+                .unwrap_or(0);
+            println!(
+                "detector_types={} pattern_rows={} verifiable={} bench_rows={bench}",
+                stats.detector_types, stats.pattern_rows, stats.verifiable
+            );
+            Ok(())
+        }
         Command::Status => {
             let store = open_store(&cli.db)?;
             let stats = jsscan_correlate::funnel(&store).map_err(|e| e.to_string())?;
@@ -371,6 +389,12 @@ mod tests {
             }
             _ => panic!("expected dossier"),
         }
+    }
+
+    #[test]
+    fn registry_is_a_bare_subcommand() {
+        let cli = Cli::try_parse_from(["jsscan-triage", "registry"]).expect("parse");
+        assert!(matches!(cli.command, Command::Registry));
     }
 
     #[test]

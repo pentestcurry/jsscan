@@ -99,3 +99,31 @@ pub fn registry() -> &'static [&'static Pattern] {
         all
     })
 }
+
+/// Counts a reader can cite instead of repeating numbers in prose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegistryStats {
+    /// Distinct detector type names (one type may have more than one guard row).
+    pub detector_types: usize,
+    /// Rows in the registry.
+    pub pattern_rows: usize,
+    /// Types with a read-only verifier.
+    pub verifiable: usize,
+}
+
+/// The registry's size, computed from the registry itself.
+///
+/// Documentation drift is the reason this exists: 120, 131 and 136 have all been
+/// quoted as "the" detector count. Cite this instead.
+pub fn registry_stats() -> RegistryStats {
+    let patterns = registry();
+    let mut names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for pattern in patterns {
+        names.insert(pattern.type_name);
+    }
+    RegistryStats {
+        detector_types: names.len(),
+        pattern_rows: patterns.len(),
+        verifiable: VERIFIABLE.len(),
+    }
+}

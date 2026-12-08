@@ -5734,6 +5734,18 @@ fn azure_storage_account_key_shape() {
 }
 
 #[test]
+fn registry_stats_are_computed_from_the_registry() {
+    let stats = crate::registry_stats();
+    assert_eq!(stats.pattern_rows, crate::registry().len());
+    assert_eq!(stats.verifiable, crate::VERIFIABLE.len());
+    assert!(stats.detector_types >= 100, "{stats:?}");
+    assert!(
+        stats.detector_types <= stats.pattern_rows,
+        "one type may have several guard rows: {stats:?}"
+    );
+}
+
+#[test]
 fn firebase_web_key_is_low_severity() {
     // A Firebase web API key is designed to ship in the bundle; it stays typed
     // but low, with the restriction note — never signal-inflating medium/high.

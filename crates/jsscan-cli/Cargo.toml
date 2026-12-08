@@ -17,6 +17,7 @@ path = "src/bin/triage.rs"
 workspace = true
 
 [dependencies]
+jsscan-secrets = { path = "../jsscan-secrets" }
 clap.workspace = true
 serde_json.workspace = true
 jsscan-crawl = { path = "../jsscan-crawl" }
