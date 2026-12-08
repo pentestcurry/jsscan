@@ -156,8 +156,12 @@ test; every batch updates this log and `docs/PROJECT-CHANGELOG.md`.
 
 - [x] 6.1 CI: removed the Go job and the parity job that called deleted scripts; the
       knowledge job runs `build.py --all --check`; `rust.yml` pins 1.95.
-- [ ] 6.2 Stress rig: still builds a Go server and needs a missing `seed/`. Port to the
-      Rust server and a Rust/SQL seed.
+- [x] 6.2 Stress rig: the Go seed is now a Rust example
+      (`crates/jsscan-store/examples/stress_seed.rs`) and `rig.sh` builds/runs the Rust
+      server and seed. It caught a real bug: an enum-only (`live=false`) scan returned
+      early without writing the terminal status, so the row stayed `crawling` and could
+      not be deleted (fixed in `pipeline.rs`, pinned). Final: API suite **119/119**
+      and UI suite **222/222** (Linux Chromium via `JSSCAN_EDGE`).
 - [x] 6.3 `_collect_logs.sh` ported to Rust commands (fmt, clippy, workspace tests,
       netprobe, optional release suite and live enumeration).
 - [x] 6.4 Knowledge gate: regenerated `data/knowledge/manifest.json`; `--all --check`
@@ -194,3 +198,4 @@ test; every batch updates this log and `docs/PROJECT-CHANGELOG.md`.
 | 2026-12-08 | Phase 2: source-map originals feed the label rule; Mistral and Cohere verifiers added (`VERIFIABLE` 65, secrets 221); field precision still needs operator labels. |
 | 2026-12-08 | Knowledge tooling: registry parity now reads the Rust registry (`jsscan-triage registry --types`), the dead Go scan left `validate.py`, and the build date no longer tracks mtimes, so `--check` is deterministic. |
 | 2026-12-08 | Verification-debt audit: existing fixture tests already cover evidence collect/verify, render request building, netvapt parsers, LAN guards and the SSE/JSONL streams; only live value gates remain. The two dead parity stubs were retired. |
+| 2026-12-08 | Stress rig ported to Rust (store example seed, Rust server). API suite 117/119 and it caught a real bug: an enum-only scan was left `crawling` forever because the early return skipped the terminal status write. Fixed with a pin; release rebuild pending. |
