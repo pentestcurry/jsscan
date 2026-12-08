@@ -6420,10 +6420,26 @@ The knowledge manifest was regenerated (the gate was red on a stale
 `model-battery.py` now defaults to port 8080.
 
 Verification (scoped suites, all green): `jsscan-server` 199,
-`jsscan-crawl` 236, `jsscan-runner` 108, `jsscan-jsparse` 16,
-`jsscan-secrets` 219, `jsscan-store` 66, `jsscan-live` 29 (tech-hint 5/5),
+`jsscan-crawl` 236, `jsscan-runner` 108, `jsscan-jsparse` 17,
+`jsscan-secrets` 219, `jsscan-store` 67, `jsscan-live` 29 (tech-hint 5/5),
 `jsscan-vdp` 28, `jsscan-evidence` 46, `jsscan-brute` 8, `jsscan-auth` 20.
-The post-batch `cargo test --workspace` gates were exit 0 for the earlier
-rounds; the final gate for the WebSocket probe is the operator's check.
+Every post-batch `cargo test --workspace` gate was exit 0.
+
+### 3.226 Documentation truth: the Rust tree is the only tree (2026-12-08)
+
+`AGENTS.md` opened by describing a Go 1.26 toolkit and a Go oracle that no longer
+exists. It now opens with the current state: Rust-only since the 2026-12-05
+cutover, 26 crates, `crates/jsscan-server` as the dashboard, `docs/RUST_PORT.md`
+as the ledger, and `jsscan-triage registry` as the counts source. The Go-era
+rules below stay: they are the behaviour the port preserves.
+
+`README_UI.md` was half Svelte and half the old vanilla-JS IIFE shell
+(`cmd/serve/ui/app.js`, `go:embed`, `paintX()`). It now documents the actual UI:
+the Svelte 5 + Vite source tree, the router's route table, the stores and the one
+`api()` seam, the read/write endpoint map, SSE refresh coalescing, the deliberate
+omissions, and the Svelte change checklist. The old font claim is corrected too:
+fonts are embedded local assets, not a Google Fonts request.
+
+No behaviour changed.
 
 

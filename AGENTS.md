@@ -1,9 +1,15 @@
 # JS Scanner — agent context
 
-Go toolkit for **authorised** security testing: subdomain enumeration, live probing, a
-JS-aware crawl (routes, params, secrets), an external nuclei pass, and a loopback-only
-dashboard. Module `jsscan`, Go 1.26, Linux/WSL only. The user runs builds and scans; do not
-start scans yourself.
+**Current state (2026-12-08): Rust-only.** The Go tree was deleted in the 2026-12-05
+cutover. `crates/` (26 crates) is the implementation and `crates/jsscan-server` is the
+dashboard binary; `docs/RUST_PORT.md` is the port ledger and `jsscan-triage registry`
+prints the detector/verifier/bench counts. Where this file describes Go-era behaviour,
+read it as the contract the Rust port preserves.
+
+Local-first **authorised** security-testing platform: subdomain enumeration, live probing,
+a JS-aware crawl (routes, params, secrets), an external nuclei pass, a LAN discovery
+module, and a loopback-only dashboard that hosts tools as modules. Linux/WSL is the
+runtime. The user runs builds and scans; do not start scans yourself.
 
 ## Layout
 

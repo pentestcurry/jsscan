@@ -30,12 +30,13 @@ test; every batch updates this log and `docs/PROJECT-CHANGELOG.md`.
 
 ## Phase 0 — Protect the work and establish truth (day 0)
 
-- [ ] 0.1 Commit the working tree (107 modified files + untracked `agent_loop.rs`,
-      `gate.rs`, `tools.rs`, `route_verify.rs`, `judge.rs`, `evidence_stage.rs`, `ui/`,
-      `ui-src/`).
-- [ ] 0.2 Record the baseline measurements (this document).
-- [ ] 0.3 Fix doc truth: `AGENTS.md` current-state banner; rewrite `README_UI.md` around
-      the Svelte/Vite UI; mark historical sections.
+- [x] 0.1 Working tree committed on `improvement-2026-12-08` in five batches
+      (Rust tree + UI, docs, research/knowledge, harness/scripts, workspace
+      tooling). `plan.txt` was left untracked on purpose.
+- [x] 0.2 Baseline measurements recorded in this document.
+- [x] 0.3 Doc truth: `AGENTS.md` opens with the Rust-only current state;
+      `README_UI.md` was rewritten around the Svelte/Vite UI and its real
+      router, stores and endpoint map.
 - [x] 0.4 Green the non-code gates: CI workflow cleanup and the knowledge manifest
       regeneration (see Phase 6).
 
@@ -156,7 +157,7 @@ test; every batch updates this log and `docs/PROJECT-CHANGELOG.md`.
 - [x] 6.6 One generated source for counts: `jsscan-triage registry` prints
       `detector_types=139 pattern_rows=148 verifiable=63 bench_rows=222` from the
       code; AGENTS, README, STATE-OF-PLAY and PROJECT_MAP cite it.
-- [ ] 6.7 Rewrite `README_UI.md` around the real Svelte `ui-src`.
+- [x] 6.7 `README_UI.md` rewritten around the real Svelte `ui-src` (see 0.3).
 
 ---
 
@@ -176,3 +177,4 @@ test; every batch updates this log and `docs/PROJECT-CHANGELOG.md`.
 | 2026-12-08 | Ingest enrichment restored: `ast_sink_type` and the property-path symbol are written at both secret-row sites (runner 108). |
 | 2026-12-08 | Binding-name pass wired end to end (jsparse labels → `scan_js_body` → `labelled_credential`) and agent tools now filter/page in SQL (store 67, harnesspolicy 27). |
 | 2026-12-08 | Phase 0 committed on `improvement-2026-12-08` (5 commits) with a verified bundle backup; workspace gate exit 0. Phase 1: counts instrument (`jsscan-triage registry`), URL per-host cap + metadata, and the `user_version` fast path declined after measuring a 93 ms open. |
+| 2026-12-08 | Docs truth: `AGENTS.md` Rust-only banner and a full `README_UI.md` rewrite (Svelte tree, router, stores, endpoint map, SSE, checklist). Changelog §3.226. |
