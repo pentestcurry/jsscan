@@ -75,3 +75,19 @@ harness/tests/stress/last-api-run.txt
 
 # ZCode session state (agent workspace, never project data)
 .zcode/
+
+# Agent workflow state (Superpowers SDD ledgers), never project data
+/.superpowers/
+
+# Local model/judge benchmark runs: results stay on disk, not in git
+/judge-*.log
+/judge-*.log.err
+/judge-*.json
+/pull-*.log
+/pull-*.log.*
+/agent-*.log
+/agent-*.log.err
+/bench-queue.log
+/bench-queue.log.err
+/build-release.log
+/research/loop_tick.log
