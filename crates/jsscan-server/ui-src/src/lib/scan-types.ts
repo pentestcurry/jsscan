@@ -222,6 +222,9 @@ export interface SecretRow {
   enclosing_symbol_path?: string;
   webpack_module_id?: string;
   line_number?: number;
+  /** Grouped-view fields; a raw row has neither. */
+  symbol?: string;
+  sources?: string[];
   [key: string]: unknown;
 }
 
@@ -247,7 +250,12 @@ export interface UrlPage {
   total?: number;
   offset?: number;
   limit?: number;
+  total_urls?: number;
   group_by?: string;
+  /** Per-host URL totals when the page is grouped by host. */
+  host_totals?: Record<string, number>;
+  /** Hosts whose rows were cut by the per-host cap. */
+  truncated_hosts?: string[];
   [key: string]: unknown;
 }
 

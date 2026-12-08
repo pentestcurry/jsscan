@@ -36,6 +36,8 @@
   let draftSearch = $state('');
   let urlPage = $state(0);
   let urlPageSize = $state(100);
+  // Off = the server's per-host cap (200 rows); on = every URL of a host.
+  let showAllPerHost = $state(false);
   let liveEvent = $state<ProgressFrame | null>(null);
   let urlExcludeText = $state('');
   let applyingExclusions = $state(false);
@@ -185,6 +187,7 @@
       group: 'host',
       sort: urlSort,
     });
+    if (showAllPerHost) params.set('per_host', '0');
     try {
       const next = await api<UrlPage>(`/api/scans/${encodeURIComponent(loadId)}/urls?${params.toString()}`);
       if (seq !== refreshSeq || !sseViewMatches(loadId, 'urls') || id !== loadId) return; // superseded or navigated away
@@ -589,11 +592,28 @@
       <button type="submit" class="secondary">Search</button>
     </form>
 
+    <label class="muted" style="display:flex;gap:.4rem;align-items:center;margin:.25rem 0">
+      <input type="checkbox" bind:checked={showAllPerHost} onchange={() => void refreshCurrent(0)} />
+      Show all URLs per host (the default page caps each host at 200 rows)
+    </label>
+
     <div class="uri-groups">
       {#if urlsByHost.size}
         {#each [...urlsByHost.entries()] as [host, hostUrls] (host)}
           <details class="uri-host">
             <summary><strong>{host}</strong><span class="muted">{hostUrls.length} URI{hostUrls.length === 1 ? '' : 's'}</span></summary>
+            {#if pageData?.truncated_hosts?.includes(host)}
+              <p class="muted" style="margin:.25rem 0 .5rem">
+                Showing the first {hostUrls.length} of {pageData.host_totals?.[host] ?? '?'} URIs for this host.
+                <button
+                  type="button"
+                  class="secondary"
+                  onclick={() => {
+                    showAllPerHost = true;
+                    void refreshCurrent(0);
+                  }}>Show all</button>
+              </p>
+            {/if}
             <div style="overflow:auto">
               <table>
                 <thead><tr><th>URI</th><th>kind</th><th class="hide-sm">status / method</th><th class="hide-sm">source</th><th class="hide-sm">verified</th><th class="hide-sm">parent</th><th class="hide-sm">body hash</th><th class="hide-sm">type / title</th><th></th></tr></thead>

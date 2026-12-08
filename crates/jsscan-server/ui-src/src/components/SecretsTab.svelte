@@ -16,6 +16,14 @@
     sources: string[];
     occurrences: number;
     symbol: string;
+    source_url?: string;
+    line_number?: number;
+    entropy?: number;
+    confidence?: string;
+    enclosing_symbol_path?: string;
+    webpack_module_id?: string;
+    judge_verdict?: string;
+    judge_reason?: string;
   }
 
   let {
@@ -92,6 +100,12 @@
           sources: [],
           occurrences: 0,
           symbol: '',
+          source_url: row.source_url,
+          line_number: row.line_number,
+          entropy: row.entropy,
+          confidence: row.confidence,
+          enclosing_symbol_path: row.enclosing_symbol_path,
+          webpack_module_id: row.webpack_module_id,
         };
         map.set(key, entry);
       }
@@ -288,7 +302,7 @@
               <tr>
                 <td>{secret.type}</td>
                 <td class="sev-{secret.severity ?? ''}">{secret.severity ?? ''}</td>
-                <td class="secret-value"><code>{secret.value}</code>{#if (secret.type === 'high_entropy_string' || secret.type === 'credential_in_url') && secret.domain_count >= 5} <span class="badge count" title="This value appears on {secret.domain_count} distinct scanned domains">×{secret.domain_count} domains</span>{/if}</td>
+                <td class="secret-value"><code>{secret.value}</code>{#if (secret.type === 'high_entropy_string' || secret.type === 'credential_in_url') && (secret.domain_count ?? 0) >= 5} <span class="badge count" title="This value appears on {secret.domain_count} distinct scanned domains">×{secret.domain_count} domains</span>{/if}</td>
                 <td class="hide-sm">
                   {#if secret.verified === true}<span class="badge sev-critical">live</span>
                   {:else if secret.verified === false}<span class="badge sev-low" title={secret.verify_detail || 'the check did not confirm the credential'}>not confirmed</span>
@@ -298,7 +312,7 @@
                 <td class="hide-sm">{secret.occurrences} place(s)</td>
                 <td class="hide-sm"></td>
                 <td class="hide-sm">{secret.symbol && secret.symbol.length > 60 ? `${secret.symbol.slice(0, 57)}...` : secret.symbol}</td>
-                <td class="url-col">{#each secret.sources as source, index (source + index)}{#if index > 0}<br />{/if}<a class="url" href={source} target="_blank" rel="noopener">{source}</a>{/each}</td>
+                <td class="url-col">{#each secret.sources ?? [] as source, index (source + index)}{#if index > 0}<br />{/if}<a class="url" href={source} target="_blank" rel="noopener">{source}</a>{/each}</td>
               </tr>
             {/each}
           {:else}
