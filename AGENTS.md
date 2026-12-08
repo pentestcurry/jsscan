@@ -14,7 +14,7 @@ start scans yourself.
 | `internal/enum`, `brute`, `dns` | Passive sources, external tools, bruteforce/permutations, wildcard profiles |
 | `internal/live`, `tls` | HTTP/HTTPS probing, tech hints, takeover detection, TLS/JA3/JA3S/certs |
 | `internal/crawl` | Crawler, route/param extraction, source maps, soft-404 route verification |
-| `internal/secrets` | Secret detectors (136 types) + entropy/confidence + read-only provider verifiers |
+| `internal/secrets` | Secret detectors (139 types today; `jsscan-triage registry` prints the live counts) + entropy/confidence + read-only provider verifiers |
 | `internal/astsink`, `introspect`, `policy`, `correlate` | Offline triage stack (roadmap `docs/TRIAGE_PIPELINE.md`): AST call-site buckets, token decoders, two-tier verdicts, SQL correlate |
 | `docs/` | Roadmaps and research: `TRIAGE_PIPELINE.md`, `ENUM_STAGE_PLAN.md`, `JS_SECRET_RESEARCH.md` (what the scanner misses on hardcoded credentials, ranked) |
 | `harness/`, `.pi/` | Agent harness (M1+M2, `harness/README.md`): the in-process direct-Ollama loop (`crates/jsscan-server/src/agent_loop.rs`) + gate/tools in `jsscan-harnesspolicy` now drive the Agent view; the Pi extension under `.pi/` is the legacy path (`--pi-autostart`). Policy copies gitignored |
@@ -233,9 +233,11 @@ Behaviours added in the 2026-10-19 batch (run-history progress + Tier-1 secrets,
 - Every read-only verifier bounds value→target by structure: `discordProbeHosts` (the webhook
   URL is itself the credential), the Supabase project-ref charset check, `dbDial` = netguard
   for `database_url`. No verifier trusts the found value alone.
-- The registry is **131** unique detector types; `testdata/bench_self.csv` is **191** rows
-  (106 true / 85 noise) with precision ≥ 0.85 / recall ≥ 0.90 floors — the bench asserts its row
-  count, so a detector cannot ship without a row. **53** types have a read-only verifier. Pins
+- The registry is **139** unique detector types across 148 guard rows; `testdata/bench_self.csv`
+  holds **222** rows with precision ≥ 0.85 / recall ≥ 0.90 floors — the bench asserts a minimum
+  row count, so a detector cannot ship without a row. **63** types have a read-only verifier.
+  `jsscan-triage registry` prints all four numbers from the code; cite it instead of copying
+  them. Pins
   live in `secrets_precision_test.go`, `secrets_tier1_test.go`,
   `secrets_verify_providers2_test.go`, `verify_providers3_test.go`,
   `verify_grafana_test.go`, `verify_e1_test.go`, `verify_okta_test.go` and

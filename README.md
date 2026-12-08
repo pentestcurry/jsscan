@@ -983,7 +983,7 @@ Live scan records: cert expiry, issuer (e.g., Let's Encrypt, DigiCert), SAN coun
 
 The 2026-10-23 batches add the provider families and their read-only checks: PagerDuty REST tokens (20 characters, keyword-anchored), PostHog personal API keys (`phx_` prefix, verified against the cloud region the bundle names), CircleCI personal tokens (40 hex, keyword-anchored), Grafana service-account tokens (`glsa_`, verified only against a stack host the bundle names), DeepSeek and Vercel tokens (keyword-anchored, verified at their own balance/user endpoints), Cohere and Mistral keys (keyword-anchored, no pinned endpoint), the Hugging Face organization token (`api_org_`, sharing the whoami check), Okta API tokens (`00` + 40, verified only against the org domain the bundle names), and Netlify access tokens (keyword-shaped, 200-only verdict because the error body is unpinned). Each non-success verdict requires the provider's own error marker — or an explicit "unpinned" note — before it is called "rejected".
 
-The `internal/secrets` package scans JavaScript (files, inline `<script>` blocks, and source-map `sourcesContent`) and other text responses — 131 unique detector types, 53 of them with a read-only verifier — for:
+The `internal/secrets` package scans JavaScript (files, inline `<script>` blocks, and source-map `sourcesContent`) and other text responses — 139 unique detector types, 63 of them with a read-only verifier (`jsscan-triage registry` prints the current counts) — for:
 
 | Pattern | Examples |
 |---------|----------|

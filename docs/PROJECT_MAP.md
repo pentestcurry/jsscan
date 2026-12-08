@@ -137,7 +137,7 @@ Stage facts worth knowing:
 | Go | Rust | Responsibility |
 | --- | --- | --- |
 | `internal/crawl` | `jsscan-crawl` | fetch, HTTP/1, HTML, source maps, webpack/vite/Next chunks, config probe, GraphQL, auth-diff, module binding, robots/sitemap, pooled TLS analysis |
-| `internal/secrets` | `jsscan-secrets` | 131 detector types + entropy/confidence, decode pass, 53 read-only verifiers (`verify_table` owns 43) |
+| `internal/secrets` | `jsscan-secrets` | 139 detector types + entropy/confidence, decode pass, 63 read-only verifiers (`jsscan-triage registry` prints the counts) |
 | `internal/signals` | `jsscan-signals` | DOM sinks, postMessage, prototype pollution, JWT/claims, middleware |
 | `internal/astsink`, `introspect` | `jsscan-astsink`, `jsscan-policy` | AST call-site buckets, token decoders, two-tier verdicts |
 

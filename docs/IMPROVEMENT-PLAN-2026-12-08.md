@@ -56,15 +56,20 @@ test; every batch updates this log and `docs/PROJECT-CHANGELOG.md`.
       0600 in a 0700 dir, dashboard restarted with `JSSCAN_DATA=/home/kali/jsscan-data`.
       The old DrvFS store (927 MB + 224 MB WAL) is untouched. New WAL after start: 25 KB.
       `/api/scans` went from 108–236 ms to **8.7 ms**; a scan shell is 16.6 ms.
-- [ ] 1.3 URL page: per-host cap (default 100) with `host_total`/`truncated`, or row paging
-      by default and host grouping explicit.
+- [x] 1.3a URL page: `max_urls_per_host` (API default 200, `per_host=` overrides, 0
+      disables) with `host_totals` and `truncated_hosts` in the payload, so a cut
+      host is visible. Store 67 + 30 integration rows, server 199.
+- [ ] 1.3b UI: render the truncation notice and a per-host expand (the Svelte
+      `UriView`; needs a UI rebuild).
 - [x] 1.4 Agent tools push filters and `LIMIT` into SQL:
       `load_secrets_limited` (type/severity/q + honest stored/matched counts)
       and `load_params_limited` (host/type + offset/limit). Store 67,
       harnesspolicy 27.
 - [x] 1.5 Overlapping agent chats serialised by a turn lock; pin:
       `a_second_chat_turn_waits_for_the_first` (server 199 tests).
-- [ ] 1.6 Optional: `PRAGMA user_version` fast path for migrations (operator buy-in).
+- [x] 1.6 `PRAGMA user_version` fast path: **declined by measurement.** A full
+      open + migration + status query on the 30 MB ext4 store is 93 ms warm; the
+      risk of a stale version hiding a schema change outweighs that.
 
 ## Phase 2 — Crash and safety fixes
 
@@ -148,7 +153,9 @@ test; every batch updates this log and `docs/PROJECT-CHANGELOG.md`.
       exits 0.
 - [ ] 6.5 jsdetect registry-parity check silently no-ops without the Go tree; point it at
       `jsscan-secrets` or retire it explicitly.
-- [ ] 6.6 One generated source for detector/verifier/bench counts.
+- [x] 6.6 One generated source for counts: `jsscan-triage registry` prints
+      `detector_types=139 pattern_rows=148 verifiable=63 bench_rows=222` from the
+      code; AGENTS, README, STATE-OF-PLAY and PROJECT_MAP cite it.
 - [ ] 6.7 Rewrite `README_UI.md` around the real Svelte `ui-src`.
 
 ---
@@ -168,3 +175,4 @@ test; every batch updates this log and `docs/PROJECT-CHANGELOG.md`.
 | 2026-12-08 | Startup WAL checkpoint added (bounded, best-effort, logged when busy) and pinned by the leftover-WAL test; the WebSocket round's workspace gate passed exit 0. CLI argv tests added (5). |
 | 2026-12-08 | Ingest enrichment restored: `ast_sink_type` and the property-path symbol are written at both secret-row sites (runner 108). |
 | 2026-12-08 | Binding-name pass wired end to end (jsparse labels → `scan_js_body` → `labelled_credential`) and agent tools now filter/page in SQL (store 67, harnesspolicy 27). |
+| 2026-12-08 | Phase 0 committed on `improvement-2026-12-08` (5 commits) with a verified bundle backup; workspace gate exit 0. Phase 1: counts instrument (`jsscan-triage registry`), URL per-host cap + metadata, and the `user_version` fast path declined after measuring a 93 ms open. |
