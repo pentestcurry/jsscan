@@ -7,6 +7,8 @@
 > 2026-12-05 cutover; `docs/RUST_PORT.md` records the port history. This is a navigation
 > aid, not a replacement for `docs/STATE-OF-PLAY.md`.
 
+![JS Scanner architecture diagram](architecture.jpg)
+
 ---
 
 ## 1. What the project is

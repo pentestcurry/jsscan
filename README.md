@@ -16,6 +16,12 @@ Local-first, authorised security-testing platform for web / JavaScript attack-su
 
 The scanner is not a bug finder: active testing is bounded, read-only by default, and proves one request at a time.
 
+## Architecture
+
+![JS Scanner architecture diagram](docs/architecture.jpg)
+
+The one-page component and data-flow diagram (also see [`docs/PROJECT_MAP.md`](docs/PROJECT_MAP.md)).
+
 ## Status: under active development
 
 The Go implementation was deleted in the cutover on 2026-12-05. **Rust is the only implementation**:
