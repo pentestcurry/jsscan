@@ -1,0 +1,43 @@
+name: knowledge
+
+on:
+  push:
+    paths:
+      - "research/knowledge/**"
+      - "research/tools/knowledge/**"
+      - "data/knowledge/**"
+      - "crates/jsscan-secrets/**"
+      - "crates/jsscan-server/src/knowledge.rs"
+      - ".github/workflows/knowledge.yml"
+  pull_request:
+    paths:
+      - "research/knowledge/**"
+      - "research/tools/knowledge/**"
+      - "data/knowledge/**"
+      - "crates/jsscan-secrets/**"
+      - "crates/jsscan-server/src/knowledge.rs"
+      - ".github/workflows/knowledge.yml"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: validate authoring
+        run: python research/tools/knowledge/validate.py --all
+      - name: artifact is current
+        run: python research/tools/knowledge/build.py --all --check
+      - name: only the compiled artifact is unignored
+        run: |
+          if git check-ignore -q data/knowledge/manifest.json; then
+            echo "data/knowledge must not be ignored"; exit 1
+          fi
+          if ! git check-ignore -q data/scans.db; then
+            echo "live scan data must stay ignored"; exit 1
+          fi
+      - name: no uncommitted artifact drift
+        run: |
+          git diff --exit-code -- data/knowledge data/vapt
