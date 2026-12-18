@@ -5,8 +5,8 @@
 #   ./scripts/rust-gate.sh left.db right.db         # …and the store parity gate
 #
 # The store parity gate compares two SQLite files (order-independent row multisets and
-# schema), which is what `scripts/parity.sh 0` does. Both must be copies; the Go server
-# migrates whatever it opens.
+# schema), which is what `scripts/parity.sh 0` does. Both must be copies; the store
+# migration applies on open.
 #
 # Exit codes: 0 all stages passed, 1 a stage failed.
 set -uo pipefail

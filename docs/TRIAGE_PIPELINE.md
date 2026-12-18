@@ -2,34 +2,34 @@
 
 Status: **Phases 1–3 built, unit-tested, and benchmarked offline** (2026-10-19) against a
 verified copy of the production store (`data/backups/scans-20261018-234654.db`, sha256
-`e7cd6372…8ee4272`, restored to `/tmp/opencode/triage_bench/bench.db`). Rows written during
-bench runs affected only that copy. Phases 4–6 are designed below but not yet exercised: no
-network pass ran, and no model inference ran, in line with the roadmap gate.
+`e7cd6372…8ee4272`, restored to a scratch copy). Rows written during bench runs affected
+only that copy. Phases 4–6 are designed below but not yet exercised: no network pass ran,
+and no model inference ran, in line with the roadmap gate.
 
-> **Boundary: this is offline triage, not scan authorization.** `internal/policy` here
+> **Boundary: this is offline triage, not scan authorization.** `jsscan-policy` here
 > classifies secret rows; it has nothing to do with whether a host may be scanned. The live
-> scan's authorisation flow is separate: `internal/vdp` fetches the target's published policy
-> and `internal/platform/runner_scope.go` applies its host exclusions before the first request,
-> while a GUI start also auto-drafts the operator-owned harness policy and the dashboard
-> supervisor can re-ack it in a headless Pi session (`--pi-auto-policy`, changelog
+> scan's authorisation flow is separate: `jsscan-vdp` fetches the target's published policy
+> and `jsscan-runner` applies its host exclusions before the first request, while a GUI
+> start also auto-drafts the operator-owned harness policy and the server loads the policy
+> file at startup / reloads it from the Agent view (`--pi-auto-policy`, changelog
 > §3.40–§3.45, `harness/README.md`). Nothing in this document changes that flow, and
-> `cmd/triage` remains a read/write pass over a store **copy** only.
+> `jsscan-triage` remains a read/write pass over a store **copy** only.
 
-## What exists now (package map)
+## What exists now (crate map)
 
 | Roadmap phase | Roadmap name | What was built | Where |
 | --- | --- | --- | --- |
-| 1 — Storage & AST | schema + AST sink tagging | 5 new triage columns on `scan_secrets` (`ast_sink_type`, `enclosing_symbol_path`, `webpack_module_id`, `token_meta_json`, `policy_status`), `scan_module_exports` table, migration auto-applies on open; AST-sink classifier (5 buckets), `EnrichSecrets` backfill | `internal/platform/store_migrate.go`, `store_secrets.go`, `types.go`; `internal/astsink` |
-| 2 — Layer 0.5 & 1A | offline decoders + two-tier policy | JWT offline claim decode (`iss/sub/aud/role/exp` + expired flag), AWS account-id reconstruction (RFC4648 base32 low-48-bit layout, AKIA/ASIA/ABIA/ACCA), same-body companion pairing, Tier-0 noise families + Tier-A public-by-design + Tier-B scoped claims | `internal/introspect`, `internal/policy` |
-| 3 — Layer 1B | SQL correlate engine | policy funnel, same-bundle endpoint binding, blast-radius ranking (1 bundle = internal asset; 2–8 = first-party pool; >25 = SDK default), orphan audit, sink census | `internal/correlate` |
-| 6 — driver CLI | `cmd/triage` | `status` / `introspect` / `correlate` subcommands, opens through `platform.OpenStore` so migration runs on any copy | `cmd/triage` |
+| 1 — Storage & AST | schema + AST sink tagging | 5 new triage columns on `scan_secrets` (`ast_sink_type`, `enclosing_symbol_path`, `webpack_module_id`, `token_meta_json`, `policy_status`), `scan_module_exports` table, migration auto-applies on open; AST-sink classifier (5 buckets), enrichment backfill | `crates/jsscan-store` (migrations, secrets, types); `crates/jsscan-astsink` |
+| 2 — Layer 0.5 & 1A | offline decoders + two-tier policy | JWT offline claim decode (`iss/sub/aud/role/exp` + expired flag), AWS account-id reconstruction (RFC4648 base32 low-48-bit layout, AKIA/ASIA/ABIA/ACCA), same-body companion pairing, Tier-0 noise families + Tier-A public-by-design + Tier-B scoped claims | `crates/jsscan-policy` (`src/introspect.rs`, `src/policy.rs`) |
+| 3 — Layer 1B | SQL correlate engine | policy funnel, same-bundle endpoint binding, blast-radius ranking (1 bundle = internal asset; 2–8 = first-party pool; >25 = SDK default), orphan audit, sink census | `crates/jsscan-correlate` |
+| 6 — driver CLI | `jsscan-triage` | `status` / `correlate` / `dossier` / `record` / `introspect` / `registry` subcommands; the store migration applies on open | `crates/jsscan-cli/src/bin/triage.rs` |
 
 Writing surface: `introspect` writes `policy_status` + `token_meta_json` only. Values are never
 masked, never truncated, never sent anywhere. Net stays off in every subcommand.
 
 ## Measured funnel (171,878 rows, offline copy)
 
-`triage --db bench.db introspect` — 5.4 s, idempotent, batched (10k-update transactions).
+`jsscan-triage --db copy.db introspect` — idempotent, batched (10k-update transactions).
 
 | Status | Count | Where it comes from |
 | --- | ---: | --- |
@@ -66,10 +66,10 @@ and the correlate joins over `scan_module_exports` are the machinery that shrink
 1. **GitHub classic checksum: no offline demote.** GitHub's 2021 blog describes a CRC32→Base62
    checksum in the last 6 body chars of `gh[pousr]_` tokens. That scheme does not reproduce
    against available samples offline: 3 CRC variants × 5 Base62 digit alphabets × 2 digit
-   orders all miss. `internal/introspect.GHChecksumStatus` therefore always returns "unknown"
-   for every gh family token, and the `INVALID_CHECKSUM` path stays inert until a genuinely
-   issued token pins the encoding. Inconclusive is never evidence — the repo rule, applied here
-   before it could eat live tokens.
+   orders all miss. `jsscan-policy`'s `introspect::gh_checksum_status` therefore always
+   returns `"unknown"` for every gh family token, and the `INVALID_CHECKSUM` path stays inert
+   until a genuinely issued token pins the encoding. Inconclusive is never evidence — the repo
+   rule, applied here before it could eat live tokens.
 2. **Fine-grained `github_pat_`**: format is undocumented (per GitHub + the ASF token-standard
    FAQ); shape checks only, no checksum claim.
 3. **I16 the "401 = revoked" classification was dropped before coding**: the repo's pinned rule
@@ -82,12 +82,13 @@ and the correlate joins over `scan_module_exports` are the machinery that shrink
    run binding cleanly to real endpoints inside their hosting bundles; they became three pinned
    Tier-0 rules (sorted run ≥10, triple-repeat, ladder ≥10) — all astronomically unlikely in
    random tokens.
-6. **`policy.Classify` normalizes "no verdict" to `UNCLASSIFIED`**, and `correlate.Funnel` counts
-   pre-normalization empty statuses as unclassified, so the buckets always sum to Total.
+6. **The policy classifier normalizes "no verdict" to `UNCLASSIFIED`**, and the correlate
+   funnel counts pre-normalization empty statuses as unclassified, so the buckets always sum
+   to Total.
 
 ## Phases 4–6 (designed; gated until the next run)
 
-- **Phase 2.5/3** (gate + bounded verifier): scope/fixture guard wraps `internal/secrets`'s
+- **Phase 2.5/3** (gate + bounded verifier): scope/fixture guard wraps `jsscan-secrets`'s
   existing bounded verifier (≤5 concurrent, 5 s, ≤50 probes); bound-endpoint probes are GET/HEAD
   only, zero redirects, 4 KB response cap, netguard-pinned dialer, and ship inert (`MANUAL_ONLY`)
   unless the operator explicitly enables the pass on an authorized estate. Fixture markers
@@ -96,13 +97,13 @@ and the correlate joins over `scan_module_exports` are the machinery that shrink
 - **Phase 2 LLM ranker (local only)**: metadata-only prompt (prefix, length, entropy, bucket,
   dotted path, bound endpoint — never the value) to an operator-configured OpenAI-compatible
   local endpoint; ships off by default. **No model call ran during this session.**
-- **Phase 4 sourcemap differential** and **dossier/regression CLI** (`cmd/triage dossier|record`
-  appending curated rows to the self-bench CSV, mirroring how `bench_self.csv` grows) come once
-  those run with fresh crawls.
+- **Phase 4 sourcemap differential** and **dossier/regression CLI** (`jsscan-triage
+  dossier|record` appending curated rows to the self-bench CSV, mirroring how `bench_self.csv`
+  grows) come once those run with fresh crawls.
 
 ## Regression pins to keep green
 
-`internal/astsink` (bucket table), `internal/introspect` (JWT/AWS/gh-soft data), `internal/policy`
-(tier0/tierA/tierB tables + alphabet rules + the unpaired-Izk3-style stays-unclassified pin),
-`internal/correlate` (funnel/bound fixture), `internal/platform/store_triage_test.go` (defaults +
-enrichment backfill).
+`jsscan-astsink` (bucket table), `jsscan-policy` (`introspect` JWT/AWS/gh-soft data, `policy`
+tier0/tierA/tierB tables + alphabet rules + the unpaired-Izk3-style stays-unclassified pin),
+`jsscan-correlate` (funnel/bound fixture), and the `crates/jsscan-store` triage tests
+(defaults + enrichment backfill).

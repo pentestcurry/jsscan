@@ -211,7 +211,7 @@ Pi terminal to know what the harness is doing:
   in-scope domain); every other mutating endpoint stays with the operator;
 - no automatic sign-up or submission anywhere (cut from v2 design);
 - no LLM calls of any kind: no model inference on raw secrets — the local-model
-  ranker of the triage roadmap stays env-gated inside this repo's Go code, and
+  ranker of the triage roadmap stays env-gated inside the repo's Rust code, and
   the harness must never send secret values anywhere;
 - secrets never leave the machine in chat, exports, or tool results beyond the
   local session.
@@ -284,7 +284,7 @@ class of failure where one view throws and the dashboard silently keeps the prev
 on screen — a temporal-dead-zone error at init once took down History, Agent, Evidence,
 Authorization, Diff and the command palette while the launch page kept working, with no
 message anywhere. It caught that defect on its first run, against the build that still had
-it. Run it after any change to `cmd/serve/ui/*`; the UI is embedded at build time, so a
+it. Run it after any change to the dashboard UI source (`crates/jsscan-server/ui-src/*`); the UI is embedded at build time, so a
 served `app.js` that is not the one you edited is a green test for the wrong file.
 
 ## Model wiring (post-login findings, 2026-10-19)

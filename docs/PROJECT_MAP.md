@@ -1,14 +1,11 @@
 # JS Scanner — Project Map
 
-> One-page map of the whole project: purpose, the two implementations, the pipeline, every
-> component, the data model, the safety invariants, and where the docs live.
+> One-page map of the whole project: purpose, architecture, the pipeline, every component,
+> the data model, the safety invariants, and where the docs live.
 >
-> Generated 2026-10-31 from the tree plus the graphify knowledge graph
-> (full corpus: 781 files → `graphify-out/graph.json`: 8,459 nodes · 24,611 edges ·
-> 392 communities, from 654 code files + 126 docs + 1 paper).
-> The graph output is local build output and is not committed; the 2026-11-03 size
-> cleanup removed the 73 MB snapshot. Rebuild it before using §12.
-> This is a navigation aid, not a replacement for `docs/STATE-OF-PLAY.md`.
+> This describes the **Rust-only tree**. The Go implementation was deleted in the
+> 2026-12-05 cutover; `docs/RUST_PORT.md` records the port history. This is a navigation
+> aid, not a replacement for `docs/STATE-OF-PLAY.md`.
 
 ---
 
@@ -17,9 +14,9 @@
 `jsscan` ("JS Scanner") is a **local-first, authorised security-testing toolkit**:
 
 - subdomain enumeration (passive sources + external tools + brute-force),
-- live host probing (HTTP/HTTPS, tech hints, TLS/JA3S/JA4S, takeover, ECH),
+- live host probing (HTTP/HTTPS, tech hints, TLS/JA4S, takeover, ECH),
 - a **JS-aware crawl** that extracts routes, parameters, secrets and findings,
-- an external **nuclei** pass,
+- an optional external **nuclei** pass,
 - independent evidence collection (OpenAPI, Wayback, archives),
 - authorisation discovery (VDP / security.txt) and scope derivation,
 - a **loopback-only dashboard** that hosts the scanner and other modules,
@@ -31,39 +28,35 @@ active mutations prove one request at a time.
 
 ---
 
-## 2. Two implementations (Go is the oracle, Rust is the port)
+## 2. Implementation (Rust-only)
 
-| | Go tree | Rust tree |
-| --- | --- | --- |
-| Status | **Oracle** — every behaviour is defined here | Port, crate per subsystem, still being cut over |
-| Location | `cmd/`, `internal/` | `crates/` |
-| Size | module `jsscan`, Go 1.26 | **25 crates, 62,656 lines, 844 tests** |
-| HTTP server | `cmd/serve` | `crates/jsscan-server` (61/61 routes registered) |
-| CLI | `cmd/enum`, `cmd/triage` | Go-only for now |
-| Ledger | `docs/PROJECT-CHANGELOG.md` | `docs/RUST_PORT.md` |
-| Gates | `go test`, dashboard smoke | `scripts/parity-routes.sh`, `parity-mutations.sh`, `rust-gate.sh` |
-
-The Rust server serves the same embedded UI and reads the same SQLite store. Still Go-only per
-`README.md`: the two CLIs, form login/token refresh, the GraphQL introspection probe, enum
-fabrication rules, and the cutover itself.
+| | Rust tree |
+| --- | --- |
+| Status | **The implementation** (Go tree deleted 2026-12-05) |
+| Location | `crates/` — 26 workspace crates (`Cargo.toml`, resolver 2, `rust-version = 1.95`) |
+| Server | `crates/jsscan-server` → `jsscan-server` binary (61/61 routes registered) + embedded Svelte UI |
+| CLIs | `crates/jsscan-cli` → `jsscan-enum`, `jsscan-triage` |
+| LAN helper | `netprobe/` — own crate + lockfile, excluded from the workspace |
+| Ledger | `docs/RUST_PORT.md` (port), `docs/PROJECT-CHANGELOG.md` (history) |
+| Gates | `scripts/rust-gate.sh`, `smoke.sh`, `parity.sh`; CI in `.github/workflows/` |
 
 ```
                  ┌──────────────────────────────────────────────┐
-                 │             cmd/serve  (Go)                  │
-   operator ───▶ │  crates/jsscan-server (Rust, 61/61 routes)   │
-                 │  loopback 127.0.0.1:8080 · embedded SPA       │
+                 │  crates/jsscan-server (61/61 routes)         │
+   operator ───▶ │  loopback 127.0.0.1:8080 · embedded Svelte   │
+                 │  SPA (ui-src → ui → include_bytes!)          │
                  └───────────────┬──────────────────────────────┘
                                  │ REST + SSE + JSONL
                                  ▼
                  ┌──────────────────────────────────────────────┐
-                 │  Runner / Supervisor (pipeline state machine)│
+                 │  Runner / Supervisor (jsscan-runner)         │
                  └───┬───────────┬───────────┬───────────┬──────┘
                      ▼           ▼           ▼           ▼
-                enumerate → live probe → crawl → nuclei pass
-                                  │
-                                  ▼
+                enumerate → live probe → crawl → optional nuclei pass
+                                   │
+                                   ▼
                  ┌──────────────────────────────────────────────┐
-                 │  Store (SQLite, WAL + reader pool)           │
+                 │  Store (jsscan-store: SQLite, WAL + reader)  │
                  │  BatchWriter: 5 kinds, one tx per flush      │
                  └──────────────────────────────────────────────┘
                      ▲                       ▲
@@ -76,37 +69,41 @@ fabrication rules, and the cutover itself.
 
 | Path | What it is |
 | --- | --- |
-| `cmd/enum` | CLI: `discover`, `compare`, `tools` (no HTTP server) |
-| `cmd/serve` | Loopback HTTP server, embedded SPA, REST + SSE + JSONL |
-| `cmd/triage` | Offline triage CLI (AST sinks, policy status, dossiers) |
-| `internal/` | Go packages — the oracle (25 packages) |
-| `crates/` | Rust port — 25 crates |
-| `netprobe/` | Rust raw-socket helper, **excluded from the workspace**, own lockfile |
-| `harness/` | Pi agent harness (7 read-only GET tools + policy/scope gate), stress rig, tools |
-| `.pi/`, `.pi-runtime/` | Harness extension + pinned Pi runtime (npm, node_modules ignored) |
-| `scripts/` | Build, parity, verification, stress helpers |
+| `crates/` | 26 workspace crates: `jsscan-core`, `jsscan-store`, `jsscan-secrets`, `jsscan-crawl`, `jsscan-jsparse`, `jsscan-net`, `jsscan-enum`, `jsscan-evidence`, `jsscan-nuclei`, `jsscan-runner`, `jsscan-server`, `jsscan-signals`, `jsscan-live`, `jsscan-vdp`, `jsscan-auth`, `jsscan-policy`, `jsscan-harnesspolicy`, `jsscan-netvapt`, `jsscan-pimodel`, `jsscan-render`, `jsscan-module`, `jsscan-brute`, `jsscan-correlate`, `jsscan-astsink`, `jsscan-parity`, `jsscan-cli` |
+| `crates/jsscan-server/` | Server binary, routes (`src/app.rs`, `src/app/routes_*.rs`), embedded UI (`src/ui.rs`), `src/netvapt_module/`, agent loop |
+| `crates/jsscan-server/ui-src/` | Svelte 5 dashboard source (Vite) |
+| `crates/jsscan-server/ui/` | Synced UI build embedded at compile time — generated, do not hand-edit |
+| `crates/jsscan-cli/` | `jsscan-enum` (`src/bin/enum.rs`) + `jsscan-triage` (`src/bin/triage.rs`) |
+| `crates/jsscan-secrets/testdata/bench_self.csv` | Self-bench corpus |
+| `netprobe/` | Raw-socket LAN helper, **excluded from the workspace**, own lockfile |
+| `harness/` | Agent harness (`README.md`): policy template, stress rig, smoke + tools |
+| `.pi/`, `.pi-runtime/` | Legacy Pi extension + pinned Pi runtime (opt-in `--pi-autostart`) |
+| `scripts/` | Gates/helpers: `rust-gate.sh`, `smoke.sh`, `parity.sh`, `build-netprobe.sh` |
 | `docs/` | Roadmaps, changelogs, state of play, this map |
-| `data/` | Live SQLite + exports — **sensitive, gitignored, never commit** |
-| `research/`, `wordlists/`, `testdata/` | Research notes, brute-force wordlists, fixtures |
+| `data/knowledge/` | Compiled, tracked knowledge artifact (runtime reads only this) |
+| `data/` (rest) | Live SQLite + exports — **sensitive, gitignored, never commit** |
+| `research/`, `wordlists/`, `testdata/` | Research notes (+ `research/knowledge/`), brute-force wordlist, fixtures |
+| `.github/workflows/` | CI: `ci.yml`, `rust.yml`, `knowledge.yml` (plus `secret_scanning.yml`) |
 | `bin/` | Deployed helper binary (`bin/netprobe`) |
+| `_start_serve.sh`, `start-scanner.bat`, `_collect_logs.sh` | Launchers and log collector |
 
 ---
 
 ## 4. Pipeline
 
-Order is fixed: **enumerate → live probe → crawl (ends with the nuclei pass) → done.**
-Only `crawl` produces URLs, parameters and secrets.
+Order is fixed: **enumerate → live probe → crawl → done**; the nuclei pass is opt-in and
+parked off by default. Only `crawl` produces URLs, parameters and secrets.
 
 ```
- enumerate ──▶ live probe ──▶ crawl ──▶ nuclei ──▶ done
- (sources +    (HTTP/TLS/     (routes,   (external
+ enumerate ──▶ live probe ──▶ crawl ──▶ (nuclei, opt-in) ──▶ done
+ (sources +    (HTTP/TLS/     (routes,   external
   tools +       takeover/      params,    binary)
   brute)        ECH)           secrets)
 ```
 
 Stage facts worth knowing:
 
-- **Ascan probes its own apex** (`withTargetHost`); the scope rules never exclude the apex.
+- **A scan probes its own apex**; the scope rules never exclude the apex.
 - **A crawl is unlimited** (rate/per-host/scope guards stay; Stop remains).
 - **Stop captures the pending frontier** → `scans.crawl_frontier_json`; resume restores it.
 - **A re-crawl re-traverses** URL→body-hash pairs; only changed bodies are re-analysed.
@@ -115,58 +112,36 @@ Stage facts worth knowing:
 
 ---
 
-## 5. Component map
+## 5. Component map (crates)
 
-### 5.1 Recon / enumeration
-
-| Go | Rust | Responsibility |
-| --- | --- | --- |
-| `internal/enum`, `brute`, `dns` | `jsscan-enum`, `jsscan-brute`, `jsscan-net` | passive sources (certspotter, github, urlscan, wayback, ct, …), external tools, permutations, wildcard profiles, DoH |
-| `internal/netguard`, `ratelimit` | `jsscan-net` | DNS-pinned dialer, token buckets |
-| `internal/auth` | `jsscan-auth` | cookie jar, 401 recovery, form login |
-
-### 5.2 Live probing / TLS
-
-| Go | Rust | Responsibility |
-| --- | --- | --- |
-| `internal/live` | `jsscan-live` | HTTP/HTTPS probing, tech hints, takeover, ECH |
-| `internal/tls` | `jsscan-tls`, `jsscan-net::ja4s` | certs, JA3/JA3S, wire-derived JA4S |
-
-### 5.3 Crawl / JS analysis
-
-| Go | Rust | Responsibility |
-| --- | --- | --- |
-| `internal/crawl` | `jsscan-crawl` | fetch, HTTP/1, HTML, source maps, webpack/vite/Next chunks, config probe, GraphQL, auth-diff, module binding, robots/sitemap, pooled TLS analysis |
-| `internal/secrets` | `jsscan-secrets` | 139 detector types + entropy/confidence, decode pass, 63 read-only verifiers (`jsscan-triage registry` prints the counts) |
-| `internal/signals` | `jsscan-signals` | DOM sinks, postMessage, prototype pollution, JWT/claims, middleware |
-| `internal/astsink`, `introspect` | `jsscan-astsink`, `jsscan-policy` | AST call-site buckets, token decoders, two-tier verdicts |
-
-### 5.4 Active / external passes
-
-| Go | Rust | Responsibility |
-| --- | --- | --- |
-| `internal/nuclei` | `jsscan-nuclei` | external nuclei wrapper, process-group kill, budget, result normalisation |
-| `internal/evidence` | `jsscan-evidence` | OpenAPI discovery, Wayback, archived bundles |
-| `internal/render` | `jsscan-render` | out-of-process headless browser, `--dump-dom`, DOM canary |
-| `internal/vdp` | `jsscan-vdp` | security.txt / platform scope / disclose.io / own-site probe → verdict |
-| `internal/netvapt` + `netprobe/` | `jsscan-netvapt` + `netprobe` | LAN discovery; scope validation in Go/Rust, wire in the Rust helper |
-
-### 5.5 Platform, orchestration, storage, UI
-
-| Go | Rust | Responsibility |
-| --- | --- | --- |
-| `internal/platform` | `jsscan-runner`, `jsscan-store` | pipeline state machine, supervisor, hub, SQLite store, BatchWriter |
-| `internal/module` | `jsscan-module` | tool registry, `/api/m/<id>` mounting |
-| `cmd/serve` | `jsscan-server` | HTTP app, routes, export, replay, streams, UI |
-| — | `jsscan-parity` | Go↔Rust store diff (Rust-only instrument) |
-| `internal/pimodel`, `harnesspolicy`, `policy`, `correlate` | `jsscan-pimodel`, `jsscan-harnesspolicy`, `jsscan-policy` | agent model config, policy build/validate, offline triage |
-
-### 5.6 Shared
-
-| Go | Rust | Responsibility |
-| --- | --- | --- |
-| `internal/platform/types.go` etc. | `jsscan-core` | models, time, TLS info, test temp dirs |
-| `internal/testtemp` | `jsscan-core::testtemp` | Windows-safe temp dirs |
+| Crate | Responsibility |
+| --- | --- |
+| `jsscan-core` | models, time, TLS info, Windows-safe `testtemp` |
+| `jsscan-store` | schema, migrations, reads/writes, BatchWriter, vdp/netvapt/agent tables, WAL reader pool |
+| `jsscan-secrets` | detector registry (139 types; `jsscan-triage registry` prints live counts), entropy/context tiers, decode pass, read-only verifiers |
+| `jsscan-crawl` | fetch, HTTP/1, HTML, source maps, webpack/vite/Next chunks, config probe, GraphQL, auth-diff, module binding, robots/sitemap, TLS analysis |
+| `jsscan-jsparse` | AST walk; routes; parameters (query/body/path/GraphQL) |
+| `jsscan-net` | client profiles, DNS/DoH/ECH, netguard, JA4S, rate limits |
+| `jsscan-enum` | passive sources, external tools, wildcard profiles, tool registry |
+| `jsscan-brute` | wordlist + permutations |
+| `jsscan-live` | HTTP/HTTPS probing, tech hints, takeover, ECH, Check orchestration |
+| `jsscan-signals` | DOM sinks, postMessage, prototype pollution, JWT/claims, headers/cookies/WAF, leaks, OpenAPI |
+| `jsscan-astsink` | AST call-site sink extraction |
+| `jsscan-policy` | offline triage policy: `introspect.rs` (JWT/AWS/gh-soft decoders), `policy.rs` (two-tier verdicts) |
+| `jsscan-correlate` | funnel, endpoint binding, blast radius, sink census |
+| `jsscan-evidence` | OpenAPI discovery, Wayback, archived bundles |
+| `jsscan-nuclei` | external nuclei wrapper, process-group kill, budget, result normalisation |
+| `jsscan-render` | out-of-process headless browser, `--dump-dom`, DOM canary |
+| `jsscan-vdp` | security.txt / platform scope / disclose.io / own-site probe → verdict |
+| `jsscan-auth` | cookie jar, CSRF, bearer plumbing |
+| `jsscan-harnesspolicy` | scope derivation, policy build/validate, gate + nine `jsscan_*` tools |
+| `jsscan-pimodel` | agent model config (settings/models/auth) |
+| `jsscan-netvapt` | LAN CIDR/scope validation, decoding, helper probe, persistence glue |
+| `jsscan-module` | platform module registry, `/api/m/<id>` prefix |
+| `jsscan-runner` | pipeline stages, queue, hub, live probe stage, auth-diff, verification |
+| `jsscan-server` | HTTP app, routes, export, replay, streams, UI, vapt assistant + netvapt adapter |
+| `jsscan-parity` | `store-diff` / `corpus` / `extract` store instruments |
+| `jsscan-cli` | `jsscan-enum` and `jsscan-triage` CLI binaries |
 
 ---
 
@@ -176,12 +151,13 @@ Stage facts worth knowing:
   listed by `GET /api/modules` (contract: `docs/PLATFORM.md`).
 - **Tabs:** History, Launch, Scan (URLs, Secrets, Parameters, Findings, Hygiene, Changes, TLS,
   Modules, Nuclei, Evidence, Authorization, Diff), Agent, Modules.
-- **Modules today:** scanner (default), Network Recon (`netvapt`), plus new tools via the
-  registry. A tool owns its own tables; it must not add columns to `scans`.
+- **Modules today:** scanner (default) and the VAPT assistant / Network Recon (`netvapt`).
+  A tool owns its own tables; it must not add columns to `scans`.
 - **Heavy reads** use the WAL `mode=ro` reader pool; the writer stays single. The scan-open
   payload is a **shell** (no row arrays); rows travel through `/secrets`, `/params`, `/hosts`,
   `/names`.
-- **The UI is embedded at build time** — after editing `cmd/serve/ui/*`, rebuild the server.
+- **The UI is embedded at build time** — edit `crates/jsscan-server/ui-src/`, run
+  `npm run check` → `npm run build` → `node scripts/sync-ui.mjs`, then rebuild the server.
 
 ---
 
@@ -206,15 +182,15 @@ one transaction.
 | `scan_exclusions`, `scan_names`, `scan_schedule` | scope, enumeration names, scheduling |
 | `vdp_records` | authorisation records (verbatim) |
 | `net_runs`, `net_hosts`, `net_ports` | LAN recon, keyed by `run_id` (**never** `scan_id`) |
-| `agent_events` | Pi agent log (memory-only heartbeat) |
+| `agent_events` | agent log (memory-only heartbeat) |
 
 ---
 
 ## 8. Safety & scope invariants (do not regress)
 
 - **Loopback only.** The dashboard refuses non-loopback addresses.
-- **`netguard` refuses every non-public address**, by design. `netvapt` is the *only*
-  package allowed to dial RFC1918, and only after `ValidateCIDR` (`/22`..`/32`) and
+- **`netguard` (`jsscan-net`) refuses every non-public address**, by design. `jsscan-netvapt`
+  is the only crate allowed to dial RFC1918, and only after `ValidateCIDR` (`/22`..`/32`) and
   `PrefixOnInterface`. Never relax `netguard` to make a LAN tool work.
 - **Routed LAN scans** require `routed: true`; ARP cannot cross a router, so that mode sends
   SYNs to the gateway MAC. On-link keeps the ARP path.
@@ -250,23 +226,26 @@ one transaction.
 ## 10. Build / run / test
 
 ```bash
-# Rust (the server since the Go cutover; Go remains only as history)
-bash _start_serve.sh                      # build + run dashboard (in-process Ollama loop) on 127.0.0.1:8080
+# Rust-only (the Go tree was deleted at the 2026-12-05 cutover)
 cargo build --release -p jsscan-server
-cargo test -p jsscan-server -p jsscan-store -p jsscan-harnesspolicy
-JSSCAN_ADDR=127.0.0.1:8080 ./target/release/jsscan-server data/scans.db \
-  --policy harness/policy/jsscan.policy.md
+cargo build --release -p jsscan-cli
+bash _start_serve.sh                       # runs target/release/jsscan-server on 127.0.0.1:8080
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo fmt --all -- --check
 
 # LAN helper
-cargo build --release --manifest-path netprobe/Cargo.toml
+bash scripts/build-netprobe.sh
 sudo setcap cap_net_raw,cap_net_admin=eip bin/netprobe   # after every rebuild
+
+# gates
+bash scripts/rust-gate.sh
+bash scripts/smoke.sh <store-copy> [scan-id]
+bash scripts/parity.sh 0 left.db right.db
 ```
 
-CI: `.github/workflows/rust.yml` runs fmt + clippy (`-D warnings`) + tests on changes under
-`JS_SCANNER/crates/**`.
+CI (`.github/workflows/`): `ci.yml` (rust fmt/clippy/tests, netprobe, RustSec audit, knowledge
+check), path-filtered `rust.yml`, and `knowledge.yml`.
 
 ---
 
@@ -274,37 +253,31 @@ CI: `.github/workflows/rust.yml` runs fmt + clippy (`-D warnings`) + tests on ch
 
 | Doc | Read it for |
 | --- | --- |
+| `README.md` | Project overview, status (under active development), build/run |
+| `README_UI.md` | Dashboard UI architecture and data flow |
 | `docs/STATE-OF-PLAY.md` | **The single page** — what is built, what is weak, what is left |
 | `docs/PROJECT-CHANGELOG.md` | Detailed change history, §3.x numbered behaviours |
-| `docs/RUST_PORT.md` | Rust conversion ledger, one wave per commit, parity gates |
+| `docs/RUST_PORT.md` | Rust conversion ledger, one wave per commit, crate inventory |
 | `docs/PLATFORM.md` | Module registry contract, `/api/m/<id>`, table ownership |
 | `docs/TRIAGE_PIPELINE.md` | AST sinks, token decoders, verdicts, SQL correlate |
-| `docs/ENUM_STAGE_PLAN.md` | Enumeration reliability work |
-| `docs/JS_SECRET_RESEARCH.md` | What the secret scanner misses, ranked |
-| `docs/PLATFORM_MODULES_PLAN.md`, `PLATFORM_NETVAPT_PLAN.md` | Module and LAN plans |
-| `docs/IMPROVEMENT-ROADMAP.md` | Forward roadmap |
+| `docs/IMPROVEMENT-ROADMAP.md` | Earlier improvement roadmap (kept as a decision record) |
+| `docs/ENUM_STAGE_PLAN.md`, `docs/JS_SECRET_RESEARCH.md`, `docs/PLATFORM_*_PLAN.md` | Historical plans / research |
 | `docs/plan-2026-10-23.md` | Archived execution plan and its progress log |
 | `research/knowledge/README.md` | Knowledge packs: authoring → compiled artifact → runtime |
 | `research/knowledge/schema.md`, `lifecycle.md` | Row contract and propose → retire lifecycle |
-| `harness/README.md` | Pi harness, tools, policy gate |
-| `AGENTS.md` | Standing rules for any agent working here |
+| `harness/README.md` | Agent harness (direct Ollama loop, policy gate, tools) |
+| `AGENTS.md` | Standing context/rules for any agent working here |
 
 ---
 
 ## 12. Querying the map (graphify)
 
-The knowledge graph was built code-only and offline. `graphify-out/` is generated,
-not committed; rebuild it with `graphify update .` before running these queries:
+The knowledge graph was historically built offline from the tree and is not committed
+(`graphify-out/`). Rebuild it on the current Rust tree with `graphify update .` before using
+queries such as:
 
 ```bash
 graphify query "how does secret verification work?"
-graphify path "ExtractSecrets" "verify.rs"
 graphify explain "Crawl"
 graphify god-nodes --top 15
-graphify affected "ExtractSecrets" --depth 2
-graphify update .            # incremental, no API cost
 ```
-
-Top hubs in the graph (architectural choke points):
-`Dir() 102`, `Crawl() 87`, `server 85`, `Response 81`, `OpenStore() 80`,
-`ExtractSecrets() 77`, `App 72`, `writeJSON() 60`, `writeErr() 52`, `esc() 48`.

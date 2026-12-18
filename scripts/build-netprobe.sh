@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Build the Rust packet helper and put it where the dashboard looks for it.
 #
-# The helper is never linked into the Go binary: it is a subprocess speaking
-# JSONL (protocol v1), which is what keeps `CGO_ENABLED=0` builds working.
+# The helper is never linked into the server binary: it is a subprocess speaking
+# JSONL (protocol v1).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Rust-only smoke gate (replaces the Go-oracle parity-*.sh family at cutover).
+# Rust-only smoke gate.
 #
 #   ./scripts/smoke.sh <store-copy> [scan-id]
 #

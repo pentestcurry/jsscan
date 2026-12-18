@@ -9,11 +9,13 @@ what blocks what, what protects what.*
 process-group kill still stands), batch deletion and Scan again shipped, and the routed-run
 OS hint ships from SYN-reply TTLs — see `docs/RUST_PORT.md`, wave 46 follow-ups.*
 
-**State at the time of writing.** The Rust port is at instrument parity with the Go oracle
-and faster where measured (113 MB export: 3.3 s release Rust vs 7.4 s Go). The Go tree
-carries **6,346 uncommitted insertions across 99 files** — complete and green (the full Go
-suite passes; changelog §3.158/3.159 documents the battery) — which is the repo's only
-backup of that work right now.
+> **Historical document.** It was written while the Go tree was the oracle. The Go
+> implementation was deleted in the 2026-12-05 cutover — Rust is the only implementation now.
+> See `docs/IMPROVEMENT-PLAN-2026-12-08.md` for the current plan.
+
+**State at the time of writing (2026-10-31).** The Rust port was at instrument parity with
+the Go oracle and faster where measured (113 MB export: 3.3 s release Rust vs 7.4 s Go).
+The Go tree then carried uncommitted work; both trees were superseded by the cutover.
 
 ---
 
@@ -133,11 +135,11 @@ beyond the authorisation stamp. Ledger: `docs/RUST_PORT.md` wave 47.
 | 25 | ✅ DONE (2026-11-04) — Rust netvapt spawn takes its own process group | S | A cancelled run cannot leave SYNs in flight |
 | 26 | ✅ DONE (2026-11-04) — `panic = "abort"` kept for release; a panic hook names the crash, netprobe states the same, and the stance is documented | S | Unwinding past the single SQLite writer is the worse failure; startup reconciliation covers the restart |
 
-**Deliberate divergences (2026-11-04).** The Rust netvapt module is the reference. The VAPT
-assistant/engagement flow is Rust-only until cutover, and the Rust external-engine path
-requires the helper for the attachment gate. Go carries the module safety fixes (restart
-recovery, prefix-overlap guard, stop/delete cancellation) and the service/TLS/identity port
-fields; it does not implement the engagement flow.
+**Deliberate divergences (2026-11-04, historical).** The Rust netvapt module was the
+reference. After the 2026-12-05 cutover the Go tree is gone: the Rust VAPT
+assistant/engagement flow, restart recovery, prefix-overlap guard and stop/delete
+cancellation are the only implementation, and the external-engine path requires the helper
+for the attachment gate.
 
 ---
 

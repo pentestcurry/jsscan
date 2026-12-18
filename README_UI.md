@@ -132,10 +132,9 @@ runner's `{stage, pct, message, done?, error?}` progress events.
   fixed after the live stage).
 - A skipped nuclei pass arrives as a normal frame; the UI shows a persistent banner
   (and the warning is also stored on the scan, so it survives a reload).
-- A running scan whose `progress_at` has not moved for 10 minutes renders `no progress
-  Nm` and a notice linking `GET /api/debug/goroutines` (Rust serves the stall notice; the
-  goroutine dump route is Go-only and deliberately not ported). Status alone is not
-  liveness.
+- A running scan whose `progress_at` has not moved for the stall window renders
+  `no progress Nm` (the Go-era `GET /api/debug/goroutines` dump route was deliberately not
+  ported to the Rust server). Status alone is not liveness.
 
 ## 7. Keyboard and UX
 

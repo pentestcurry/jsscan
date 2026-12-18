@@ -1,9 +1,10 @@
 # State of play — what is built, what is weak in it, and what is left
 
-*Written 2026-10-22, after the gap-closing batch (changelog §3.63–§3.65).*
+*Written 2026-10-22, after the gap-closing batch (changelog §3.63–§3.65); updated for the
+Rust-only tree (Go cutover 2026-12-05).*
 
 This file exists because the answers to "what does the scanner do?" and "what does it
-still not do?" were spread across `AGENTS.md` (per-batch behaviours), `docs/PROJECT-CHANGELOG.md`
+still not do?" were spread across `AGENTS.md` (standing rules), `docs/PROJECT-CHANGELOG.md`
 (history), `research/19-the-build-plan.md` (the sequence) and eighteen research notes. This
 is the one page that holds all three answers in one place.
 
@@ -11,12 +12,12 @@ is the one page that holds all three answers in one place.
 
 | Question | Read |
 | --- | --- |
-| What is the code allowed to do / not regress? | `AGENTS.md` |
+| What is the code allowed to do / not regress? | `AGENTS.md` + `docs/PROJECT-CHANGELOG.md` |
 | When was it built and why that way? | `docs/PROJECT-CHANGELOG.md` |
 | What was measured, and what did it cost? | `research/01`–`research/19` |
 | What is the build sequence? | `research/19-the-build-plan.md` |
 | What is true *now*? | this file |
-| What is true in the **Rust port**, wave by wave? | `docs/RUST_PORT.md` |
+| The Rust port's wave-by-wave history (Go era → cutover) | `docs/RUST_PORT.md` |
 
 Every claim below was checked against the code at the commit named at the bottom. Where a
 number appears, it is a measurement from the research notes, not an estimate — and where
@@ -24,32 +25,29 @@ the research gives no number, this file says so.
 
 ---
 
-## The Rust port (2026-10-31)
+## Rust-only present (2026-12-05 cutover)
 
-The scanner is being converted to Rust crate-by-crate; **`docs/RUST_PORT.md` is the ledger**
-and reads as the port's history, one wave per commit. The state as of this section:
+The Go implementation was deleted on 2026-12-05; **Rust is the only implementation**.
+`docs/RUST_PORT.md` records the port history wave by wave. State at the cutover:
 
-- **62,656 lines of Rust across 25 crates, 844 tests** against 44,977 lines of Go. Every Go
-  package has a Rust crate; 61 of 61 API routes are registered (one deliberate deferral:
-  `/api/debug/goroutines`, a Go runtime dump).
-- **Every operator instrument passes against the Rust server**: the stress API suite 115/115
-  (every route, happy and error path), the dashboard smoke, the CDP clicker 214/214 — the
-  same clicker, the same rig, also green against Go — the route and mutation parity gates,
-  the store round-trip, and an end-to-end scan through the server's own queue.
-- **Measured**: the largest scan's 113 MB export serves in 3.3 s on release Rust against
-  Go's 7.4 s; the secrets engine reproduces Go's 191-row self-bench exactly; the store's
-  schema and rows match byte-for-byte on the 897 MB estate copy.
-- **Still Go-only**: the crawl extras (GraphQL introspection probe, cross-host external
-  scripts), form login/token refresh, the two CLIs (`cmd/enum`, `cmd/triage`), the enum
-  fabrication rules, Pi model listing, the unexercised store differential, and the cutover
-  itself — the launch scripts still start the Go binary, and Go remains the oracle until
-  the parity gates say otherwise.
-- **The Network Recon module is fully usable from Rust**: helper deployed at `bin/netprobe`
+- **~95k lines of Rust across 26 crates, 846 tests**; 61 of 61 API routes are registered
+  (one deliberate deferral: `/api/debug/goroutines`, a Go runtime dump with no Rust
+  equivalent).
+- **Operator instruments pass against the Rust server**: the stress API suite 115/115,
+  the dashboard smoke, the CDP clicker 214/214, the route/mutation parity gates, the
+  store round-trip, and an end-to-end scan through the server's own queue.
+- **Measured**: the largest scan's 113 MB export serves in 3.3 s on release Rust; the
+  secrets engine reproduces the self-bench corpus exactly; the store's schema and rows
+  match before/after on the estate copy.
+- **Everything is Rust**: `jsscan-enum` and `jsscan-triage` live in `crates/jsscan-cli`;
+  crawl extras, form login/token refresh, enum fabrication rules and model listing are
+  ported; the launch script (`_start_serve.sh`) starts `target/release/jsscan-server`; the
+  in-process direct-Ollama agent loop is the default agent path (legacy Pi is opt-in).
+- **The Network Recon module**: helper deployed at `bin/netprobe`
   (discovery needs `sudo setcap cap_net_raw,cap_net_admin=eip bin/netprobe` — re-apply after
   every helper rebuild), interfaces/runs/batch-delete/scan-again wired, routed scans fill
   the OS hint from SYN-reply TTLs (MAC/vendor/names are link-local only and honestly empty
-  in routed mode). An improvement roadmap with the remaining priorities is
-  `docs/IMPROVEMENT-ROADMAP.md`.
+  in routed mode). An improvement roadmap is `docs/IMPROVEMENT-ROADMAP.md`.
 
 ## VAPT hypothesis automation (2026-11-03)
 
@@ -144,7 +142,7 @@ unresolved table uses runtime owners instead of hardcoded port hints.
 
 ---
 
-## Baseline (2026-10-23, Wave 0)
+## Baseline (2026-10-23, Wave 0 — historical Go-era measurements, kept as reference)
 
 **Suites and smoke.** `CGO_ENABLED=0 go test ./...` (Windows) green; `CGO_ENABLED=1 go
 test ./...` (WSL) green after the extractor tests were corrected; `go vet ./...` clean;
@@ -199,20 +197,20 @@ hosts produced URLs). Route verification still does not exist as a stage: all mi
 routes remain `unverified` candidates. Hosts whose roots are bare (401/404/530) are
 seeded but yield nothing; distinct-host URL coverage is the known remaining gap.
 
-### 1.1 Enumeration — `internal/enum`, `brute`, `dns`
+### 1.1 Enumeration — `jsscan-enum`, `jsscan-brute`, `jsscan-net`
 
 | Capability | State |
 | --- | --- |
 | Passive sources | crt.sh, certspotter, RapidDNS, urlscan, Common Crawl, Wayback (retired at enum level) |
 | External tools | subfinder, findomain, amass, assetfinder, and the rest of the registry |
 | Recommended default set | `RecommendedPassiveSources` + `RecommendedTools`; each exclusion in those lists is a measured failure rate |
-| Bruteforce / permutations | `internal/brute`, with env/version tokens |
-| Wildcard detection | fingerprint profile + live probe, both hashing `enum.WildcardBodyCap` (4 KiB) |
+| Bruteforce / permutations | `jsscan-brute`, with env/version tokens |
+| Wildcard detection | fingerprint profile + live probe, both hashing the shared 4 KiB wildcard body cap |
 | Fabrication filter | resolves all-digit-label candidates and drops only on authoritative NXDOMAIN; every drop counted and named in a warning |
-| Source health | `Store.SourceReliability` from the last 20 scans; a source contributing far less than its best earlier run is named |
-| DNS record pivots | TXT/MX/NS/SOA/CAA record collection (`internal/dns`) |
+| Source health | `jsscan-store` source reliability from the last 20 scans; a source contributing far less than its best earlier run is named |
+| DNS record pivots | TXT/MX/NS/SOA/CAA record collection (`jsscan-net`) |
 
-### 1.2 Live probing — `internal/live`, `tls`, `netguard`
+### 1.2 Live probing — `jsscan-live`, `jsscan-net`
 
 HTTP/HTTPS probe with tech hints, takeover detection against a revisioned fingerprint DB
 (a system-resolver NXDOMAIN is confirmed by a two-resolver DoH quorum; unknown is never
@@ -220,16 +218,16 @@ dangling), TLS
 inspection (wire JA4S, honest client-config and ServerHello hashes, certificate, ECH
 presence from the HTTPS RR), port
 sweep with a `deep` mode, and dangling-CNAME
-verdicts. Every request goes through `netguard.DialContext`, which resolves and rejects
-non-public addresses before dialling the resolved IP.
+verdicts. Every request goes through the `jsscan-net` netguard dialer, which resolves and
+rejects non-public addresses before dialling the resolved IP.
 
-### 1.3 Crawl — `internal/crawl`
+### 1.3 Crawl — `jsscan-crawl`
 
 | Capability | State |
 | --- | --- |
-| Mode | **one mode: unlimited.** `crawl.ModeMax` with `Unlimited` — request, duration, depth, per-host, data-file, external-script, body-budget and route-candidate ceilings all lifted. Rate limit and per-host delay stay |
+| Mode | **one mode: unlimited.** Request, duration, depth, per-host, data-file, external-script, body-budget and route-candidate ceilings all lifted. Rate limit and per-host delay stay |
 | Discovery | robots → sitemap → page links → scripts → webpack/vite chunks → Next chunks → source maps → original sources → hydration JSON → webpack chunk map |
-| Route extraction | jsluice AST (cgo) or a regex fallback (no-cgo, warns at crawl start) |
+| Route extraction | AST route/parameter extraction (`jsscan-jsparse`) |
 | Route verification | soft-404 check in every mode, bounded by its own caps; `ws-discovery` rows excluded |
 | Parameters | query, body (key tree), GraphQL, path — with verb and endpoint where the AST shows them |
 | GraphQL | GET `{__typename}` → one-request APQ → full `__schema` only after the endpoint is fingerprinted; bounded typo suggestions |
@@ -241,7 +239,7 @@ non-public addresses before dialling the resolved IP.
 | Resume | refuses already-fetched URLs **and restores the pending frontier saved on stop** (`crawl_frontier_json`), so the discovered-but-unfetched URLs continue (§3.70); the progress bar is per-run because an unlimited crawl has no known total |
 | Politeness | token-bucket rate limiter, per-host pacing that only ever slows, `Retry-After` honoured, 403-after-200 treated as a WAF engaging |
 
-### 1.4 Secrets — `internal/secrets`
+### 1.4 Secrets — `jsscan-secrets`
 
 **139 detector types · 222 bench rows · precision 1.0000 / recall 1.0000 · 63 read-only verifiers.** `jsscan-triage registry` prints these from the code.
 
@@ -251,7 +249,7 @@ shapes, the unnamed entropy family, and the context tier. Plus a decode pass (`+
 AST-derived value labels, and a discipline suite that fails the build when a detector ships
 without a validator, a bench row, a pinned test and a stated verifier status.
 
-### 1.5 Signals and findings — `internal/signals`
+### 1.5 Signals and findings — `jsscan-signals`
 
 Missing security headers, cookie flags, WAF fingerprinting, leak-file classification,
 OpenAPI parsing, JWT structure, and JS heuristics (DOM sinks — innerHTML/eval plus
@@ -259,7 +257,7 @@ jQuery markup, attribute and navigation classes, all runtime-demoted — postMes
 pollution) with a runtime-plumbing demote. The estate rollup is computed server-side and
 `delta` findings inherit the underlying secret's severity.
 
-### 1.6 Active testing — `internal/crawl/authdiff.go`
+### 1.6 Active testing — `jsscan-crawl` (auth-diff)
 
 The `confirm_signals` pass also probes CVE-2025-29927 on Next.js-fingerprinted hosts
 (baseline vs `x-middleware-subrequest: middleware`, only a 401/403→2xx change is a
@@ -272,14 +270,13 @@ persist, and the identifier is mutated (path first, body second) to distinguish 
 key tree, so a validating endpoint answers instead of returning 400. Coverage and the
 second identity are both reported.
 
-### 1.7 Evidence — `internal/evidence`
+### 1.7 Evidence — `jsscan-evidence`
 
-The off-by-default `archived-bundles` source lists JS/JSON captures through CDX and
-fetches replay bodies with the dedicated `jsscan-archive/1.0` client under body/byte
-budgets (§3.100). With the scan option `archived_bundles`, the crawl feeds each body
-through `crawl.AnalyzeJSBody` — the extracted scanJS core — so routes, parameters,
-secrets and findings use the same extractors and sinks as a fetched script, and the URL
-rows are saved with source `wayback-archive` (§3.101).
+The `archived-bundles` pass lists JS/JSON captures through CDX and fetches replay bodies with
+the dedicated `jsscan-archive/1.0` client under body/byte budgets (§3.100). With the scan
+option `archived_bundles`, the crawl feeds each body through the same JS analyzer it uses
+for a fetched script (`jsscan-crawl`), so routes, parameters, secrets and findings use the
+same extractors and sinks, and the URL rows are saved with source `wayback-archive` (§3.101).
 
 OpenAPI discovery (root → Swagger UI → initializer → document, redirects only within the
 host, every distinct spec per host), a Wayback **index** query, optional Cert Spotter /
@@ -287,16 +284,16 @@ RapidDNS / urlscan / Common Crawl adapters, and an explicit verifier (GET/HEAD/O
 1 req/s, netguard-pinned, scope-filtered, templates skipped). Collection is an operator
 action, never a scan stage.
 
-### 1.8 Authorization — `internal/vdp`, `harnesspolicy`
+### 1.8 Authorization — `jsscan-vdp`, `jsscan-harnesspolicy`
 
 security.txt → policy pages (markdown twin preferred) → platform scope dumps + disclose.io
 → own-site probe, with the verdict `platform/own/none/unknown` — where `unknown` is never
-phrased as "no programme found". `DeriveHostScope` turns the record into host scope and the
-live stage **excludes out-of-scope hosts before any request**, additively, with no scan
-option to switch it off. Out-of-scope environment categories (`uat`, `dev`, `staging`, …)
+phrased as "no programme found". The host-scope derivation turns the record into host scope
+and the live stage **excludes out-of-scope hosts before any request**, additively, with no
+scan option to switch it off. Out-of-scope environment categories (`uat`, `dev`, `staging`, …)
 become DNS-label rules.
 
-### 1.9 Render — `internal/render`
+### 1.9 Render — `jsscan-render`
 
 The operator render action is reachable from the scan page's **Render DOM** button
 (confirm first) or the API; its `canary` flag feeds an inert `#jsscan=<token>`
@@ -305,12 +302,11 @@ a `dom_flow` row (info in inert contexts); it is not an execution claim and runs
 payload (§3.103–§3.104).
 
 A headless Chrome/Chromium out of process (`--dump-dom`, no new dependency), with the host
-pinned through `netguard.Resolve` + `--host-resolver-rules`, a process-group kill, an 8 MiB
-output cap and a 20 s default deadline. `crawl.LinksFromHTML` is the crawler's own
-extractor, so a rendered DOM's scripts and links become `source='render'` rows the normal
-crawl reads.
+pinned through netguard resolution + `--host-resolver-rules`, a process-group kill, an 8 MiB
+output cap and a 20 s default deadline. The crawler's own HTML link extractor is reused, so
+a rendered DOM's scripts and links become `source='render'` rows the normal crawl reads.
 
-### 1.10 Pipeline, storage and dashboard — `internal/platform`, `cmd/serve`
+### 1.10 Pipeline, storage and dashboard — `jsscan-runner`, `jsscan-store`, `jsscan-server`
 
 The selectable enum source `github-code` reads `JSSCAN_GITHUB_TOKEN`, makes no request
 without it, and emits only hostnames under the scan domain (one query per scan, §3.97).
@@ -323,31 +319,35 @@ the scope joins), `BatchWriter`, SSE + JSONL hubs, scheduling with pause/resume,
 use the WAL reader pool (§3.94); the Params tab filters client-side on bound/unbound and
 `value_kind` and shows Bound/Kind/Places (§3.96).
 
-The dashboard is a **platform host** since §3.110: `internal/module` keeps a registry of
+The dashboard is a **platform host** since §3.110: `jsscan-module` keeps a registry of
 tools, the scanner is the default module (it owns the root `/api/...` paths), and any
 further tool mounts at `/api/m/<id>` and is listed by `GET /api/modules`. The shell is
-module-neutral — `#/` is the tool picker, `#/scan` is the scanner's launch form — and
-`--brand` names the platform. Contract and recipe: `docs/PLATFORM.md`. **The store did not
-become modular**: `scans` still carries the stage-summary blobs, listed as deferred in
-§3.110. The `DeleteScan` cascade was fixed separately in §3.111 — it now clears every table
-that carries a `scan_id`, and a schema-derived test fails if a new one is forgotten.
+module-neutral — `#/` is the tool picker, `#/scan` is the scanner's launch form — and the
+brand default is `DEFAULT_BRAND` in `crates/jsscan-server/src/modules.rs`. Contract and
+recipe: `docs/PLATFORM.md`. **The store did not become modular**: `scans` still carries the
+stage-summary blobs, listed as deferred in §3.110. The `DeleteScan` cascade was fixed
+separately in §3.111 — it now clears every table that carries a `scan_id`, and a
+schema-derived test fails if a new one is forgotten.
 
 **Network VAPT (§3.112).** The platform's second module is LAN device discovery. A Rust
 helper (`netprobe/`) owns the wire — passive capture (ARP, mDNS, SSDP, NBNS, LLMNR, DHCP),
 then one ARP request per silent address, then one SYN per port to hosts that answered ARP —
-and streams JSONL (protocol v1) to `internal/netvapt`, which validates the CIDR (private,
+and streams JSONL (protocol v1) to `jsscan-netvapt`, which validates the CIDR (private,
 `/22`..`/32`, and configured on the chosen interface) and persists `net_runs`/`net_hosts`/
 `net_ports`. It is the **one** place in the repo that dials private space: `netguard` refuses
-it by design, so this package carries its own allowlist. Quiet means passive-first, paced and
+it by design, so this crate carries its own allowlist. Quiet means passive-first, paced and
 jittered; it does not do evasion — no source spoofing, decoys, fragmentation or TTL games.
 
-### 1.11 Agent harness — `.pi/extensions/jsscan`, `harness/`
+### 1.11 Agent harness — `jsscan-harnesspolicy`, `jsscan-server` agent loop, `harness/`
 
-Nine tools: eight read-only (`scans_list`, `scans_get`, `findings`, `secrets`, `urls`,
-`params`, `vdp`, `evidence`) and one write (`scan_start`). The write needs three
-independent locks: `allow_scan_start` in the loaded policy, an operator-armed window, and
-the domain inside the loaded scope. The policy file is re-hashed on every tool call, and the
-agent cannot write it.
+The agent is the in-process direct-Ollama loop (`crates/jsscan-server/src/agent_loop.rs`):
+nine tools, eight read-only (`scans_list`, `scans_get`, `findings`, `secrets`, `urls`,
+`params`, `vdp`, `evidence`) and one write (`scan_start`), gated and executed by
+`jsscan-harnesspolicy` (`gate.rs`, `tools.rs`) against the store. The write needs three
+independent locks: `allow_scan_start` in the loaded policy, an operator-armed window, and the
+domain inside the loaded scope. The policy file is re-hashed on every tool call, and the
+agent cannot write it. The legacy Pi extension under `.pi/extensions/jsscan` and the
+`--pi-autostart` supervisor remain as the opt-in legacy path (`harness/README.md`).
 
 ---
 
@@ -423,10 +423,10 @@ are the edges, not the roadmap.
 ### 2.4 Evidence
 
 - **~~Archived bodies are never fetched.~~ Fixed in §3.100–§3.101** — the archived-bundle
-  pass (`internal/evidence/archived.go`, scan option `archived_bundles`, **off by default**)
-  lists JS/JSON captures via CDX `collapse=digest`, fetches replay bodies through the
+  pass (`jsscan-evidence`, scan option `archived_bundles`) lists JS/JSON captures via CDX
+  `collapse=digest`, fetches replay bodies through the
   dedicated `jsscan-archive/1.0` client under body/byte budgets (25 captures / 8 MiB), and
-  scans them through the same `AnalyzeJSBody` sink as a fetched script; rows land as
+  scans them through the same JS analyzer (`jsscan-crawl`) as a fetched script; rows land as
   `wayback-archive` URLs, deduped against crawled ones.
 - **The plain index pass still keeps one capture per URL** (`collapse=urlkey` first-seen)
   for endpoint rows — the digest-collapsed, every-version view is the archived-bundle
@@ -452,35 +452,30 @@ are the edges, not the roadmap.
 
 ### 2.6 Platform, storage, dashboard
 
-- **One database connection** (`SetMaxOpenConns(1)`). Reads are now cancellable, but a
-  long read still queues every other reader and writer behind it. §3.68 removed the
-  repeated work that made this bite during a crawl — progress writes are coalesced to
+- **One writer connection.** A long read still queues other work behind it. §3.68 removed
+  the repeated work that made this bite during a crawl — progress writes are coalesced to
   1/s, the UI coalesces its SSE-driven refreshes to one per 4 s (and stops re-reading
-  the scan on route-candidate frames), the SSE connect reads `ScanProgress` instead of
-  the shell, the URI page reads host *status* rather than host rows, and the URL kind
-  filters have an expression index. Writes still use the single writer connection; the
-  heavy reads now go through a WAL reader pool (below), so a long read no longer queues
-  every reader behind it.
-- **Wave 6 (WAL concurrent readers) — shipped.** When `PRAGMA journal_mode` is `wal`,
-  the store opens a separate `mode=ro`/`query_only` handle with four connections and a
-  10 s `busy_timeout`; `readDB()` serves the heavy read paths (history, scan shell,
-  URL/parameter pages, secrets list). Writes, migrations and the delete pre-check stay
-  on the writer. The TRUNCATE fallback sets `locking_mode=EXCLUSIVE`, so the reader is
-  nil there and `readDB()` falls back; the startup log names the state. A read may see
-  the pre-commit snapshot, which the SSE refresh tolerates. Pins in
-  `store_wal_test.go`: uncommitted-write snapshot + no blocking, commit visibility, a
-  checkpoint with an open reader, read-only enforcement, reader-close independence, and
-  the scan-shell/history reads behind an uncommitted write.
+  the scan on route-candidate frames), the SSE connect reads progress instead of the
+  shell, the URI page reads host *status* rather than host rows, and the URL kind
+  filters have an expression index. Writes use the single writer connection; heavy reads
+  go through a WAL reader pool (below), so a long read no longer queues every reader
+  behind it.
+- **WAL concurrent readers — shipped.** When `PRAGMA journal_mode` is `wal`, the store
+  opens a separate `mode=ro`/`query_only` reader pool with four connections and a 10 s
+  `busy_timeout`; it serves the heavy read paths (history, scan shell, URL/parameter
+  pages, secrets list). Writes, migrations and the delete pre-check stay on the writer.
+  The TRUNCATE fallback sets `locking_mode=EXCLUSIVE`, so reads fall back to the writer;
+  the startup log names the state. A read may see the pre-commit snapshot, which the SSE
+  refresh tolerates. Pinned by the store's WAL tests: uncommitted-write snapshot + no
+  blocking, commit visibility, a checkpoint with an open reader, read-only enforcement,
+  reader-close independence, and the scan-shell/history reads behind an uncommitted write.
 - **A running status is not liveness.** `progress_at` is written with every persisted
-  progress frame; the dashboard says `no progress Nm` after 10 minutes and links
-  `GET /api/debug/goroutines`. A crawl can wedge in a call the context cancel never
-  reaches, so a stop can answer `stopping` and change nothing (measured on sprinto.com:
-  ~25 min at `crawling 5%`, ~1 core, 3.5 GB RSS, no writes, no target traffic). The
-  remedy is the goroutine dump plus a dashboard restart — startup reconciliation marks
-  the scan `stopped` (§3.69). There is deliberately no auto-kill: unlimited route
+  progress frame; the dashboard reports a stall when it has not moved. A crawl can wedge
+  in a call the cancel never reaches, so a stop can answer `stopping` and change nothing
+  (measured on sprinto.com: ~25 min at `crawling 5%`, ~1 core, 3.5 GB RSS, no writes, no
+  target traffic). The remedy is a dashboard restart — startup reconciliation marks the
+  scan `stopped` (§3.69). There is deliberately no auto-kill: unlimited route
   verification can legitimately emit nothing for a long time.
-- **The public store methods stay context-free** and pass `context.Background()`, so a
-  background read cannot be cancelled by anything but its own completion.
 - **~~The scan payload still ships `secrets` and `params` arrays.~~ Fixed in §3.66** — the
   scan-open read is a shell now, and the rows travel through `/secrets` and `/params?all=1`.
 - **~~Every crawl-stage secret insert failed at prepare time since the 2026-10-22 build.~~
@@ -652,7 +647,7 @@ them can be promoted into the Tier list above.
 | --- | --- | --- |
 | Control-flow-flattening / dead-code deobfuscation, JSFuck decoding | no measured yield; the deterministic four-step deobfuscation is the bounded alternative (`research/05:380`) | a subsystem, not a task |
 | **DOM-XSS coverage** | *this entry was wrong in the earlier version.* The objection was to in-process JS (`happy-dom`, CVE-2025-61927); the **out-of-process render pass now removes that objection**. SWIPE measures 15% more DOM-XSS findings with a browser (`research/05:621`). The static sink list now covers jQuery markup, attribute and navigation sinks as well as innerHTML/eval, all with the runtime demotion | **openable now**: render a page, drive the sinks the JS heuristics already flag, observe. The render feed is an operator action and is unmeasured on our estate |
-| A local LLM classifier tier | F1 0.9852 measured, but a 7B model is a large dependency for a Go scanner — and it would read every credential we find (`research/03:318`) | a dependency + a privacy decision for the operator |
+| A local LLM classifier tier | F1 0.9852 measured, but a 7B model is a large dependency for a self-contained scanner — and it would read every credential we find (`research/03:318`) | a dependency + a privacy decision for the operator |
 | Server-side / CI credentials, internal repos, Docker registries | a different scanner's job (`research/01:84`, `research/15:133`) | a product-scope change |
 | Leaks outside code (Slack, Jira, Confluence) | 28% of leaks, explicitly out of product scope (`research/15:127`) | a product-scope change |
 | A headless browser *inside* a scan | a different attack surface, and it fetches subresources the limiter cannot see (CVE-2026-76819, CVE-2025-61927) | possible as an explicit scan flag; the operator action exists today instead |
@@ -666,34 +661,23 @@ is blocked. Both are fixed above.
 ## 5. How to check this file is still true
 
 ```bash
-# the registry and the bench floor
-CGO_ENABLED=0 go test ./internal/secrets/ -run TestSelfBenchCorpus -v   # rows=165, precision=1.0000
+# the detector / verifier / bench counts (printed from the code)
+./target/release/jsscan-triage registry
 
-# the detector count and verifier count
-grep -ho 'typeName:[[:space:]]*"[a-z0-9_]*"' internal/secrets/*.go | sort -u | wc -l   # 120
-awk '/verifiableTypes = map/,/^}/' internal/secrets/verify.go | grep -c ': *true'     # 43
+# self-bench and the secrets suite (corpus floors: crates/jsscan-secrets/testdata/bench_self.csv)
+cargo test -p jsscan-secrets
 
-# the config-probe list
-grep -c '^\t"/' internal/crawl/config_probe.go                                        # 39
-grep -n 'maxConfigProbesPerHost' internal/crawl/config_probe.go                       # 40
+# the gates
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 
-# the gaps this file calls open
-grep -n 'staticPrefixRe' internal/evidence/wayback.go                                 # still rejects
-grep -rn 'serviceWorker\|importScripts' internal/crawl/                               # no matches
-grep -rn 'KindHash\|KindDate' internal/crawl/                                         # no matches
-grep -rn 'deepseek_api_key\|cohere_api_key\|vercel_api_key' internal/secrets/         # no matches
-grep -n 'Secrets \[\]SecretRow\|Params \[\]ParamRow' internal/platform/types.go        # in types, not in the shell read
-curl -s http://127.0.0.1:8080/api/scans/<id> | grep -c '"secrets":\[' || true             # shell: 0 rows
-curl -s http://127.0.0.1:8080/api/scans/<id>/secrets | head -c 300                        # rows verbatim
-curl -s 'http://127.0.0.1:8080/api/scans/<id>/params?all=1' | head -c 300                 # whole set
-go test ./internal/platform -run 'TestGetScanShellDropsDataRows|TestSecretVerdictCounts|TestGetAllParamsMatchesPayloadRows' -v
-go test ./cmd/serve -run TestShellPayloadAndRowEndpoints -v
-
-# both builds
-CGO_ENABLED=0 go test ./... && go test ./...
+# API spot-checks (server running on 127.0.0.1:8080)
+curl -s http://127.0.0.1:8080/api/scans/<id> | grep -c '"secrets":\[' || true    # shell: 0 rows
+curl -s http://127.0.0.1:8080/api/scans/<id>/secrets | head -c 300               # rows verbatim
+curl -s 'http://127.0.0.1:8080/api/scans/<id>/params?all=1' | head -c 300        # whole set
 ```
 
-**Last verified:** the §3.79–§3.104 working tree (uncommitted) on top of `86b4959` (tls
-honesty) — Windows CGO-free suite green (23 packages), `go vet` clean, dashboard smoke
-green against the live build at `127.0.0.1:8080`, bench 191 rows with the 0.85/0.90
-floors holding. The WSL cgo/`-tags integration` suites are the operator's to run.
+**Last verified at the cutover (2026-12-05):** Rust-only tree, 26 crates,
+`cargo test --workspace` green (846 tests), dashboard smoke green against the live build at
+`127.0.0.1:8080`, bench floors holding. Recorded in `docs/RUST_PORT.md`.

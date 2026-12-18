@@ -28,7 +28,7 @@ The Go implementation was deleted in the cutover on 2026-12-05. **Rust is the on
   - [`docs/PROJECT-CHANGELOG.md`](docs/PROJECT-CHANGELOG.md) — change history
   - [`docs/IMPROVEMENT-ROADMAP.md`](docs/IMPROVEMENT-ROADMAP.md) · [`docs/IMPROVEMENT-PLAN-2026-12-08.md`](docs/IMPROVEMENT-PLAN-2026-12-08.md) — roadmap and current plan
 
-Some linked documents still describe the retired Go layout as history; this README describes the current Rust-only tree.
+Historical documents (`docs/PROJECT-CHANGELOG.md`, `docs/RUST_PORT.md`, dated plans and research notes) record the Go era; this README and the present-state docs describe the current Rust-only tree.
 
 ## Requirements
 
@@ -108,7 +108,7 @@ or start the binary directly:
 | `.github/workflows/` | CI: `ci.yml`, `rust.yml`, `knowledge.yml` (`secret_scanning.yml` excludes the fixture corpus from GitHub secret scanning) |
 | `_start_serve.sh`, `start-scanner.bat`, `_collect_logs.sh` | Launchers and log collector |
 | `.pi/`, `.pi-runtime/` | Legacy Pi agent extension/runtime (used only with `--pi-autostart`) |
-| `AGENTS.md` | Standing project rules / agent context (some Go-era history remains) |
+| `AGENTS.md` | Standing project rules / agent context for the Rust tree |
 
 ## Dashboard UI
 
@@ -152,16 +152,17 @@ python research/tools/knowledge/build.py --all --check
 
 | Doc | Contents |
 | --- | --- |
+| [`docs/PROJECT_MAP.md`](docs/PROJECT_MAP.md) | One-page map of the project |
 | [`docs/STATE-OF-PLAY.md`](docs/STATE-OF-PLAY.md) | What is built, what is weak, what is left |
 | [`docs/RUST_PORT.md`](docs/RUST_PORT.md) | Rust port ledger and crate inventory |
 | [`docs/PROJECT-CHANGELOG.md`](docs/PROJECT-CHANGELOG.md) | Change history |
 | [`docs/PLATFORM.md`](docs/PLATFORM.md) | Platform / module-host contract |
 | [`docs/TRIAGE_PIPELINE.md`](docs/TRIAGE_PIPELINE.md) | Offline triage pipeline |
-| [`docs/IMPROVEMENT-ROADMAP.md`](docs/IMPROVEMENT-ROADMAP.md) | Improvement priorities |
+| [`docs/IMPROVEMENT-ROADMAP.md`](docs/IMPROVEMENT-ROADMAP.md) | Historical improvement roadmap (decision record) |
 | [`README_UI.md`](README_UI.md) | Dashboard architecture and data flow |
 | [`harness/README.md`](harness/README.md) | Agent harness (Ollama loop, policy, tools) |
 | [`research/README.md`](research/README.md) | Research notes and knowledge pipeline |
-| [`AGENTS.md`](AGENTS.md) | Standing rules / agent context (partly historical) |
+| [`AGENTS.md`](AGENTS.md) | Standing rules / agent context for the Rust tree |
 
 ## Security & scope
 
